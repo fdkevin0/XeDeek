@@ -116,9 +116,8 @@ struct SwaPlan {
     inv_sqrt_d: f32,
     attn_scale: f32,
     rel_ext: i32,
-    use_proj: bool,
     sk: i32,
-    sk_idx: usize,
+    sk16: bool,
     gqa_ratio: i32,
     num_buckets: i32,
     slot_stride: u64,
@@ -138,7 +137,6 @@ impl SwaPlan {
         d_rel: i32,
         rel_extent: i32,
         inv_log_floor: f32,
-        has_proj_ptrs: bool,
         force_split_kv: i32,
     ) -> Self {
         let is_local = !is_global && swa_window > 0;
@@ -158,7 +156,6 @@ impl SwaPlan {
         } else {
             swa_window
         };
-        let use_proj = has_proj_ptrs && d_rel > 0 && rel_ext > 0;
         let sk_raw = if force_split_kv > 0 {
             force_split_kv
         } else if win_len <= 24 {
@@ -166,21 +163,16 @@ impl SwaPlan {
         } else {
             16
         };
-        let sk = match sk_raw {
-            ..=1 => 1,
-            2..=4 => 4,
-            5..=8 => 8,
-            _ => 16,
-        };
+        let sk16 = sk_raw > 1;
+        let sk = if sk16 { 16 } else { 1 };
         Self {
             is_local,
             win_len,
             inv_sqrt_d,
             attn_scale: inv_sqrt_d * log_mult,
             rel_ext,
-            use_proj,
             sk,
-            sk_idx: HotKernel::inkling_sk_idx(sk).unwrap_or(0),
+            sk16,
             gqa_ratio: num_heads / num_kv_heads,
             num_buckets: if d_rel > 0 { d_rel } else { rel_ext },
             slot_stride: (num_kv_heads as u64) * 128,
@@ -230,19 +222,12 @@ impl LoopKernels<'_> {
             p.d_rel,
             p.rel_ext,
             p.inv_log_floor,
-            p.r_in != 0 && p.rel_logits_proj != 0,
             force_split_kv,
         );
         let key = if is_q8 {
-            HotKernel::SwaAttnDecodeQ8 {
-                sk_idx: plan.sk_idx,
-                use_proj: plan.use_proj,
-            }
+            HotKernel::SwaAttnDecodeQ8 { sk16: plan.sk16 }
         } else {
-            HotKernel::SwaAttnDecode {
-                sk_idx: plan.sk_idx,
-                use_proj: plan.use_proj,
-            }
+            HotKernel::SwaAttnDecode { sk16: plan.sk16 }
         };
         let mut params = *p;
         params.slot_stride = plan.slot_stride;
@@ -290,19 +275,12 @@ impl LoopKernels<'_> {
             p.d_rel,
             p.rel_ext,
             p.inv_log_floor,
-            p.r_in != 0 && p.rel_logits_proj != 0,
             force_split_kv,
         );
         let key = if is_q8 {
-            HotKernel::SwaAttnVerifyQ8 {
-                sk_idx: plan.sk_idx,
-                use_proj: plan.use_proj,
-            }
+            HotKernel::SwaAttnVerifyQ8 { sk16: plan.sk16 }
         } else {
-            HotKernel::SwaAttnVerify {
-                sk_idx: plan.sk_idx,
-                use_proj: plan.use_proj,
-            }
+            HotKernel::SwaAttnVerify { sk16: plan.sk16 }
         };
         let mut params = *p;
         params.slot_stride = plan.slot_stride;

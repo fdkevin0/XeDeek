@@ -824,7 +824,7 @@ pub(crate) fn dispatch_qknorm_prope_kvwrite<S: xedeek_gpu::ComputeSink + ?Sized>
         });
         attn.qknorm_prope_kvwrite_with_idx(sink, &p, kv_quant, None, &[])
     } else {
-        let p = kv_p!(QknormPropeKvwriteParams {
+        let p = kv_p!(FusedQknormRopeKvwriteParams {
             ..Default::default()
         });
         attn.qknorm_prope_kvwrite(sink, &p, m, kv_quant, None, &[])

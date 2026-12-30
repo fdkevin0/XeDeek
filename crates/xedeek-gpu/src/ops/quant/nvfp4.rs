@@ -65,16 +65,6 @@ impl Nvfp4Kernels<'_> {
                 signal, wait
             );
         }
-        if m <= 8 {
-            let (sk_idx, lx, gx) =
-                linear_slm_grid(SplitKPolicy::linear_nvfp4(n, k, 8), false, num_n_tiles);
-            return dispatch_kernel!(
-                self.0, sink, hot: HotKernel::Nvfp4DpasVerify { m_idx: (m - 2) as usize, sk_idx }, 1d(lx, gx),
-                [i32: num_k_blocks, i32: num_n_tiles, r_ptr: scales, r_ptr: qweight, r_ptr: (x, xb),
-                 i32: k, f32: global_scale, r_opt: (residual_add, yb), i32: n, w_ptr: (y, yb)],
-                signal, wait
-            );
-        }
         let params = Nvfp4DpasPrefillParams {
             x,
             qweight,
@@ -88,6 +78,14 @@ impl Nvfp4Kernels<'_> {
             num_k_blocks,
             global_scale,
         };
+        if m <= 8 {
+            let (sk8, lx, gx) =
+                linear_slm_grid(SplitKPolicy::linear_nvfp4(n, k, 8), false, num_n_tiles);
+            return dispatch_pod!(
+                self.0, sink, hot: HotKernel::Nvfp4DpasVerify { m8: m > 4, sk8: sk8 != 0 },
+                1d(lx, gx), &params, signal, wait
+            );
+        }
         dispatch_pod!(
             self.0, sink, hot: HotKernel::Nvfp4DpasPrefill,
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)), &params, signal, wait
@@ -119,6 +117,6 @@ impl Nvfp4Kernels<'_> {
             num_n_tiles: g.num_n_tiles,
             ..*p
         };
-        dispatch_pod!(self.0, sink, hot: HotKernel::MoeNvfp4DownSconvRes { sk_idx: g.sk_idx }, 1d(g.local_x, g.groups_x), &params, signal, wait)
+        dispatch_pod!(self.0, sink, hot: HotKernel::MoeNvfp4DownSconvRes { sk2: g.sk_high }, 1d(g.local_x, g.groups_x), &params, signal, wait)
     }
 }

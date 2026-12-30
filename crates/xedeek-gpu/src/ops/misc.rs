@@ -103,11 +103,11 @@ impl MiscKernels<'_> {
             "dhc4_fused_norm_down_silu invalid args: m={m}, hidden={hidden}, lowrank={lowrank}, up_k_pad={up_k_pad}"
         );
         let st = if (hidden % 1280) == 0 { 10 } else { 8 };
-        let (m_idx, st10) = ((m - 1) as usize, st == 10);
+        let (m_tier, st10) = (HotKernel::m_tier_148(m), st == 10);
         let key = if format == DhcWeightFormat::Q8_0 {
-            HotKernel::Dhc4Q8FusedNormDownSilu { m_idx, st10 }
+            HotKernel::Dhc4Q8FusedNormDownSilu { m_tier, st10 }
         } else {
-            HotKernel::Dhc4FusedNormDownSilu { m_idx, st10 }
+            HotKernel::Dhc4FusedNormDownSilu { m_tier, st10 }
         };
         let (hc_h, num_down_tiles) = (4 * hidden, lowrank / 16);
         let do_inject = p.inject_w_f16 != 0 && p.out_post != 0;
@@ -122,7 +122,7 @@ impl MiscKernels<'_> {
         params.write_prev = u32::from(write_prev);
         params.do_inject = u32::from(do_inject);
         params.inv_h = 1.0f32 / (hidden as f32);
-        params.pad = 0;
+        params.m = m;
         dispatch_pod!(
             self.0, sink, hot: key, 1d((4 * st) as u32, (num_down_tiles + role2_wgs) as u32),
             &params, signal, wait
@@ -147,24 +147,15 @@ impl MiscKernels<'_> {
             "dhc4_fused_up_gated_mix invalid args: m={m}, hidden={hidden}, up_k_pad={up_k_pad}"
         );
         let num_k_groups = up_k_pad / 128;
-        let (split_k, sk_idx) = if (num_k_groups % 3) == 0 {
-            (3, 2)
-        } else if m <= 4 && (num_k_groups % 2) == 0 {
-            (2, 1)
-        } else {
-            (1, 0)
-        };
-        let m_idx = (m - 1) as usize;
+        let sk3 = (num_k_groups % 3) == 0;
+        let split_k = if sk3 { 3 } else { 1 };
+        let m_tier = HotKernel::m_tier_148(m);
         let key = if p.format == DhcWeightFormat::Q8_0 {
-            HotKernel::Dhc4Q8FusedUpGatedMix { m_idx, sk_idx }
+            HotKernel::Dhc4Q8FusedUpGatedMix { m_tier, sk3 }
         } else {
-            HotKernel::Dhc4FusedUpGatedMix { m_idx, sk_idx }
+            HotKernel::Dhc4FusedUpGatedMix { m_tier, sk3 }
         };
-        let wg_h_tiles = if split_k == 1 || (m == 1 && split_k == 2) {
-            2
-        } else {
-            1
-        };
+        let wg_h_tiles = if split_k == 1 { 2 } else { 1 };
         let num_h_tiles = hidden / 16;
         let (mid_b, hc_b, out_b) = (
             bytes_2d_i32(m, up_k_pad, 2),
@@ -175,9 +166,10 @@ impl MiscKernels<'_> {
             self.0, sink, hot: key, 1d((wg_h_tiles * 4 * split_k) as u32, (num_h_tiles / wg_h_tiles) as u32),
             [
                 i32: num_h_tiles, i32: num_k_groups, i32: hidden,
-                if m == 1 => { r_ptr: (p.mid_pad, mid_b), r_ptr: p.up_w },
-                if m != 1 => { r_ptr: p.up_w, r_ptr: (p.mid_pad, mid_b), i32: up_k_pad },
+                r_ptr: (p.mid_pad, mid_b), r_ptr: p.up_w,
+                if m != 1 => { i32: up_k_pad },
                 r_ptr: p.up_s, r_ptr: (p.hc_normed, hc_b), w_ptr: (p.out_mixed, out_b),
+                if m != 1 => { i32: m },
             ],
             signal, wait
         )
@@ -845,17 +837,16 @@ impl MiscKernels<'_> {
             out_b.is_some() == h_post_b.is_some(),
             "hc_dual_block_inject_with_residual invalid b"
         );
-        let (has_res, has_b, chunk64) = (y_cpu.is_some(), out_b.is_some(), (hidden % 64) == 0);
+        let chunk64 = (hidden % 64) == 0;
         let (chunk, local) = if chunk64 { (64, 8) } else { (32, 16) };
         let nc = hidden / chunk;
         let (l, g) = chunk_grid(nc, local, m);
         let (hc_b, h_b) = (bytes_2d_i32(m, 4 * hidden, 2), bytes_2d_i32(m, hidden, 2));
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::HcDualBlockInject { chunk64, has_res, has_b }, 2d(l, g),
-            [i32: nc, i32: hidden, r_ptr: (out_a, h_b),
-             if has_res => { r_opt: (y_cpu, h_b) },
+            self.0, sink, hot: HotKernel::HcDualBlockInject { chunk64 }, 2d(l, g),
+            [i32: nc, i32: hidden, r_ptr: (out_a, h_b), r_opt: (y_cpu, h_b),
              r_ptr: h_post_a, r_ptr: (x_hc, hc_b), w_ptr: (x_hc_out, hc_b),
-             if has_b => { r_opt: (out_b, h_b), r_opt: h_post_b }]
+             r_opt: (out_b, h_b), r_opt: h_post_b]
         )
     }
 

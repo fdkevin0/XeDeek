@@ -97,9 +97,8 @@ impl Gqa64SinkKernels<'_> {
             p.pos_start
         );
         let (params, sk) = p.finalized_decode_at_pos(p.pos_start);
-        let sk_idx = HotKernel::inkling_sk_idx(sk).unwrap_or(0);
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::Gqa64SinkDecode { sk_idx },
+            self.0, sink, hot: HotKernel::Gqa64SinkDecode { sk16: sk > 1 },
             2d((sk as u32, 1), (1, p.n_heads as u32)), &params, signal, wait
         )
     }

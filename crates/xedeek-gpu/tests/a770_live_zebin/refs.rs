@@ -219,7 +219,7 @@ pub(crate) fn quant_i8_row(src: &[f32], round_f16: bool) -> (Vec<i8>, f32) {
 }
 
 pub(crate) fn find_router_s2_base(cat: &KernelCatalog) -> &Kernel {
-    cat.hot_kernel(HotKernel::MoeRouter512TopkStage2 { m_idx: 0 })
+    cat.hot_kernel(HotKernel::MoeRouter512TopkStage2)
         .expect("base router stage2")
 }
 

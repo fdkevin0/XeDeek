@@ -103,7 +103,8 @@ template <int M_TILE, int SPLIT_K>
 ESIMD_INLINE bool q8_g128_slm_verify_accum(sycl::nd_item<1> item, int kg_per_split,
                                            int num_k_groups, int num_n_tiles,
                                            const uint32_t* qweight, const sycl::half* x,
-                                           int in_features, const sycl::half* scales, int& nt_out,
+                                           int in_features, const sycl::half* scales, int active_m,
+                                           int& nt_out,
                                            esimd::simd<float, 16> (&total_acc)[M_TILE]) {
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kGroup = Q8G128Spec::kGroupSize;
@@ -139,8 +140,9 @@ ESIMD_INLINE bool q8_g128_slm_verify_accum(sycl::nd_item<1> item, int kg_per_spl
         esimd::simd<float, 16> xf[M_TILE];
 #pragma unroll
         for (int r = 0; r < M_TILE; ++r) {
+          const int rc = (r < active_m) ? r : 0;
           xf[r] = esimd::block_load<sycl::half, 16>(
-              x + static_cast<size_t>(r) * in_features + k_off, kActProps);
+              x + static_cast<size_t>(rc) * in_features + k_off, kActProps);
         }
         auto w64 = esimd::block_load<uint32_t, 64>(w_ptr + chunk * 64, kWeightProps);
 #pragma unroll
@@ -341,9 +343,9 @@ inline sycl::event launch_q8_lm_head_slm(sycl::queue& q, const sycl::half* x,
 template <int M_TILE, int SPLIT_K>
 inline sycl::event launch_q8_lm_head_verify_slm(sycl::queue& q, const sycl::half* x,
                                                 const uint32_t* qweight, const sycl::half* scales,
-                                                float* logits_out, int vocab, int hidden) {
-  static_assert(M_TILE >= 2 && M_TILE <= 8);
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4);
+                                                float* logits_out, int m, int vocab, int hidden) {
+  static_assert(M_TILE == 4 || M_TILE == 8);
+  static_assert(SPLIT_K == 2 || SPLIT_K == 4);
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kWgTiles = 16 / SPLIT_K;
   constexpr int kLocal = kWgTiles * SPLIT_K;
@@ -355,15 +357,20 @@ inline sycl::event launch_q8_lm_head_verify_slm(sycl::queue& q, const sycl::half
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [kg_per_split, num_k_groups, num_n_tiles, qweight, x, hidden, scales, m, logits_out,
+       vocab](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int active_m = (m < M_TILE) ? m : M_TILE;
         int nt = 0;
         esimd::simd<float, kTileN> acc[M_TILE];
         if (q8_g128_slm_verify_accum<M_TILE, SPLIT_K>(item, kg_per_split, num_k_groups, num_n_tiles,
-                                                      qweight, x, hidden, scales, nt, acc)) {
+                                                      qweight, x, hidden, scales, active_m, nt,
+                                                      acc)) {
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
-            esimd::block_store<float, kTileN>(
-                logits_out + static_cast<size_t>(r) * vocab + nt * kTileN, acc[r]);
+            if (r < active_m) {
+              esimd::block_store<float, kTileN>(
+                  logits_out + static_cast<size_t>(r) * vocab + nt * kTileN, acc[r]);
+            }
           }
         }
       });
@@ -372,7 +379,7 @@ inline sycl::event launch_q8_lm_head_verify_slm(sycl::queue& q, const sycl::half
 template <int SPLIT_K>
 inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q,
                                                  const ::xedeek::Q8G128LinearParams& p) {
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
+  static_assert(SPLIT_K == 1 || SPLIT_K == 4 || SPLIT_K == 8);
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kWgTiles = 16 / SPLIT_K;
   constexpr int kLocal = kWgTiles * SPLIT_K;
@@ -404,8 +411,8 @@ inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q,
 template <int M_TILE, int SPLIT_K>
 inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q,
                                                         const ::xedeek::Q8G128LinearParams& p) {
-  static_assert(M_TILE >= 2 && M_TILE <= 8);
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
+  static_assert(M_TILE == 4 || M_TILE == 8);
+  static_assert(SPLIT_K == 1 || SPLIT_K == 4 || SPLIT_K == 8);
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kWgTiles = 16 / SPLIT_K;
   constexpr int kLocal = kWgTiles * SPLIT_K;
@@ -414,12 +421,13 @@ inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q,
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                                           sycl::range<1>(kLocal)),
                         [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          const int active_m = (p.m < M_TILE) ? p.m : M_TILE;
                           int nt = 0;
                           esimd::simd<float, kTileN> acc[M_TILE];
                           if (q8_g128_slm_verify_accum<M_TILE, SPLIT_K>(
                                   item, p.kg_per_split, p.num_k_groups, p.num_n_tiles, p.qweight,
                                   static_cast<const sycl::half*>(p.x), p.in_features,
-                                  static_cast<const sycl::half*>(p.scales), nt, acc)) {
+                                  static_cast<const sycl::half*>(p.scales), active_m, nt, acc)) {
                             esimd::simd<float, kTileN> b_vec = 0.0f;
                             if (p.bias != nullptr) {
                               b_vec = esimd::block_load<sycl::half, kTileN>(
@@ -429,10 +437,12 @@ inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q,
                             auto* out_p = static_cast<sycl::half*>(p.out);
 #pragma unroll
                             for (int r = 0; r < M_TILE; ++r) {
-                              const size_t out_off =
-                                  static_cast<size_t>(r) * p.out_features + nt * kTileN;
-                              q8_store_linear_tile16(acc[r] + b_vec, res_p, out_p, out_off,
-                                                     xedeek::esimd_lsc::kAlign32);
+                              if (r < active_m) {
+                                const size_t out_off =
+                                    static_cast<size_t>(r) * p.out_features + nt * kTileN;
+                                q8_store_linear_tile16(acc[r] + b_vec, res_p, out_p, out_off,
+                                                       xedeek::esimd_lsc::kAlign32);
+                              }
                             }
                           }
                         });
@@ -444,11 +454,10 @@ inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q,
   const int total_wgs = p.num_m_wgs * p.num_n_wgs;
 
   return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * 32u), sycl::range<1>(32)),
+      esimd_lsc::nd_range_1d(static_cast<size_t>(total_wgs), 32u),
       [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        dpas_prefill_slm_128x128_kernel<Q8PrefillSlmTrait>(
-            item, p.num_m_wgs, p.num_n_wgs, p.num_n_tiles, p.m, p.in_features, p.num_k_groups,
-            p.num_k_groups * 4, static_cast<const sycl::half*>(p.x), p.qweight,
+        dpas_prefill_slm_128x128_pod<Q8PrefillSlmTrait>(
+            item, p, p.in_features, p.num_k_groups, p.num_k_groups * 4,
             static_cast<const sycl::half*>(p.scales),
             [&](int row, int my_nt, esimd::simd<float, 16> sum) SYCL_ESIMD_FUNCTION {
               if (p.bias != nullptr) {
@@ -466,7 +475,7 @@ inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q,
 template <int SPLIT_K>
 inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q,
                                                        const ::xedeek::Q8GateUpSiluParams& p) {
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
+  static_assert(SPLIT_K == 1 || SPLIT_K == 4 || SPLIT_K == 8);
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kGroup = Q8G128Spec::kGroupSize;
   constexpr int kSubs = Q8G128Spec::kSubsPerGroup;
@@ -549,31 +558,6 @@ inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q,
       });
 }
 
-namespace {
-
-template <int... SKs>
-void anchor_q8_sk(void (**&out)()) {
-  ((*out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_linear_f16_slm<SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_gate_up_silu_f16_slm<SKs>)),
-   ...);
-}
-
-template <int MB, int... SKs>
-void anchor_q8_verify_row(void (**&out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_verify_slm<MB, 2>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_verify_slm<MB, 4>);
-  ((*out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_linear_f16_verify_slm<MB, SKs>)), ...);
-}
-
-template <int... MBs>
-void anchor_q8_verify_all(void (**&out)()) {
-  (anchor_q8_verify_row<MBs, 1, 2, 4, 8>(out), ...);
-}
-
-}  // namespace
-
-// FP16 reference path. Each work-item reuses one output channel's weights across up to
-// eight tokens. Capture order is the Level Zero ABI used by W4a16Kernels::f16_linear.
 sycl::event launch_dense_f16(sycl::queue& q, const sycl::half* x, const sycl::half* weight,
                              const sycl::half* up, const sycl::half* residual, sycl::half* out,
                              float* logits, int m, int n, int k) {
@@ -614,12 +598,16 @@ sycl::event launch_dense_f16(sycl::queue& q, const sycl::half* x, const sycl::ha
 }
 
 void anchor_embed_sample_kernels(void (**out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&launch_dense_f16);
-  *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_slm<2>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_slm<4>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_dpas_prefill_slm);
-  anchor_q8_sk<1, 2, 4, 8>(out);
-  anchor_q8_verify_all<2, 3, 4, 5, 6, 7, 8>(out);
+  anchor_fns(out, &launch_dense_f16, &launch_q8_g128_dpas_prefill_slm);
+  for_each_c<2, 4>([&](auto sk) { anchor_fns(out, &launch_q8_lm_head_slm<sk>); });
+  for_each_c<1, 8>([&](auto sk) {
+    anchor_fns(out, &launch_q8_g128_linear_f16_slm<sk>, &launch_q8_g128_gate_up_silu_f16_slm<sk>);
+  });
+  for_each_c<4, 8>([&](auto mb) {
+    anchor_fns(out, &launch_q8_lm_head_verify_slm<mb, 4>);
+    for_each_c<1, 8>(
+        [&](auto sk) { anchor_fns(out, &launch_q8_g128_linear_f16_verify_slm<mb, sk>); });
+  });
 }
 
 sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int32_t* out_token_ids,

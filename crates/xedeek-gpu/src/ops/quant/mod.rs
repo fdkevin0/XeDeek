@@ -8,8 +8,8 @@ use crate::event::Event;
 use crate::hazard::{bytes_2d_i32, bytes_i32};
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{
-    ceil_div, check_moe_dims, check_moe_grouped_dims, clamp_split_k_pow2, finalize_moe_grp_dn,
-    finalize_moe_grp_gu, finalize_moe_m1_dn, finalize_moe_m1_gu, wg_tiles_slm, SplitKPolicy,
+    ceil_div, check_moe_dims, check_moe_grouped_dims, finalize_moe_grp_dn, finalize_moe_grp_gu,
+    finalize_moe_m1_dn, finalize_moe_m1_gu, wg_tiles_slm, SplitKPolicy,
 };
 use crate::pack::pod_abi::{
     MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
@@ -43,11 +43,11 @@ pub(crate) enum QuantKind {
 /// Operation selector for [`kernel_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuantOp {
-    MoeM1Gu(usize, bool),
-    MoeM1Up(usize),
-    MoeM1Dn(usize),
-    MoeGrpGu(usize, bool),
-    MoeGrpGuXmx(bool),
+    MoeM1Gu(bool),
+    MoeM1Up(bool),
+    MoeM1Dn(bool),
+    MoeGrpGu(bool),
+    MoeGrpGuXmx,
     MoeGrpUp,
     MoeGrpDn(usize),
     MoeGrpDnXmx,
@@ -59,37 +59,37 @@ pub(crate) enum QuantOp {
 pub(crate) const fn kernel_for(quant: QuantKind, op: QuantOp) -> Option<HotKernel> {
     use {HotKernel as H, QuantKind as Q, QuantOp as O};
     Some(match op {
-        O::MoeM1Gu(sk_idx, softcap) => match quant {
-            Q::W4a16G128 => H::MoeW4a16GateUpSwiglu { sk_idx, softcap },
-            Q::W3a16G64 => H::MoeW3a16GateUpSwiglu { sk_idx, softcap },
-            Q::W4a16G32Asym => H::MoeW4a16G32AsymGateUpSwiglu { sk_idx, softcap },
-            Q::Nvfp4G16 => H::MoeNvfp4GateUpSwiglu { sk_idx, softcap },
-            Q::Mxfp4G32 => H::MoeMxfp4GateUpSwiglu { sk_idx },
+        O::MoeM1Gu(sk_hi) => match quant {
+            Q::W4a16G128 => H::MoeW4a16GateUpSwiglu { sk8: sk_hi },
+            Q::W3a16G64 => H::MoeW3a16GateUpSwiglu { sk8: sk_hi },
+            Q::W4a16G32Asym => H::MoeW4a16G32AsymGateUpSwiglu { sk8: sk_hi },
+            Q::Nvfp4G16 => H::MoeNvfp4GateUpSwiglu { sk8: sk_hi },
+            Q::Mxfp4G32 => H::MoeMxfp4GateUpSwiglu { sk4: sk_hi },
         },
-        O::MoeM1Up(sk_idx) if matches!(quant, Q::Mxfp4G32) => H::MoeMxfp4UpRelu2 { sk_idx },
-        O::MoeM1Dn(sk_idx) => match quant {
-            Q::W4a16G128 => H::MoeW4a16DownAccum { sk_idx },
-            Q::W3a16G64 => H::MoeW3a16DownAccum { sk_idx },
-            Q::W4a16G32Asym => H::MoeW4a16G32AsymDownAccum { sk_idx },
-            Q::Nvfp4G16 => H::MoeNvfp4DownAccum { sk_idx },
-            Q::Mxfp4G32 => H::MoeMxfp4DownAccum { sk_idx },
+        O::MoeM1Up(sk4) if matches!(quant, Q::Mxfp4G32) => H::MoeMxfp4UpRelu2 { sk4 },
+        O::MoeM1Dn(sk_hi) => match quant {
+            Q::W4a16G128 => H::MoeW4a16DownAccum { sk2: sk_hi },
+            Q::W3a16G64 => H::MoeW3a16DownAccum { sk2: sk_hi },
+            Q::W4a16G32Asym => H::MoeW4a16G32AsymDownAccum { sk2: sk_hi },
+            Q::Nvfp4G16 => H::MoeNvfp4DownAccum { sk2: sk_hi },
+            Q::Mxfp4G32 => H::MoeMxfp4DownAccum { sk4: sk_hi },
         },
-        O::MoeGrpGu(sk_idx, softcap) => match quant {
-            Q::W4a16G128 => H::MoeW4a16GateUpSwigluGrouped { sk_idx, softcap },
-            Q::W3a16G64 => H::MoeW3a16GateUpSwigluGrouped { sk_idx, softcap },
+        O::MoeGrpGu(sk8) => match quant {
+            Q::W4a16G128 => H::MoeW4a16GateUpSwigluGrouped { sk8 },
+            Q::W3a16G64 => H::MoeW3a16GateUpSwigluGrouped { sk8 },
             _ => return None,
         },
-        O::MoeGrpGuXmx(softcap) => match quant {
-            Q::W4a16G128 => H::MoeW4a16GateUpSwigluXmx { softcap },
-            Q::W3a16G64 => H::MoeW3a16GateUpSwigluXmx { softcap },
-            Q::W4a16G32Asym => H::MoeW4a16G32AsymGateUpSwigluGrouped { softcap },
-            Q::Nvfp4G16 => H::MoeNvfp4GateUpSwigluGrouped { softcap },
+        O::MoeGrpGuXmx => match quant {
+            Q::W4a16G128 => H::MoeW4a16GateUpSwigluXmx,
+            Q::W3a16G64 => H::MoeW3a16GateUpSwigluXmx,
+            Q::W4a16G32Asym => H::MoeW4a16G32AsymGateUpSwigluGrouped,
+            Q::Nvfp4G16 => H::MoeNvfp4GateUpSwigluGrouped,
             Q::Mxfp4G32 => H::MoeMxfp4GateUpSwigluGrouped,
         },
         O::MoeGrpUp if matches!(quant, Q::Mxfp4G32) => H::MoeMxfp4UpRelu2Grouped,
         O::MoeGrpDn(sk_idx) => match quant {
             Q::W4a16G128 => H::MoeW4a16DownGroupedStage1 { sk_idx },
-            Q::W3a16G64 => H::MoeW3a16DownGroupedStage1 { sk_idx },
+            Q::W3a16G64 => H::MoeW3a16DownGroupedStage1 { sk4: sk_idx == 1 },
             _ => return None,
         },
         O::MoeGrpDnXmx => match quant {
@@ -100,21 +100,20 @@ pub(crate) const fn kernel_for(quant: QuantKind, op: QuantOp) -> Option<HotKerne
             Q::Mxfp4G32 => H::MoeMxfp4DownGroupedStage1,
         },
         O::MoeRedS2(vec64) => match quant {
-            Q::W4a16G128 => H::MoeW4a16DownReduceStage2 { vec64 },
-            Q::W3a16G64 => H::MoeW3a16DownReduceStage2 { vec64 },
+            Q::W4a16G128 | Q::W3a16G64 => H::MoeW4a16DownReduceStage2 { vec64 },
             _ => return None,
         },
         _ => return None,
     })
 }
 
-/// Derived strides, tile counts, split-K index, and 1D grid for M=1 MoE down-projection.
+/// Derived strides, tile counts, split-K flag, and 1D grid for M=1 MoE down-projection.
 pub(crate) struct MoeDownLaunch {
     pub(crate) qw_stride: u64,
     pub(crate) sc_stride: u64,
     pub(crate) num_kg: i32,
     pub(crate) num_n_tiles: i32,
-    pub(crate) sk_idx: usize,
+    pub(crate) sk_high: bool,
     pub(crate) local_x: u32,
     pub(crate) groups_x: u32,
 }
@@ -184,7 +183,7 @@ impl QuantKind {
         sk: i32,
         strict: bool,
     ) -> L0Result<MoeDownLaunch> {
-        let (num_kg, eff_sk, sk_idx, wg, num_n_tiles) =
+        let (num_kg, eff_sk, sk_high, wg, num_n_tiles) =
             moe_down_geom(self, hidden, inter, sk, 2, strict)?;
         let (qw_stride, sc_stride) = self.moe_strides(hidden, inter);
         let thr = if matches!(self, Self::Mxfp4G32) { 4 } else { 8 };
@@ -193,7 +192,7 @@ impl QuantKind {
             sc_stride,
             num_kg,
             num_n_tiles,
-            sk_idx,
+            sk_high,
             local_x: (wg * thr * eff_sk) as u32,
             groups_x: ceil_div(num_n_tiles, wg) as u32,
         })
@@ -224,12 +223,15 @@ fn resolve_kernel(quant: QuantKind, op: QuantOp) -> L0Result<HotKernel> {
 
 #[inline]
 pub(crate) fn linear_slm_grid(sk: i32, is_m1: bool, num_n_tiles: i32) -> (usize, u32, u32) {
-    let (sk_idx, wg) = if is_m1 {
-        (HotKernel::w4a16_sk_idx(sk).unwrap_or(0), wg_tiles_slm(sk))
+    if is_m1 {
+        let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
+        let wg = wg_tiles_slm(sk);
+        (sk_idx, (wg * sk) as u32, ceil_div(num_n_tiles, wg) as u32)
     } else {
-        (HotKernel::q8_linear_sk_idx(sk).unwrap_or(0), 16 / sk)
-    };
-    (sk_idx, (wg * sk) as u32, ceil_div(num_n_tiles, wg) as u32)
+        let sk8 = sk >= 8;
+        let eff = if sk8 { 8 } else { 1 };
+        (usize::from(sk8), 16, ceil_div(num_n_tiles, 16 / eff) as u32)
+    }
 }
 
 #[inline]
@@ -239,10 +241,16 @@ pub(crate) fn fused_gu_m1_geom(m: i32, inter: i32, num_kg: i32) -> (i32, usize, 
     } else {
         8
     };
-    let sk = clamp_split_k_pow2(target, num_kg);
+    let sk = if target >= 16 && num_kg >= 16 {
+        16
+    } else if num_kg >= 8 {
+        8
+    } else {
+        1
+    };
     (
         sk,
-        HotKernel::silu_m1_sk_idx(sk).unwrap_or(0),
+        HotKernel::w4a16_sk_idx(sk).unwrap_or(0),
         if sk <= 4 { 32 / sk } else { 16 / sk },
     )
 }
@@ -255,57 +263,42 @@ pub(crate) fn moe_down_geom(
     split_k: i32,
     max_auto: i32,
     strict: bool,
-) -> L0Result<(i32, i32, usize, i32, i32)> {
+) -> L0Result<(i32, i32, bool, i32, i32)> {
     let (num_kg, is_mx) = (q.moe_k_groups(inter).0, matches!(q, QuantKind::Mxfp4G32));
-    let sk = if is_mx {
-        [4, 2, 1].into_iter().find(|&s| num_kg >= s).unwrap_or(1)
-    } else {
-        SplitKPolicy::moe(num_kg, split_k, max_auto, 4)
-    };
-    let sk_idx = match HotKernel::moe_dn_sk_idx(sk) {
-        Some(idx) => idx,
-        None if strict => {
-            return Err(L0Error::InvalidArgument(format!(
-                "{q:?} MoE down has no kernel for split_k={sk}"
-            )))
-        }
-        None => 0,
-    };
+    if is_mx {
+        let sk4 = num_kg >= 4;
+        let sk = if sk4 { 4 } else { 1 };
+        return Ok((num_kg, sk, sk4, i32::from(!sk4) + 1, hidden / 16));
+    }
+    ensure_l0_arg!(
+        !strict || split_k <= 0 || (split_k as u32).is_power_of_two(),
+        "{q:?} MoE down has no kernel for split_k={split_k}"
+    );
+    let sk = SplitKPolicy::moe(num_kg, split_k, max_auto, max_auto);
+    ensure_l0_arg!(
+        !strict || sk == 1 || sk == max_auto,
+        "{q:?} MoE down has no kernel for split_k={sk}"
+    );
+    let sk_high = sk == max_auto;
+    let eff_sk = if sk_high { max_auto } else { 1 };
     Ok((
         num_kg,
-        sk,
-        sk_idx,
-        i32::from(if is_mx { sk <= 2 } else { sk == 1 }) + 1,
+        eff_sk,
+        sk_high,
+        i32::from(!sk_high) + 1,
         hidden / 16,
     ))
 }
 
 #[inline]
-fn moe_m1_gu_sk(q: QuantKind, kg: i32, active: i32, split_k: i32, up: bool) -> (i32, usize, i32) {
-    let sk = match q {
-        QuantKind::Mxfp4G32 => [4, 2, 1]
-            .into_iter()
-            .find(|&s| kg >= s && (s != 4 || up || active <= 8))
-            .unwrap_or(1),
-        QuantKind::Nvfp4G16 | QuantKind::W4a16G32Asym => SplitKPolicy::moe_gu_nvfp4(kg, split_k),
-        QuantKind::W3a16G64 => SplitKPolicy::moe(kg, split_k, 8, 8),
-        QuantKind::W4a16G128 => {
-            let base = if split_k > 0 {
-                split_k.min(8)
-            } else {
-                [8, 4, 1].into_iter().find(|&s| kg % s == 0).unwrap_or(1)
-            };
-            clamp_split_k_pow2(base, kg)
-        }
-    };
-    let sk_idx = if matches!(q, QuantKind::Mxfp4G32) {
-        HotKernel::moe_dn_sk_idx(sk)
-    } else {
-        HotKernel::moe_gu_sk_idx(sk)
+fn moe_m1_gu_sk(q: QuantKind, kg: i32, active: i32, split_k: i32, up: bool) -> (i32, bool, i32) {
+    if matches!(q, QuantKind::Mxfp4G32) {
+        let sk4 = kg >= 4 && (up || active <= 8);
+        let sk = if sk4 { 4 } else { 1 };
+        return (sk, sk4, 16 / sk);
     }
-    .unwrap_or(0);
+    let sk = SplitKPolicy::moe_gu(kg, split_k);
     let wg = match q {
-        QuantKind::Mxfp4G32 => 16 / sk,
         QuantKind::Nvfp4G16 | QuantKind::W4a16G32Asym => {
             if sk == 1 {
                 32
@@ -315,7 +308,7 @@ fn moe_m1_gu_sk(q: QuantKind, kg: i32, active: i32, split_k: i32, up: bool) -> (
         }
         _ => wg_tiles_slm(sk),
     };
-    (sk, sk_idx, wg)
+    (sk, sk == 8, wg)
 }
 
 /// Event synchronization pair `(signal, wait)` forwarded to kernel dispatch helpers.
@@ -338,7 +331,7 @@ impl QuantDispatch<'_> {
         let q = self.1;
         check_moe_dims(op_name, num_active, p.inter, hidden, q.k_align())?;
         let kg = q.moe_k_groups(hidden);
-        let (sk, sk_idx, wg) = moe_m1_gu_sk(q, kg.0, num_active, split_k, up_relu2);
+        let (sk, sk_high, wg) = moe_m1_gu_sk(q, kg.0, num_active, split_k, up_relu2);
         let (strides, flags) = q.gu_meta(p.inter, hidden, (p.act_p0, p.act_p1), up_relu2);
         let mut params = finalize_moe_m1_gu(p, num_active, strides, kg, flags);
         if matches!(q, QuantKind::Mxfp4G32) {
@@ -349,9 +342,9 @@ impl QuantDispatch<'_> {
             }
         }
         let op = if up_relu2 {
-            QuantOp::MoeM1Up(sk_idx)
+            QuantOp::MoeM1Up(sk_high)
         } else {
-            QuantOp::MoeM1Gu(sk_idx, flags.2.unwrap_or(false))
+            QuantOp::MoeM1Gu(sk_high)
         };
         dispatch_pod!(self.0, sink, hot: resolve_kernel(q, op)?, 1d((wg * sk) as u32, ceil_div(params.total_tiles, wg) as u32), &params, sig, wait)
     }
@@ -374,7 +367,7 @@ impl QuantDispatch<'_> {
             q.moe_k_groups(p.inter),
             q.flags(),
         );
-        dispatch_pod!(self.0, sink, hot: resolve_kernel(q, QuantOp::MoeM1Dn(g.sk_idx))?, 1d(g.local_x, g.groups_x), &params, sig, wait)
+        dispatch_pod!(self.0, sink, hot: resolve_kernel(q, QuantOp::MoeM1Dn(g.sk_high))?, 1d(g.local_x, g.groups_x), &params, sig, wait)
     }
 
     /// Unified grouped MoE Gate+Up+SwiGLU dispatcher (XMX-only formats + adaptive W3/W4 grouped).
@@ -404,26 +397,23 @@ impl QuantDispatch<'_> {
         }
         let kg = q.moe_k_groups(p.hidden);
         let (strides, flags) = q.gu_meta(p.inter, p.hidden, (p.act_p0, p.act_p1), up_relu2);
-        let (sc, nt) = (flags.2.unwrap_or(false), p.inter / 16);
+        let nt = p.inter / 16;
         let (op, wgs, km) = if !adaptive_w34 {
             (
                 if up_relu2 {
                     QuantOp::MoeGrpUp
                 } else {
-                    QuantOp::MoeGrpGuXmx(sc)
+                    QuantOp::MoeGrpGuXmx
                 },
                 ceil_div(nt, 16),
                 0,
             )
         } else if p.num_groups > 128 {
-            (QuantOp::MoeGrpGuXmx(sc), ceil_div(nt, 4), 8)
+            (QuantOp::MoeGrpGuXmx, ceil_div(nt, 4), 8)
         } else {
-            let sk = [8, 4, 1].into_iter().find(|&s| kg.0 % s == 0).unwrap_or(1);
-            (
-                QuantOp::MoeGrpGu(HotKernel::moe_gu_sk_idx(sk).unwrap_or(0), sc),
-                ceil_div(nt, 16 / sk),
-                0,
-            )
+            let sk8 = kg.0 % 8 == 0;
+            let sk = if sk8 { 8 } else { 1 };
+            (QuantOp::MoeGrpGu(sk8), ceil_div(nt, 16 / sk), 0)
         };
         let mut params = finalize_moe_grp_gu(p, strides, (wgs, km), kg, flags);
         if adaptive_w34 {
@@ -472,17 +462,14 @@ impl QuantDispatch<'_> {
                     4
                 } else if !w3 && kg.0 % 5 == 0 {
                     5
-                } else if kg.0 >= 4 {
-                    2
                 } else {
                     1
                 };
                 let idx = if w3 {
-                    HotKernel::moe_dn_sk_idx(sk)
+                    usize::from(sk == 4)
                 } else {
-                    HotKernel::moe_dn_grp_sk_idx(sk)
-                }
-                .unwrap_or(0);
+                    HotKernel::moe_dn_grp_sk_idx(sk).unwrap_or(0)
+                };
                 let wg = if sk == 5 { 4 } else { 16 / sk };
                 (QuantOp::MoeGrpDn(idx), wg * sk, ceil_div(nt, wg), 0)
             }

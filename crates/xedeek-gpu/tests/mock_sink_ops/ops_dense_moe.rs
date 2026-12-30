@@ -6,11 +6,10 @@ use xedeek_gpu::{
     F16Epilogue, F16LinearArgs, GptOssRouterArgs, KernelCatalog, MoeBuildPrefillHotMetaParams,
     MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
     MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams,
-    MoeM1GateUpParams, MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams,
-    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams,
-    MoeW4a16DownMbHcInjectParams, Mxfp4Kernels, Nvfp4Kernels, PlanarSplit3, Q8GateUpSiluParams,
-    TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs, W4a16G32AsymKernels, W4a16HcInjectArgs,
-    W4a16Kernels, W4a16LinearSplitArgs,
+    MoeM1GateUpParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
+    MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams, Mxfp4Kernels, Nvfp4Kernels,
+    PlanarSplit3, Q8GateUpSiluParams, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
+    W4a16G32AsymKernels, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
 };
 
 #[expect(
@@ -547,7 +546,7 @@ fn run_moe_hc_meta_and_routers(cat: &KernelCatalog, fx: &mut Fixture) {
         );
     }
     for (m, sh) in [(2, true), (3, false), (4, false)] {
-        let p = pod!(MoeRouter512Stage2MetaParams; x => b[0], logits_scratch => b[2], out_ids => b[7], out_wts => b[8], out_k_eff => if sh { b[9] } else { 0 }, shared_gate_w => if sh { b[10] } else { 0 }, mlp_hc_post => if sh { b[11] } else { 0 }, out_shared_hc_post => if sh { b[12] } else { 0 }, slot_table_layer => b[13], out_batch_meta => g[0], num_experts => 256, hidden => 2048, top_k => 8, moe_min_k => 8, use_sigmoid => u32::from(sh), norm_topk_prob => 1, broadcast_mlp_post => u32::from(sh), route_scale => 1.0);
+        let p = pod!(MoeRouter512Stage2Params; x => b[0], logits_scratch => b[2], out_ids => b[7], out_wts => b[8], out_k_eff => if sh { b[9] } else { 0 }, shared_gate_w => if sh { b[10] } else { 0 }, mlp_hc_post => if sh { b[11] } else { 0 }, out_shared_hc_post => if sh { b[12] } else { 0 }, slot_table_layer => b[13], out_batch_meta => g[0], num_experts => 256, hidden => 2048, top_k => 8, moe_min_k => 8, use_sigmoid => u32::from(sh), norm_topk_prob => 1, broadcast_mlp_post => u32::from(sh), route_scale => 1.0);
         dispatched!(
             fx,
             moe.moe_router_512_topk_mb_with_batch_meta(
@@ -561,7 +560,7 @@ fn run_moe_hc_meta_and_routers(cat: &KernelCatalog, fx: &mut Fixture) {
         );
     }
     for (m, sh) in [(16, true), (10, false)] {
-        let p = pod!(MoeRouter512PrefillParams; x => b[0], logits_scratch => b[2], out_ids => b[7], out_wts => b[8], out_k_eff => if sh { b[9] } else { 0 }, shared_gate_w => if sh { b[10] } else { 0 }, mlp_hc_post => if sh { b[11] } else { 0 }, out_shared_hc_post => if sh { b[12] } else { 0 }, m => m, num_experts => 128, hidden => 2048, top_k => 8, moe_min_k => 8, use_sigmoid => u32::from(sh), norm_topk_prob => u32::from(sh), broadcast_mlp_post => u32::from(sh), route_scale => 1.0);
+        let p = pod!(MoeRouter512Stage2Params; x => b[0], logits_scratch => b[2], out_ids => b[7], out_wts => b[8], out_k_eff => if sh { b[9] } else { 0 }, shared_gate_w => if sh { b[10] } else { 0 }, mlp_hc_post => if sh { b[11] } else { 0 }, out_shared_hc_post => if sh { b[12] } else { 0 }, m => m, num_experts => 128, hidden => 2048, top_k => 8, moe_min_k => 8, use_sigmoid => u32::from(sh), norm_topk_prob => u32::from(sh), broadcast_mlp_post => u32::from(sh), route_scale => 1.0);
         dispatched!(
             fx,
             moe.moe_router_512_topk_prefill(&mut fx.sink, b[1], sh.then_some(b[6]), &p)

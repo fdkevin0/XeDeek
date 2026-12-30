@@ -18,34 +18,19 @@ XEDEEK_DEFINE_MOE_M1_LAUNCHERS(W3A16MoeTrait, launch_moe_w3a16_gate_up_swiglu_im
 XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(W3A16MoeTrait, launch_moe_w3a16_gate_up_swiglu_grouped_impl,
                                     launch_moe_w3a16_gate_up_swiglu_xmx_impl,
                                     launch_moe_w3a16_down_grouped_stage1,
-                                    launch_moe_w3a16_down_grouped_xmx_stage1,
-                                    launch_moe_w3a16_down_reduce_stage2)
+                                    launch_moe_w3a16_down_grouped_xmx_stage1)
 
 }  // namespace
 
 void anchor_moe_w3a16_kernels(void (**out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_impl<1, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_impl<4, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_impl<8, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_impl<1, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_impl<4, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_impl<8, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_accum_impl<1>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_accum_impl<2>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_accum_impl<4>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_xmx_impl<false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_xmx_impl<true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_grouped_impl<1, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_grouped_impl<4, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_grouped_impl<8, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_grouped_impl<1, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_grouped_impl<4, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_gate_up_swiglu_grouped_impl<8, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_grouped_xmx_stage1);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_grouped_stage1<1>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_grouped_stage1<2>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_grouped_stage1<4>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_reduce_stage2);
+  for_each_c<1, 8>([&](auto sk) {
+    anchor_fns(out, &launch_moe_w3a16_gate_up_swiglu_impl<sk>,
+               &launch_moe_w3a16_gate_up_swiglu_grouped_impl<sk>);
+  });
+  for_each_c<1, 2>([&](auto sk) { anchor_fns(out, &launch_moe_w3a16_down_accum_impl<sk>); });
+  for_each_c<1, 4>([&](auto sk) { anchor_fns(out, &launch_moe_w3a16_down_grouped_stage1<sk>); });
+  anchor_fns(out, &launch_moe_w3a16_gate_up_swiglu_xmx_impl,
+             &launch_moe_w3a16_down_grouped_xmx_stage1);
 }
 
 }  // namespace xedeek::kernels::moe_slots_v1_abi

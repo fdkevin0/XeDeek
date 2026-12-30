@@ -5,19 +5,19 @@ use crate::module::Kernel;
 use crate::unit::KernelUnit as U;
 use crate::zebin::ZeExecutionEnv;
 
-const SK_W4A16: [i32; 5] = [1, 2, 4, 8, 16];
-const SK_MOE_GU: [i32; 3] = [1, 4, 8];
-const SK_MOE_DN: [i32; 3] = [1, 2, 4];
-const SK_MOE_DN_GRP: [i32; 4] = [1, 2, 4, 5];
-const SK_SILU_M1: [i32; 5] = [1, 2, 4, 8, 16];
-const SK_FLASH: [i32; 3] = [1, 8, 16];
+const SK_W4A16: [i32; 3] = [1, 8, 16];
+const SK_1_8: [i32; 2] = [1, 8];
+const SK_1_2: [i32; 2] = [1, 2];
+const SK_1_4: [i32; 2] = [1, 4];
+const SK_MOE_DN_GRP: [i32; 3] = [1, 4, 5];
+const SK_1_16: [i32; 2] = [1, 16];
 pub(crate) const GQA256_SPLITS: u32 = 32;
 const GQA_FLASH: [i32; 3] = [2, 4, 5];
-const SK_INKLING: [i32; 4] = [1, 4, 8, 16];
-const SK_Q8_LINEAR: [i32; 4] = [1, 2, 4, 8];
+const M_148: [usize; 3] = [1, 4, 8];
+const M_48: [usize; 2] = [4, 8];
+const M_14: [usize; 2] = [1, 4];
 const RMS_FAST: [(i32, i32); 4] = [(16, 1), (32, 1), (64, 1), (64, 2)];
 const DF2_RMS_FAST: [(i32, i32); 3] = [(32, 1), (64, 1), (64, 2)];
-const GATES: [(i32, i32); 3] = [(0, 0), (1, 1), (2, 1)];
 
 const fn prefix_offsets<const N: usize>(sizes: [usize; N]) -> ([usize; N], usize) {
     let (mut offs, mut acc, mut i) = ([0usize; N], 0usize, 0usize);
@@ -117,78 +117,53 @@ macro_rules! pred1 {
 use HotKernel as H;
 
 hot_kernels! {
-    // W4a16Gemv
-    W4a16GemvSlm { sk_idx: usize, split: bool } @ W4a16Gemv [10] => sk_idx * 2 + split as usize ;
-        |t, u| t.for_sk_bool(u, &SK_W4A16, |sk_idx, split| H::W4a16GemvSlm { sk_idx, split }, |sk, b| format!("launch_w4a16_gemv_slmILi{sk}ELb{b}E")),
-    W4a16GemvHcInject { sk_idx: usize } @ W4a16Gemv [5] => sk_idx ;
+    // W4a16Gemv (24)
+    W4a16GemvSlm { sk_idx: usize } @ W4a16Gemv [3] => sk_idx ;
+        |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::W4a16GemvSlm { sk_idx }, |sk| format!("launch_w4a16_gemv_slmILi{sk}EE")),
+    W4a16GemvHcInject { sk_idx: usize } @ W4a16Gemv [3] => sk_idx ;
         |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::W4a16GemvHcInject { sk_idx }, |sk| format!("launch_w4a16_gemv_hc_inject_slmILi{sk}EE")),
-    W4a16M2HcInject { sk_idx: usize } @ W4a16Gemv [5] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::W4a16M2HcInject { sk_idx }, |sk| format!("launch_w4a16_m2_hc_inject_slmILi{sk}EE")),
-    W4a16MbHcInject { m_idx: usize, sk_idx: usize } @ W4a16Gemv [10] => m_idx * 5 + sk_idx ;
-        |t, u| t.for_range_sk(u, 3..=4, &SK_W4A16, |m_idx, sk_idx| H::W4a16MbHcInject { m_idx, sk_idx }, |m, sk| format!("launch_w4a16_mb_hc_inject_slmILi{m}ELi{sk}EE")),
-    W4a16DpasVerify { m_idx: usize, sk_idx: usize, split: bool } @ W4a16Gemv [80] => (m_idx * 5 + sk_idx) * 2 + split as usize ; |t, u| {
-        for (sk_idx, sk) in SK_W4A16.into_iter().enumerate() {
-            for split in [false, true] {
-                let b = usize::from(split);
-                for m_idx in 0..8 {
-                    let m = m_idx + 1;
-                    t.sub(H::W4a16DpasVerify { m_idx, sk_idx, split }, u, &format!("launch_w4a16_dpas_verify_slmILi{m}ELi{sk}ELb{b}E"));
-                }
-            }
-        }
-    },
-    W4a16DpasPrefill { split: bool } @ W4a16Gemv [2] => split as usize ;
-        |t, u| t.for_bool(u, |split| H::W4a16DpasPrefill { split }, |b| format!("launch_w4a16_dpas_prefillILb{b}E")),
-    W4a16DpasPrefillSlm { split: bool } @ W4a16Gemv [2] => split as usize ;
-        |t, u| t.for_bool(u, |split| H::W4a16DpasPrefillSlm { split }, |b| format!("launch_w4a16_dpas_prefill_slmILb{b}E")),
-    FusedGateUpSiluM1 { sk_idx: usize } @ W4a16Gemv [5] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_SILU_M1, |sk_idx| H::FusedGateUpSiluM1 { sk_idx }, |sk| format!("launch_fused_gate_up_silu_m1ILi{sk}EE")),
-    FusedGateUpSiluVerify { m_idx: usize, sk8: bool } @ W4a16Gemv [14] => m_idx * 2 + sk8 as usize ;
-        |t, u| t.for_range_bool(u, 2..=8, |m_idx, sk8| H::FusedGateUpSiluVerify { m_idx, sk8 }, |m, sk8| format!("launch_fused_gate_up_silu_verify_slmILi{m}ELi{}EE", if sk8 { 8 } else { 4 })),
-    FusedGateUpSiluVerifySk16 { m_idx: usize } @ W4a16Gemv [3] => m_idx ;
-        |t, u| t.for_range(u, 2..=4, |m_idx| H::FusedGateUpSiluVerifySk16 { m_idx }, |m| format!("launch_fused_gate_up_silu_verify_slmILi{m}ELi16EE")),
+    W4a16MbHcInject { sk_idx: usize } @ W4a16Gemv [3] => sk_idx ;
+        |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::W4a16MbHcInject { sk_idx }, |sk| format!("launch_w4a16_mb_hc_inject_slmILi{sk}EE")),
+    W4a16DpasVerify { m8: bool, sk8: bool } @ W4a16Gemv [4] => (m8 as usize) * 2 + sk8 as usize ;
+        |t, u| t.for_vals_sk(u, &M_48, &SK_1_8, |mi, si| H::W4a16DpasVerify { m8: mi == 1, sk8: si == 1 }, |m, sk| format!("launch_w4a16_dpas_verify_slmILi{m}ELi{sk}EE")),
+    W4a16DpasVerifyM4Sk16 @ W4a16Gemv ; sub1!(H::W4a16DpasVerifyM4Sk16, "launch_w4a16_dpas_verify_slmILi4ELi16EE"),
+    W4a16DpasPrefill @ W4a16Gemv ; sub1!(H::W4a16DpasPrefill, "launch_w4a16_dpas_prefillERN"),
+    W4a16DpasPrefillSlm @ W4a16Gemv ; sub1!(H::W4a16DpasPrefillSlm, "launch_w4a16_dpas_prefill_slmERN"),
+    FusedGateUpSiluM1 { sk_idx: usize } @ W4a16Gemv [3] => sk_idx ;
+        |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::FusedGateUpSiluM1 { sk_idx }, |sk| format!("launch_fused_gate_up_silu_m1ILi{sk}EE")),
+    FusedGateUpSiluVerify { m8: bool } @ W4a16Gemv [2] => m8 as usize ;
+        |t, u| t.for_vals(u, &M_48, |mi| H::FusedGateUpSiluVerify { m8: mi == 1 }, |m| format!("launch_fused_gate_up_silu_verify_slmILi{m}ELi8EE")),
+    FusedGateUpSiluVerifyM4Sk16 @ W4a16Gemv ; sub1!(H::FusedGateUpSiluVerifyM4Sk16, "launch_fused_gate_up_silu_verify_slmILi4ELi16EE"),
     FusedGateUpSiluPrefillSlm @ W4a16Gemv ; sub1!(H::FusedGateUpSiluPrefillSlm, "launch_fused_gate_up_silu_prefill_slmERN"),
     FusedGateUpSiluDpas @ W4a16Gemv ; sub1!(H::FusedGateUpSiluDpas, "launch_fused_gate_up_silu_dpasERN"),
 
-    // MoeW3a16
-    MoeW3a16GateUpSwiglu { sk_idx: usize, softcap: bool } @ MoeW3a16 [6] => sk_idx * 2 + softcap as usize ;
-        |t, u| t.for_sk_bool(u, &SK_MOE_GU, |sk_idx, softcap| H::MoeW3a16GateUpSwiglu { sk_idx, softcap }, |sk, b| format!("launch_moe_w3a16_gate_up_swiglu_implILi{sk}ELb{b}E")),
-    MoeW3a16DownAccum { sk_idx: usize } @ MoeW3a16 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW3a16DownAccum { sk_idx }, |sk| format!("launch_moe_w3a16_down_accum_implILi{sk}EE")),
-    MoeW3a16GateUpSwigluXmx { softcap: bool } @ MoeW3a16 [2] => softcap as usize ;
-        |t, u| t.for_bool(u, |softcap| H::MoeW3a16GateUpSwigluXmx { softcap }, |b| format!("launch_moe_w3a16_gate_up_swiglu_xmx_implILb{b}EE")),
-    MoeW3a16GateUpSwigluGrouped { sk_idx: usize, softcap: bool } @ MoeW3a16 [6] => sk_idx * 2 + softcap as usize ;
-        |t, u| t.for_sk_bool(u, &SK_MOE_GU, |sk_idx, softcap| H::MoeW3a16GateUpSwigluGrouped { sk_idx, softcap }, |sk, b| format!("launch_moe_w3a16_gate_up_swiglu_grouped_implILi{sk}ELb{b}EE")),
+    // MoeW3a16 (10)
+    MoeW3a16GateUpSwiglu { sk8: bool } @ MoeW3a16 [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeW3a16GateUpSwiglu { sk8: i == 1 }, |sk| format!("launch_moe_w3a16_gate_up_swiglu_implILi{sk}EE")),
+    MoeW3a16DownAccum { sk2: bool } @ MoeW3a16 [2] => sk2 as usize ;
+        |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW3a16DownAccum { sk2: i == 1 }, |sk| format!("launch_moe_w3a16_down_accum_implILi{sk}EE")),
+    MoeW3a16GateUpSwigluXmx @ MoeW3a16 ; sub1!(H::MoeW3a16GateUpSwigluXmx, "launch_moe_w3a16_gate_up_swiglu_xmx_implERN"),
+    MoeW3a16GateUpSwigluGrouped { sk8: bool } @ MoeW3a16 [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeW3a16GateUpSwigluGrouped { sk8: i == 1 }, |sk| format!("launch_moe_w3a16_gate_up_swiglu_grouped_implILi{sk}EE")),
     MoeW3a16DownGroupedXmxStage1 @ MoeW3a16 ; sub1!(H::MoeW3a16DownGroupedXmxStage1, "launch_moe_w3a16_down_grouped_xmx_stage1ERN"),
-    MoeW3a16DownGroupedStage1 { sk_idx: usize } @ MoeW3a16 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW3a16DownGroupedStage1 { sk_idx }, |sk| format!("launch_moe_w3a16_down_grouped_stage1ILi{sk}EE")),
-    MoeW3a16DownReduceStage2 { vec64: bool } @ MoeW3a16 [2] => vec64 as usize ; |t, u| {
-        for vec64 in [false, true] {
-            let mock = if vec64 {
-                "_ZTS_mock_moe_slots_v1_abi_launch_moe_w3a16_down_reduce_stage2ERN_E_"
-            } else {
-                "_ZTS_mock_moe_slots_v1_abi_launch_moe_w3a16_down_reduce_stage2ERN_E0_"
-            };
-            t.pred_esimd(H::MoeW3a16DownReduceStage2 { vec64 }, u, mock, |k| is_esimd_sub(k, "launch_moe_w3a16_down_reduce_stage2ERN") && (k.name.ends_with("0_") != vec64));
-        }
-    },
+    MoeW3a16DownGroupedStage1 { sk4: bool } @ MoeW3a16 [2] => sk4 as usize ;
+        |t, u| t.for_sk(u, &SK_1_4, |i| H::MoeW3a16DownGroupedStage1 { sk4: i == 1 }, |sk| format!("launch_moe_w3a16_down_grouped_stage1ILi{sk}EE")),
 
-    // MoeW4a16
-    MoeW4a16DownAccum { sk_idx: usize } @ MoeW4a16 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16DownAccum { sk_idx }, |sk| format!("launch_moe_down_accum_implILi{sk}EE")),
-    MoeW4a16DownAccumHcInject { sk_idx: usize } @ MoeW4a16 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16DownAccumHcInject { sk_idx }, |sk| format!("launch_moe_down_accum_hc_inject_implILi{sk}EE")),
+    // MoeW4a16 (24)
+    MoeW4a16DownAccum { sk2: bool } @ MoeW4a16 [2] => sk2 as usize ;
+        |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW4a16DownAccum { sk2: i == 1 }, |sk| format!("launch_moe_down_accum_implILi{sk}EE")),
+    MoeW4a16DownAccumHcInject { sk2: bool } @ MoeW4a16 [2] => sk2 as usize ;
+        |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW4a16DownAccumHcInject { sk2: i == 1 }, |sk| format!("launch_moe_down_accum_hc_inject_implILi{sk}EE")),
     MoeBuildHotPackDev @ MoeW4a16 ; sub1!(H::MoeBuildHotPackDev, "launch_moe_build_hot_pack_dev"),
     MoeBuildBatchHotMetaDev @ MoeW4a16 ; sub1!(H::MoeBuildBatchHotMetaDev, "launch_moe_build_batch_hot_meta_devERN"),
     MoeBuildPrefillHotMetaDev @ MoeW4a16 ; sub1!(H::MoeBuildPrefillHotMetaDev, "launch_moe_build_prefill_hot_meta_dev"),
-    MoeW4a16GateUpSwiglu { sk_idx: usize, softcap: bool } @ MoeW4a16 [6] => sk_idx * 2 + softcap as usize ;
-        |t, u| t.for_sk_bool(u, &SK_MOE_GU, |sk_idx, softcap| H::MoeW4a16GateUpSwiglu { sk_idx, softcap }, |sk, b| format!("launch_moe_gate_up_swiglu_implILi{sk}ELb{b}EE")),
-    MoeW4a16GateUpSwigluXmx { softcap: bool } @ MoeW4a16 [2] => softcap as usize ;
-        |t, u| t.for_bool(u, |softcap| H::MoeW4a16GateUpSwigluXmx { softcap }, |b| format!("launch_moe_w4a16_gate_up_swiglu_xmx_implILb{b}EE")),
-    MoeW4a16GateUpSwigluGrouped { sk_idx: usize, softcap: bool } @ MoeW4a16 [6] => sk_idx * 2 + softcap as usize ;
-        |t, u| t.for_sk_bool(u, &SK_MOE_GU, |sk_idx, softcap| H::MoeW4a16GateUpSwigluGrouped { sk_idx, softcap }, |sk, b| format!("launch_moe_gate_up_swiglu_grouped_implILi{sk}ELb{b}EE")),
+    MoeW4a16GateUpSwiglu { sk8: bool } @ MoeW4a16 [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeW4a16GateUpSwiglu { sk8: i == 1 }, |sk| format!("launch_moe_gate_up_swiglu_implILi{sk}EE")),
+    MoeW4a16GateUpSwigluXmx @ MoeW4a16 ; sub1!(H::MoeW4a16GateUpSwigluXmx, "launch_moe_w4a16_gate_up_swiglu_xmx_implERN"),
+    MoeW4a16GateUpSwigluGrouped { sk8: bool } @ MoeW4a16 [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeW4a16GateUpSwigluGrouped { sk8: i == 1 }, |sk| format!("launch_moe_gate_up_swiglu_grouped_implILi{sk}EE")),
     MoeW4a16DownGroupedXmxStage1 @ MoeW4a16 ; sub1!(H::MoeW4a16DownGroupedXmxStage1, "launch_moe_w4a16_down_grouped_xmx_stage1ERN"),
-    MoeW4a16DownGroupedStage1 { sk_idx: usize } @ MoeW4a16 [4] => sk_idx ;
+    MoeW4a16DownGroupedStage1 { sk_idx: usize } @ MoeW4a16 [3] => sk_idx ;
         |t, u| t.for_sk(u, &SK_MOE_DN_GRP, |sk_idx| H::MoeW4a16DownGroupedStage1 { sk_idx }, |sk| format!("launch_moe_w4a16_down_grouped_stage1ILi{sk}EE")),
     MoeW4a16DownReduceStage2 { vec64: bool } @ MoeW4a16 [2] => vec64 as usize ; |t, u| {
         for vec64 in [false, true] {
@@ -204,57 +179,39 @@ hot_kernels! {
         t.sub(H::MoeW4a16DownReduceStage2HcInject { vec64: false }, u, "launch_moe_w4a16_down_reduce_stage2_hc_inject_implILi16ELi16EE");
         t.sub(H::MoeW4a16DownReduceStage2HcInject { vec64: true }, u, "launch_moe_w4a16_down_reduce_stage2_hc_inject_implILi64ELi8EE");
     },
-    MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx: usize } @ MoeW4a16 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx }, |sk| format!("launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_implILi{sk}EE")),
-    MoeW4a16DownMbHcInject { m_idx: usize, sk_idx: usize } @ MoeW4a16 [9] => m_idx * 3 + sk_idx ;
-        |t, u| t.for_range_sk(u, 2..=4, &SK_MOE_DN, |m_idx, sk_idx| H::MoeW4a16DownMbHcInject { m_idx, sk_idx }, |m, sk| format!("launch_moe_w4a16_down_mb_hc_inject_orderedILi{m}ELi{sk}EE")),
+    MoeW4a16DownReduceStage2HcInjectSharedDn { sk4: bool } @ MoeW4a16 [2] => sk4 as usize ;
+        |t, u| t.for_sk(u, &SK_1_4, |i| H::MoeW4a16DownReduceStage2HcInjectSharedDn { sk4: i == 1 }, |sk| format!("launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_implILi{sk}EE")),
+    MoeW4a16DownMbHcInject { sk2: bool } @ MoeW4a16 [2] => sk2 as usize ;
+        |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW4a16DownMbHcInject { sk2: i == 1 }, |sk| format!("launch_moe_w4a16_down_mb_hc_inject_orderedILi4ELi{sk}EE")),
 
-    // HcQsaPle
-    Dhc4FusedNormDownSilu { m_idx: usize, st10: bool } @ HcQsaPle [16] => m_idx * 2 + st10 as usize ;
-        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
-    Dhc4FusedUpGatedMix { m_idx: usize, sk_idx: usize } @ HcQsaPle [24] => m_idx * 3 + sk_idx ;
-        |t, u| t.for_range_sk(u, 1..=8, &[1, 2, 3], |m_idx, sk_idx| H::Dhc4FusedUpGatedMix { m_idx, sk_idx }, |m, sk| format!("launch_dhc4_fused_up_gated_mix_implILi{m}ELi{sk}EE")),
-    Dhc4Q8FusedNormDownSilu { m_idx: usize, st10: bool } @ HcQsaPle [16] => m_idx * 2 + st10 as usize ;
-        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4Q8FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_q8_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
-    Dhc4Q8FusedUpGatedMix { m_idx: usize, sk_idx: usize } @ HcQsaPle [24] => m_idx * 3 + sk_idx ;
-        |t, u| t.for_range_sk(u, 1..=8, &[1, 2, 3], |m_idx, sk_idx| H::Dhc4Q8FusedUpGatedMix { m_idx, sk_idx }, |m, sk| format!("launch_dhc4_q8_fused_up_gated_mix_implILi{m}ELi{sk}EE")),
+    // HcQsaPle (54)
+    Dhc4FusedNormDownSilu { m_tier: usize, st10: bool } @ HcQsaPle [6] => m_tier * 2 + st10 as usize ;
+        |t, u| t.for_vals_bool(u, &M_148, |m_tier, st10| H::Dhc4FusedNormDownSilu { m_tier, st10 }, |m, st10| format!("launch_dhc4_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
+    Dhc4FusedUpGatedMix { m_tier: usize, sk3: bool } @ HcQsaPle [6] => m_tier * 2 + sk3 as usize ;
+        |t, u| t.for_vals_bool(u, &M_148, |m_tier, sk3| H::Dhc4FusedUpGatedMix { m_tier, sk3 }, |m, sk3| format!("launch_dhc4_fused_up_gated_mix_implILi{m}ELi{}EE", if sk3 { 3 } else { 1 })),
+    Dhc4Q8FusedNormDownSilu { m_tier: usize, st10: bool } @ HcQsaPle [6] => m_tier * 2 + st10 as usize ;
+        |t, u| t.for_vals_bool(u, &M_148, |m_tier, st10| H::Dhc4Q8FusedNormDownSilu { m_tier, st10 }, |m, st10| format!("launch_dhc4_q8_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
+    Dhc4Q8FusedUpGatedMix { m_tier: usize, sk3: bool } @ HcQsaPle [6] => m_tier * 2 + sk3 as usize ;
+        |t, u| t.for_vals_bool(u, &M_148, |m_tier, sk3| H::Dhc4Q8FusedUpGatedMix { m_tier, sk3 }, |m, sk3| format!("launch_dhc4_q8_fused_up_gated_mix_implILi{m}ELi{}EE", if sk3 { 3 } else { 1 })),
     HcInputMix @ HcQsaPle ; sub1!(H::HcInputMix, "launch_hc_input_mix_implILi32ELi16EE"),
     HcBlockInject @ HcQsaPle ; sub1!(H::HcBlockInject, "launch_hc_block_inject_implILi32ELi16EE"),
-    HcDualBlockInject { chunk64: bool, has_res: bool, has_b: bool } @ HcQsaPle [8] => (chunk64 as usize) * 4 + (has_res as usize) * 2 + has_b as usize ; |t, u| {
-        for (chunk64, c, l) in [(false, 32, 16), (true, 64, 8)] {
-            for has_res in [false, true] {
-                for has_b in [false, true] {
-                    t.sub(H::HcDualBlockInject { chunk64, has_res, has_b }, u, &format!("launch_hc_dual_block_inject_implILi{c}ELi{l}ELb{}ELb{}EE", usize::from(has_res), usize::from(has_b)));
-                }
-            }
-        }
+    HcDualBlockInject { chunk64: bool } @ HcQsaPle [2] => chunk64 as usize ; |t, u| {
+        t.sub(H::HcDualBlockInject { chunk64: false }, u, "launch_hc_dual_block_inject_implILi32ELi16EE");
+        t.sub(H::HcDualBlockInject { chunk64: true }, u, "launch_hc_dual_block_inject_implILi64ELi8EE");
     },
     Dhc4StreamRmsnormInjectPost @ HcQsaPle ; sub1!(H::Dhc4StreamRmsnormInjectPost, "launch_dhc_4stream_rmsnorm_inject_postERN"),
     DhcSiluPad @ HcQsaPle ; sub1!(H::DhcSiluPad, "launch_dhc_silu_padERN"),
     DhcGatedMix @ HcQsaPle ; sub1!(H::DhcGatedMix, "launch_dhc_gated_mixERN"),
-    GdnAbProjF16 { cm_idx: usize, k40: bool } @ HcQsaPle [16] => cm_idx * 2 + k40 as usize ;
-        |t, u| t.for_range_bool(u, 1..=8, |cm_idx, k40| H::GdnAbProjF16 { cm_idx, k40 }, |m, k40| format!("launch_gdn_ab_proj_f16_implILi{m}ELi{}EE", if k40 { 40 } else { 16 })),
-    MoeRouter512TopkStage1 { m_idx: usize } @ HcQsaPle [8] => m_idx ; |t, u| {
-        for m_idx in 0..8 {
-            let pat = format!("launch_moe_router_512_topk_implILi{}EE", m_idx + 1);
-            let mock = format!("_ZTS_mock_{pat}_nd_itemILi1EEEE_");
-            t.pred_esimd(H::MoeRouter512TopkStage1 { m_idx }, u, &mock, |k| is_esimd_sub(k, &pat) && k.name.ends_with("nd_itemILi1EEEE_"));
-        }
-    },
-    MoeRouter512TopkStage2 { m_idx: usize } @ HcQsaPle [8] => m_idx ; |t, u| {
-        for m_idx in 0..8 {
-            let pat = format!("launch_moe_router_512_topk_implILi{}EE", m_idx + 1);
-            let mock = format!("_ZTS_mock_{pat}_nd_itemILi1EEEE0_");
-            t.pred_esimd(H::MoeRouter512TopkStage2 { m_idx }, u, &mock, |k| is_esimd_sub(k, &pat) && k.name.ends_with("nd_itemILi1EEEE0_"));
-        }
-    },
-    MoeRouter512TopkM2Stage2Meta @ HcQsaPle ; sub1!(H::MoeRouter512TopkM2Stage2Meta, "launch_moe_router_512_topk_m2_stage2_metaERN"),
-    MoeRouter512TopkMbStage2Meta { m_idx: usize } @ HcQsaPle [2] => m_idx ;
-        |t, u| t.for_range(u, 3..=4, |m_idx| H::MoeRouter512TopkMbStage2Meta { m_idx }, |m| format!("launch_moe_router_512_topk_mb_stage2_meta_implILi{m}EE")),
+    GdnAbProjF16 { m4: bool, k40: bool } @ HcQsaPle [4] => (m4 as usize) * 2 + k40 as usize ;
+        |t, u| t.for_vals_bool(u, &M_14, |mi, k40| H::GdnAbProjF16 { m4: mi == 1, k40 }, |m, k40| format!("launch_gdn_ab_proj_f16_implILi{m}ELi{}EE", if k40 { 40 } else { 16 })),
+    MoeRouter512TopkStage1 { m_tier: usize } @ HcQsaPle [3] => m_tier ;
+        |t, u| t.for_vals(u, &M_148, |m_tier| H::MoeRouter512TopkStage1 { m_tier }, |m| format!("launch_moe_router_512_topk_stage1_implILi{m}EE")),
+    MoeRouter512TopkStage2 @ HcQsaPle ; sub1!(H::MoeRouter512TopkStage2, "launch_moe_router_512_topk_stage2ERN"),
+    MoeRouter512TopkMbStage2Meta @ HcQsaPle ; sub1!(H::MoeRouter512TopkMbStage2Meta, "launch_moe_router_512_topk_mb_stage2_metaERN"),
     MoeRouter512TopkPrefillStage1 @ HcQsaPle ; pred1!(H::MoeRouter512TopkPrefillStage1, "_ZTS_mock_launch_moe_router_512_topk_prefill_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_moe_router_512_topk_prefill") && k.name.contains("nd_itemILi2E")),
     MoeRouter512TopkPrefillStage2 @ HcQsaPle ; pred1!(H::MoeRouter512TopkPrefillStage2, "_ZTS_mock_launch_moe_router_512_topk_prefill_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_moe_router_512_topk_prefill") && k.name.contains("nd_itemILi1E")),
-    MoeRouterStage1WithSharedGu { m_idx: usize } @ HcQsaPle [4] => m_idx ;
-        |t, u| t.for_range(u, 1..=4, |m_idx| H::MoeRouterStage1WithSharedGu { m_idx }, |m| format!("launch_moe_router_stage1_with_shared_gu_implILi{m}EE")),
+    MoeRouterStage1WithSharedGu { m4: bool } @ HcQsaPle [2] => m4 as usize ;
+        |t, u| t.for_vals(u, &M_14, |mi| H::MoeRouterStage1WithSharedGu { m4: mi == 1 }, |m| format!("launch_moe_router_stage1_with_shared_gu_implILi{m}EE")),
     MoeRouterStage1SharedGuGateM1 @ HcQsaPle ; sub1!(H::MoeRouterStage1SharedGuGateM1, "launch_moe_router_stage1_shared_gu_gate_m1ERN"),
     MoeRouterStage2Fast256M1 @ HcQsaPle ; sub1!(H::MoeRouterStage2Fast256M1, "launch_moe_router_stage2_fast_256_m1ERN"),
     MoeRouterStage2Fast512M1 @ HcQsaPle ; sub1!(H::MoeRouterStage2Fast512M1, "launch_moe_router_stage2_fast_512_m1ERN"),
@@ -266,77 +223,50 @@ hot_kernels! {
     QsaIndexerScoreTopkBatchedStage1 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkBatchedStage1, env("_ZTS_mock_launch_qsa_indexer_score_topk_batchedERN_s1_", 1, 0), |k| k.simd_size == 1 && k.slm_size == 0 && k.name.contains("launch_qsa_indexer_score_topk_batchedER")),
     QsaIndexerScoreTopkBatchedStage2 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkBatchedStage2, env("_ZTS_mock_launch_qsa_indexer_score_topk_batchedERN_s2_", 1, 1024), |k| k.simd_size == 1 && k.slm_size > 0 && k.name.contains("launch_qsa_indexer_score_topk_batchedER")),
 
-    // GatedDeltanet
-    GdnConv1dSilu { has_bias: bool } @ GatedDeltanet [2] => has_bias as usize ;
-        |t, u| t.for_bool(u, |has_bias| H::GdnConv1dSilu { has_bias }, |b| format!("launch_gdn_conv1d_silu_implILb{b}EE")),
-    GdnAbConv1dSiluFused { m_idx: usize, has_bias: bool } @ GatedDeltanet [8] => m_idx * 2 + has_bias as usize ;
-        |t, u| t.for_range_bool(u, 1..=4, |m_idx, has_bias| H::GdnAbConv1dSiluFused { m_idx, has_bias }, |m, b| format!("launch_gdn_ab_conv1d_silu_fused_implILi{m}ELb{}EE", usize::from(b))),
-    GdnRecurrentM1 { gate_idx: usize } @ GatedDeltanet [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::GdnRecurrentM1 { gate_idx }, |g| format!("launch_gdn_recurrent_m1{g}E")),
-    GdnRecurrentM2PingPong { gate_idx: usize } @ GatedDeltanet [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::GdnRecurrentM2PingPong { gate_idx }, |g| format!("launch_gdn_recurrent_m2_pingpong{g}E")),
-    GdnRecurrentBatched { gate_idx: usize } @ GatedDeltanet [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::GdnRecurrentBatched { gate_idx }, |g| format!("launch_gdn_recurrent_batched{g}E")),
-    GdnRecurrentBatchedPingPong { gate_idx: usize } @ GatedDeltanet [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::GdnRecurrentBatchedPingPong { gate_idx }, |g| format!("launch_gdn_recurrent_batched_pingpong{g}E")),
+    // GatedDeltanet (11)
+    GdnConv1dSilu @ GatedDeltanet ; sub1!(H::GdnConv1dSilu, "launch_gdn_conv1d_silu_implERN"),
+    GdnAbConv1dSiluFused { m4: bool } @ GatedDeltanet [2] => m4 as usize ;
+        |t, u| t.for_vals(u, &M_14, |mi| H::GdnAbConv1dSiluFused { m4: mi == 1 }, |m| format!("launch_gdn_ab_conv1d_silu_fused_implILi{m}EE")),
+    GdnRecurrentM1 @ GatedDeltanet ; sub1!(H::GdnRecurrentM1, "launch_gdn_recurrent_m1ERN"),
+    GdnRecurrentM2PingPong @ GatedDeltanet ; sub1!(H::GdnRecurrentM2PingPong, "launch_gdn_recurrent_m2_pingpongERN"),
+    GdnRecurrentBatched @ GatedDeltanet ; sub1!(H::GdnRecurrentBatched, "launch_gdn_recurrent_batchedERN"),
+    GdnRecurrentBatchedPingPong @ GatedDeltanet ; sub1!(H::GdnRecurrentBatchedPingPong, "launch_gdn_recurrent_batched_pingpongERN"),
     GdnStateCopy @ GatedDeltanet ; sub1!(H::GdnStateCopy, "launch_gdn_state_copy"),
-    GdnChunkedPrefillStageA { gate_idx: usize } @ GatedDeltanet [3] => gate_idx ; |t, u| {
-        for (gate_idx, (gc, gf)) in GATES.into_iter().enumerate() {
-            let pat = format!("launch_gdn_chunked_prefill_implILNS_12AttnGateTypeE{gc}ELb{gf}EE");
-            let mock = format!("_ZTS_mock_{pat}_nd_itemILi2EEEE_");
-            t.pred_esimd(H::GdnChunkedPrefillStageA { gate_idx }, u, &mock, |k| is_esimd_sub(k, &pat) && k.name.contains("nd_itemILi2E"));
-        }
-    },
-    GdnChunkedPrefillStageB { gate_idx: usize } @ GatedDeltanet [3] => gate_idx ; |t, u| {
-        for (gate_idx, (gc, gf)) in GATES.into_iter().enumerate() {
-            let pat = format!("launch_gdn_chunked_prefill_implILNS_12AttnGateTypeE{gc}ELb{gf}EE");
-            let mock = format!("_ZTS_mock_{pat}_nd_itemILi1EEEE_");
-            t.pred_esimd(H::GdnChunkedPrefillStageB { gate_idx }, u, &mock, |k| is_esimd_sub(k, &pat) && k.name.contains("nd_itemILi1E"));
-        }
-    },
+    GdnChunkedPrefillStageA @ GatedDeltanet ; pred1!(H::GdnChunkedPrefillStageA, "_ZTS_mock_launch_gdn_chunked_prefill_implERN_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_gdn_chunked_prefill_implERN") && k.name.contains("nd_itemILi2E")),
+    GdnChunkedPrefillStageB @ GatedDeltanet ; pred1!(H::GdnChunkedPrefillStageB, "_ZTS_mock_launch_gdn_chunked_prefill_implERN_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_gdn_chunked_prefill_implERN") && k.name.contains("nd_itemILi1E")),
     GdnRestoreAndReplay36l @ GatedDeltanet ; sub1!(H::GdnRestoreAndReplay36l, "launch_gdn_restore_and_replay_36l_implILb1EE"),
 
-    // GqaRope
-    PropeKvwrite { has_qk_norm: bool, kv_idx: usize } @ GqaRope [6] => (has_qk_norm as usize) * 3 + kv_idx ;
-        |t, u| t.for_bool_kv(u, |has_qk_norm, kv_idx| H::PropeKvwrite { has_qk_norm, kv_idx }, |b, kv| format!("launch_qwen38_qknorm_prope_kvwrite_implILb{b}ELNS_11KvQuantModeE{kv}EE")),
-    PropeKvwriteWithIdx { has_qk_norm: bool, kv_idx: usize } @ GqaRope [6] => (has_qk_norm as usize) * 3 + kv_idx ;
-        |t, u| t.for_bool_kv(u, |has_qk_norm, kv_idx| H::PropeKvwriteWithIdx { has_qk_norm, kv_idx }, |b, kv| format!("launch_qwen38_qknorm_prope_kvwrite_with_idx_implILb{b}ELNS_11KvQuantModeE{kv}EE")),
-    Gqa256Decode { gate_idx: usize, kv_idx: usize } @ GqaRope [9] => gate_idx * 3 + kv_idx ;
-        |t, u| t.for_gate_kv(u, |gate_idx, kv_idx| H::Gqa256Decode { gate_idx, kv_idx }, |g, kv| format!("launch_qwen38_gqa_decode_256_impl{g}LNS_11KvQuantModeE{kv}EE")),
+    // GqaRope (24)
+    PropeKvwrite @ GqaRope ; sub1!(H::PropeKvwrite, "launch_qwen38_qknorm_prope_kvwrite_implERN"),
+    PropeKvwriteWithIdx @ GqaRope ; sub1!(H::PropeKvwriteWithIdx, "launch_qwen38_qknorm_prope_kvwrite_with_idx_implERN"),
+    Gqa256Decode { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256Decode { kv_idx }, |kv| format!("launch_qwen38_gqa_decode_256_implILNS_11KvQuantModeE{kv}EE")),
     Gqa256DecodeSplitS1 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
-        |t, u| t.for_kv(u, |kv_idx| H::Gqa256DecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_decode_256_split_s1_implILi16ELi8ELNS_11KvQuantModeE{kv}EE")),
-    Gqa256DecodeSplitS1Sub4 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
-        |t, u| t.for_kv(u, |kv_idx| H::Gqa256DecodeSplitS1Sub4 { kv_idx }, |kv| format!("launch_qwen38_gqa_decode_256_split_s1_implILi16ELi4ELNS_11KvQuantModeE{kv}EE")),
-    Gqa256DecodeSplitS2 { gate_idx: usize } @ GqaRope [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::Gqa256DecodeSplitS2 { gate_idx }, |g| format!("launch_qwen38_gqa_decode_256_split_s2_impl{g}Li16EE")),
-    Gqa256SparseDecode { gate_idx: usize, kv_idx: usize } @ GqaRope [9] => gate_idx * 3 + kv_idx ;
-        |t, u| t.for_gate_kv(u, |gate_idx, kv_idx| H::Gqa256SparseDecode { gate_idx, kv_idx }, |g, kv| format!("launch_qwen38_gqa_sparse_decode_256_impl{g}Li{GQA256_SPLITS}ELNS_11KvQuantModeE{kv}EE")),
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256DecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_decode_256_split_s1_implILi16ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256DecodeSplitS2 @ GqaRope ; sub1!(H::Gqa256DecodeSplitS2, "launch_qwen38_gqa_decode_256_split_s2_implILi16EE"),
+    Gqa256SparseDecode { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256SparseDecode { kv_idx }, |kv| format!("launch_qwen38_gqa_sparse_decode_256_implILi{GQA256_SPLITS}ELNS_11KvQuantModeE{kv}EE")),
     Gqa256SparseDecodeSplitS1 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
-        |t, u| t.for_kv(u, |kv_idx| H::Gqa256SparseDecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi8ELNS_11KvQuantModeE{kv}EE")),
-    Gqa256SparseDecodeSplitS1Sub4 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
-        |t, u| t.for_kv(u, |kv_idx| H::Gqa256SparseDecodeSplitS1Sub4 { kv_idx }, |kv| format!("launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi4ELNS_11KvQuantModeE{kv}EE")),
-    Gqa256UsmSparseDecode { gate_idx: usize, kv_idx: usize } @ GqaRope [9] => gate_idx * 3 + kv_idx ;
-        |t, u| t.for_gate_kv(u, |gate_idx, kv_idx| H::Gqa256UsmSparseDecode { gate_idx, kv_idx }, |g, kv| format!("launch_qwen38_gqa_usm_sparse_decode_256_impl{g}Li{GQA256_SPLITS}ELNS_11KvQuantModeE{kv}EE")),
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256SparseDecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256UsmSparseDecode { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256UsmSparseDecode { kv_idx }, |kv| format!("launch_qwen38_gqa_usm_sparse_decode_256_implILi{GQA256_SPLITS}ELNS_11KvQuantModeE{kv}EE")),
     Gqa256UsmSparseDecodeSplitS1 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
-        |t, u| t.for_kv(u, |kv_idx| H::Gqa256UsmSparseDecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi8ELNS_11KvQuantModeE{kv}EE")),
-    Gqa256UsmSparseDecodeSplitS1Sub4 { kv_idx: usize } @ GqaRope [3] => kv_idx ;
-        |t, u| t.for_kv(u, |kv_idx| H::Gqa256UsmSparseDecodeSplitS1Sub4 { kv_idx }, |kv| format!("launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi4ELNS_11KvQuantModeE{kv}EE")),
-    Gqa256Prefill { gate_idx: usize, kv_idx: usize } @ GqaRope [9] => gate_idx * 3 + kv_idx ;
-        |t, u| t.for_gate_kv(u, |gate_idx, kv_idx| H::Gqa256Prefill { gate_idx, kv_idx }, |g, kv| format!("launch_qwen38_gqa_prefill_256_impl{g}LNS_11KvQuantModeE{kv}EE")),
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256UsmSparseDecodeSplitS1 { kv_idx }, |kv| format!("launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELNS_11KvQuantModeE{kv}EE")),
+    Gqa256Prefill { kv_idx: usize } @ GqaRope [3] => kv_idx ;
+        |t, u| t.for_kv(u, |kv_idx| H::Gqa256Prefill { kv_idx }, |kv| format!("launch_qwen38_gqa_prefill_256_implILNS_11KvQuantModeE{kv}EE")),
 
-    // NormsRope
+    // NormsRope (13)
     RmsnormFast { idx: usize } @ NormsRope [4] => idx ;
         |t, u| t.for_pairs(u, &RMS_FAST, |idx| H::RmsnormFast { idx }, |th, mc| format!("launch_rmsnorm_fastILi{th}ELi{mc}EE")),
     RmsnormGeneric @ NormsRope ; sub1!(H::RmsnormGeneric, "launch_rmsnormERN"),
     ResidualAddF16 @ NormsRope ; pred1!(H::ResidualAddF16, "_ZTS_mock_launch_residual_add_f16_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_residual_add_f16") && k.name.contains("nd_itemILi1EEEE_")),
-    FusedQknormRopeKvwrite { has_qk_norm: bool, kv_idx: usize } @ NormsRope [6] => (has_qk_norm as usize) * 3 + kv_idx ;
-        |t, u| t.for_bool_kv(u, |has_qk_norm, kv_idx| H::FusedQknormRopeKvwrite { has_qk_norm, kv_idx }, |b, kv| format!("launch_fused_qknorm_rope_kvwrite_implILb0ELb{b}ELNS_11KvQuantModeE{kv}EE")),
+    FusedQknormRopeKvwrite @ NormsRope ; sub1!(H::FusedQknormRopeKvwrite, "launch_fused_qknorm_rope_kvwrite_implERN"),
     CaptureAuxSlice @ NormsRope ; pred1!(H::CaptureAuxSlice, "_ZTS_mock_launch_capture_aux_slice_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_capture_aux_slice") && k.name.contains("nd_itemILi2EEEE_")),
     Eagle3DualRmsnormConcatFast { idx: usize } @ NormsRope [4] => idx ;
         |t, u| t.for_pairs(u, &RMS_FAST, |idx| H::Eagle3DualRmsnormConcatFast { idx }, |th, mc| format!("launch_eagle3_dual_rmsnorm_concat_fastILi{th}ELi{mc}EE")),
     Eagle3DualRmsnormConcatGeneric @ NormsRope ; sub1!(H::Eagle3DualRmsnormConcatGeneric, "launch_eagle3_dual_rmsnorm_concatERN"),
 
-    // EmbedSample
+    // EmbedSample (25)
     DenseF16 @ EmbedSample ; sub1!(H::DenseF16, "launch_dense_f16ERN"),
     EmbedLookup @ EmbedSample ; pred1!(H::EmbedLookup, env("_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_", 16, 0), |k| k.name == "_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_"),
     GpuArgmaxF16Single @ EmbedSample ; pred1!(H::GpuArgmaxF16Single, "_ZTS_mock_launch_gpu_argmax_f16_nd_itemILi2EEEE0_", |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.contains("nd_itemILi2EEEE0_")),
@@ -349,36 +279,31 @@ hot_kernels! {
     GpuArgmaxTop1ProbF32Stage2 @ EmbedSample ; sub1!(H::GpuArgmaxTop1ProbF32Stage2, "launch_gpu_argmax_top1_prob_f32_stage2"),
     F16ToF32Vec8 @ EmbedSample ; pred1!(H::F16ToF32Vec8, env("_ZTS_mock_launch_f16_to_f32_nd_itemILi1EEEE_", 16, 0), |k| k.name.contains("launch_f16_to_f32") && k.name.contains("nd_item")),
     F16ToF32Scalar @ EmbedSample ; pred1!(H::F16ToF32Scalar, env("_ZTS_mock_launch_f16_to_f32_scalar_", 16, 0), |k| k.name.contains("launch_f16_to_f32") && !k.name.contains("nd_item") && !k.name.contains("Rounded")),
-    Q8LmHeadVerify { m_idx: usize, sk4: bool } @ EmbedSample [14] => m_idx * 2 + sk4 as usize ;
-        |t, u| t.for_range_bool(u, 2..=8, |m_idx, sk4| H::Q8LmHeadVerify { m_idx, sk4 }, |m, sk4| format!("launch_q8_lm_head_verify_slmILi{m}ELi{}EE", if sk4 { 4 } else { 2 })),
+    Q8LmHeadVerify { m8: bool } @ EmbedSample [2] => m8 as usize ;
+        |t, u| t.for_vals(u, &M_48, |mi| H::Q8LmHeadVerify { m8: mi == 1 }, |m| format!("launch_q8_lm_head_verify_slmILi{m}ELi4EE")),
     Q8LmHeadSlm { sk4: bool } @ EmbedSample [2] => sk4 as usize ;
         |t, u| t.for_bool(u, |sk4| H::Q8LmHeadSlm { sk4 }, |b| format!("launch_q8_lm_head_slmILi{}EE", if b == 1 { 4 } else { 2 })),
-    Q8G128LinearF16 { split_k_idx: usize } @ EmbedSample [4] => split_k_idx ;
-        |t, u| t.for_sk(u, &SK_Q8_LINEAR, |split_k_idx| H::Q8G128LinearF16 { split_k_idx }, |sk| format!("launch_q8_g128_linear_f16_slmILi{sk}EE")),
-    Q8G128LinearF16Verify { m_idx: usize, split_k_idx: usize } @ EmbedSample [28] => m_idx * 4 + split_k_idx ;
-        |t, u| t.for_range_sk(u, 2..=8, &SK_Q8_LINEAR, |m_idx, split_k_idx| H::Q8G128LinearF16Verify { m_idx, split_k_idx }, |m, sk| format!("launch_q8_g128_linear_f16_verify_slmILi{m}ELi{sk}EE")),
+    Q8G128LinearF16 { sk8: bool } @ EmbedSample [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::Q8G128LinearF16 { sk8: i == 1 }, |sk| format!("launch_q8_g128_linear_f16_slmILi{sk}EE")),
+    Q8G128LinearF16Verify { m8: bool, sk8: bool } @ EmbedSample [4] => (m8 as usize) * 2 + sk8 as usize ;
+        |t, u| t.for_vals_sk(u, &M_48, &SK_1_8, |mi, si| H::Q8G128LinearF16Verify { m8: mi == 1, sk8: si == 1 }, |m, sk| format!("launch_q8_g128_linear_f16_verify_slmILi{m}ELi{sk}EE")),
     Q8G128DpasPrefillSlm @ EmbedSample ; sub1!(H::Q8G128DpasPrefillSlm, "launch_q8_g128_dpas_prefill_slmE"),
-    Q8G128GateUpSiluF16 { split_k_idx: usize } @ EmbedSample [4] => split_k_idx ;
-        |t, u| t.for_sk(u, &SK_Q8_LINEAR, |split_k_idx| H::Q8G128GateUpSiluF16 { split_k_idx }, |sk| format!("launch_q8_g128_gate_up_silu_f16_slmILi{sk}EE")),
+    Q8G128GateUpSiluF16 { sk8: bool } @ EmbedSample [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::Q8G128GateUpSiluF16 { sk8: i == 1 }, |sk| format!("launch_q8_g128_gate_up_silu_f16_slmILi{sk}EE")),
 
-    // Dflash2
+    // Dflash2 (21)
     GpuTopk64LogitsF16 @ Dflash2 ; pred1!(H::GpuTopk64LogitsF16, "_ZTS_mock_launch_gpu_topk64_logits_implIhalfE", |k| is_esimd_sub(k, "launch_gpu_topk64_logits_impl") && k.name.contains("half")),
     GpuTopk64LogitsF32 @ Dflash2 ; sub1!(H::GpuTopk64LogitsF32, "launch_gpu_topk64_logits_implIfE"),
     Dflash2KvAppend @ Dflash2 ; sub1!(H::Dflash2KvAppend, "launch_dflash2_kv_appendERN"),
     Dflash2RmsnormF32ToF16 { idx: usize } @ Dflash2 [3] => idx ;
         |t, u| t.for_pairs(u, &DF2_RMS_FAST, |idx| H::Dflash2RmsnormF32ToF16 { idx }, |th, mc| format!("launch_dflash2_rmsnorm_f32_to_f16_fastILi{th}ELi{mc}EE")),
-    Dflash2FusedConvProjPrep { b_idx: usize } @ Dflash2 [8] => b_idx ;
-        |t, u| t.for_range(u, 1..=8, |b_idx| H::Dflash2FusedConvProjPrep { b_idx }, |b| format!("launch_dflash2_fused_conv_proj_prep_implILi{b}EE")),
-    Dflash2FusedRmsnormConvPrep { b_idx: usize } @ Dflash2 [8] => b_idx ;
-        |t, u| t.for_range(u, 1..=8, |b_idx| H::Dflash2FusedRmsnormConvPrep { b_idx }, |b| format!("launch_dflash2_fused_rmsnorm_conv_prep_implILi{b}EE")),
+    Dflash2FusedConvProjPrep { m_tier: usize } @ Dflash2 [3] => m_tier ;
+        |t, u| t.for_vals(u, &M_148, |m_tier| H::Dflash2FusedConvProjPrep { m_tier }, |b| format!("launch_dflash2_fused_conv_proj_prep_implILi{b}EE")),
+    Dflash2FusedRmsnormConvPrep { m_tier: usize } @ Dflash2 [3] => m_tier ;
+        |t, u| t.for_vals(u, &M_148, |m_tier| H::Dflash2FusedRmsnormConvPrep { m_tier }, |b| format!("launch_dflash2_fused_rmsnorm_conv_prep_implILi{b}EE")),
     Dflash2FusedQkvBidirAttnDev @ Dflash2 ; sub1!(H::Dflash2FusedQkvBidirAttnDev, "launch_dflash2_fused_qkv_bidir_attn_devERN"),
-    Dflash2FusedConvFinishRmsnorm { idx: usize, has_conv: bool } @ Dflash2 [6] => idx * 2 + has_conv as usize ; |t, u| {
-        for (idx, (th, mc)) in DF2_RMS_FAST.into_iter().enumerate() {
-            for has_conv in [false, true] {
-                t.sub(H::Dflash2FusedConvFinishRmsnorm { idx, has_conv }, u, &format!("launch_dflash2_fused_conv_finish_rmsnorm_fastILi{th}ELi{mc}ELb{}EE", usize::from(has_conv)));
-            }
-        }
-    },
+    Dflash2FusedConvFinishRmsnorm { idx: usize } @ Dflash2 [3] => idx ;
+        |t, u| t.for_pairs(u, &DF2_RMS_FAST, |idx| H::Dflash2FusedConvFinishRmsnorm { idx }, |th, mc| format!("launch_dflash2_fused_conv_finish_rmsnorm_fastILi{th}ELi{mc}EE")),
     Dflash2TopkCandidatesStage1 { is_f16: bool } @ Dflash2 [2] => is_f16 as usize ; |t, u| {
         for (is_f16, pat) in [(false, "launch_dflash2_topk_candidatesERN"), (true, "launch_dflash2_topk_candidates_f16ERN")] {
             let mock = format!("_ZTS_mock_{pat}_E_");
@@ -393,60 +318,59 @@ hot_kernels! {
     },
     Dflash2SelectorGates @ Dflash2 ; sub1!(H::Dflash2SelectorGates, "launch_dflash2_selector_gatesERN"),
 
-    // FlashAttn
-    GqaFlashDecodingSlm { sk_idx: usize, kv_idx: usize } @ FlashAttn [9] => sk_idx * 3 + kv_idx ;
-        |t, u| t.for_sk_kv(u, &SK_FLASH, |sk_idx, kv_idx| H::GqaFlashDecodingSlm { sk_idx, kv_idx }, |sk, kv| format!("launch_gqa_flash_decoding_slmILi{sk}ELNS_11KvQuantModeE{kv}EE")),
+    // FlashAttn (18)
+    GqaFlashDecodingSlm { sk16: bool, kv_idx: usize } @ FlashAttn [6] => (sk16 as usize) * 3 + kv_idx ;
+        |t, u| t.for_sk_kv(u, &SK_1_16, |i, kv_idx| H::GqaFlashDecodingSlm { sk16: i == 1, kv_idx }, |sk, kv| format!("launch_gqa_flash_decoding_slmILi{sk}ELNS_11KvQuantModeE{kv}EE")),
     GqaGroupFlashDecoding { gqa_idx: usize, kv_idx: usize } @ FlashAttn [9] => gqa_idx * 3 + kv_idx ;
         |t, u| t.for_sk_kv(u, &GQA_FLASH, |gqa_idx, kv_idx| H::GqaGroupFlashDecoding { gqa_idx, kv_idx }, |gqa, kv| format!("launch_gqa_group_flash_decodingILi{gqa}ELi8ELNS_11KvQuantModeE{kv}EE")),
     GqaXmxPrefill128 { kv_idx: usize } @ FlashAttn [3] => kv_idx ;
         |t, u| t.for_kv(u, |kv_idx| H::GqaXmxPrefill128 { kv_idx }, |kv| format!("xmx_prefill_forward_implILNS_11KvQuantModeE{kv}EE")),
 
-    // SwaAttn
-    SwaAttnDecode { sk_idx: usize, use_proj: bool } @ SwaAttn [8] => sk_idx * 2 + use_proj as usize ;
-        |t, u| t.for_sk_bool(u, &SK_INKLING, |sk_idx, use_proj| H::SwaAttnDecode { sk_idx, use_proj }, |sk, b| format!("launch_inkling_attn_decode_implILi{sk}ELb{b}EE")),
-    SwaAttnVerify { sk_idx: usize, use_proj: bool } @ SwaAttn [8] => sk_idx * 2 + use_proj as usize ;
-        |t, u| t.for_sk_bool(u, &SK_INKLING, |sk_idx, use_proj| H::SwaAttnVerify { sk_idx, use_proj }, |sk, b| format!("launch_inkling_attn_verify_implILi{sk}ELb{b}EE")),
-    SwaAttnDecodeQ8 { sk_idx: usize, use_proj: bool } @ SwaAttn [8] => sk_idx * 2 + use_proj as usize ;
-        |t, u| t.for_sk_bool(u, &SK_INKLING, |sk_idx, use_proj| H::SwaAttnDecodeQ8 { sk_idx, use_proj }, |sk, b| format!("launch_inkling_attn_decode_q8_implILi{sk}ELb{b}EE")),
-    SwaAttnVerifyQ8 { sk_idx: usize, use_proj: bool } @ SwaAttn [8] => sk_idx * 2 + use_proj as usize ;
-        |t, u| t.for_sk_bool(u, &SK_INKLING, |sk_idx, use_proj| H::SwaAttnVerifyQ8 { sk_idx, use_proj }, |sk, b| format!("launch_inkling_attn_verify_q8_implILi{sk}ELb{b}EE")),
+    // SwaAttn (8)
+    SwaAttnDecode { sk16: bool } @ SwaAttn [2] => sk16 as usize ;
+        |t, u| t.for_sk(u, &SK_1_16, |i| H::SwaAttnDecode { sk16: i == 1 }, |sk| format!("launch_inkling_attn_decode_implILi{sk}EE")),
+    SwaAttnVerify { sk16: bool } @ SwaAttn [2] => sk16 as usize ;
+        |t, u| t.for_sk(u, &SK_1_16, |i| H::SwaAttnVerify { sk16: i == 1 }, |sk| format!("launch_inkling_attn_verify_implILi{sk}EE")),
+    SwaAttnDecodeQ8 { sk16: bool } @ SwaAttn [2] => sk16 as usize ;
+        |t, u| t.for_sk(u, &SK_1_16, |i| H::SwaAttnDecodeQ8 { sk16: i == 1 }, |sk| format!("launch_inkling_attn_decode_q8_implILi{sk}EE")),
+    SwaAttnVerifyQ8 { sk16: bool } @ SwaAttn [2] => sk16 as usize ;
+        |t, u| t.for_sk(u, &SK_1_16, |i| H::SwaAttnVerifyQ8 { sk16: i == 1 }, |sk| format!("launch_inkling_attn_verify_q8_implILi{sk}EE")),
 
-    // Nvfp4
-    Nvfp4GemvSlm { sk_idx: usize } @ Nvfp4 [5] => sk_idx ;
+    // Nvfp4 (16)
+    Nvfp4GemvSlm { sk_idx: usize } @ Nvfp4 [3] => sk_idx ;
         |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::Nvfp4GemvSlm { sk_idx }, |sk| format!("launch_nvfp4_gemv_slmILi{sk}EE")),
-    Nvfp4DpasVerify { m_idx: usize, sk_idx: usize } @ Nvfp4 [28] => m_idx * 4 + sk_idx ;
-        |t, u| t.for_range_sk(u, 2..=8, &SK_Q8_LINEAR, |m_idx, sk_idx| H::Nvfp4DpasVerify { m_idx, sk_idx }, |m, sk| format!("launch_nvfp4_dpas_verify_slmILi{m}ELi{sk}EE")),
+    Nvfp4DpasVerify { m8: bool, sk8: bool } @ Nvfp4 [4] => (m8 as usize) * 2 + sk8 as usize ;
+        |t, u| t.for_vals_sk(u, &M_48, &SK_1_8, |mi, si| H::Nvfp4DpasVerify { m8: mi == 1, sk8: si == 1 }, |m, sk| format!("launch_nvfp4_dpas_verify_slmILi{m}ELi{sk}EE")),
     Nvfp4DpasPrefill @ Nvfp4 ; sub1!(H::Nvfp4DpasPrefill, "launch_nvfp4_dpas_prefillE"),
-    MoeNvfp4GateUpSwiglu { sk_idx: usize, softcap: bool } @ Nvfp4 [6] => sk_idx * 2 + softcap as usize ;
-        |t, u| t.for_sk_bool(u, &SK_MOE_GU, |sk_idx, softcap| H::MoeNvfp4GateUpSwiglu { sk_idx, softcap }, |sk, b| format!("launch_moe_nvfp4_gate_up_swiglu_implILi{sk}ELb{b}EE")),
-    MoeNvfp4DownAccum { sk_idx: usize } @ Nvfp4 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeNvfp4DownAccum { sk_idx }, |sk| format!("launch_moe_nvfp4_down_accum_implILi{sk}EE")),
-    MoeNvfp4DownSconvRes { sk_idx: usize } @ Nvfp4 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeNvfp4DownSconvRes { sk_idx }, |sk| format!("launch_moe_nvfp4_down_sconv_res_implILi{sk}EE")),
-    MoeNvfp4GateUpSwigluGrouped { softcap: bool } @ Nvfp4 [2] => softcap as usize ;
-        |t, u| t.for_bool(u, |softcap| H::MoeNvfp4GateUpSwigluGrouped { softcap }, |b| format!("launch_moe_nvfp4_gate_up_swiglu_grouped_xmxILb{b}EE")),
+    MoeNvfp4GateUpSwiglu { sk8: bool } @ Nvfp4 [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeNvfp4GateUpSwiglu { sk8: i == 1 }, |sk| format!("launch_moe_nvfp4_gate_up_swiglu_implILi{sk}EE")),
+    MoeNvfp4DownAccum { sk2: bool } @ Nvfp4 [2] => sk2 as usize ;
+        |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeNvfp4DownAccum { sk2: i == 1 }, |sk| format!("launch_moe_nvfp4_down_accum_implILi{sk}EE")),
+    MoeNvfp4DownSconvRes { sk2: bool } @ Nvfp4 [2] => sk2 as usize ;
+        |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeNvfp4DownSconvRes { sk2: i == 1 }, |sk| format!("launch_moe_nvfp4_down_sconv_res_implILi{sk}EE")),
+    MoeNvfp4GateUpSwigluGrouped @ Nvfp4 ; sub1!(H::MoeNvfp4GateUpSwigluGrouped, "launch_moe_nvfp4_gate_up_swiglu_grouped_xmxE"),
     MoeNvfp4DownGroupedStage1 @ Nvfp4 ; sub1!(H::MoeNvfp4DownGroupedStage1, "launch_moe_nvfp4_down_grouped_xmx_stage1E"),
 
-    // Mxfp4
-    MoeMxfp4GateUpSwiglu { sk_idx: usize } @ Mxfp4 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeMxfp4GateUpSwiglu { sk_idx }, |sk| format!("launch_moe_mxfp4_gate_up_swiglu_implILi{sk}EE")),
-    MoeMxfp4DownAccum { sk_idx: usize } @ Mxfp4 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeMxfp4DownAccum { sk_idx }, |sk| format!("launch_moe_mxfp4_down_accum_implILi{sk}EE")),
+    // Mxfp4 (10)
+    MoeMxfp4GateUpSwiglu { sk4: bool } @ Mxfp4 [2] => sk4 as usize ;
+        |t, u| t.for_sk(u, &SK_1_4, |i| H::MoeMxfp4GateUpSwiglu { sk4: i == 1 }, |sk| format!("launch_moe_mxfp4_gate_up_swiglu_implILi{sk}EE")),
+    MoeMxfp4DownAccum { sk4: bool } @ Mxfp4 [2] => sk4 as usize ;
+        |t, u| t.for_sk(u, &SK_1_4, |i| H::MoeMxfp4DownAccum { sk4: i == 1 }, |sk| format!("launch_moe_mxfp4_down_accum_implILi{sk}EE")),
     MoeMxfp4GateUpSwigluGrouped @ Mxfp4 ; sub1!(H::MoeMxfp4GateUpSwigluGrouped, "launch_moe_mxfp4_gate_up_swiglu_grouped_xmxE"),
     MoeMxfp4DownGroupedStage1 @ Mxfp4 ; sub1!(H::MoeMxfp4DownGroupedStage1, "launch_moe_mxfp4_down_grouped_xmx_stage1E"),
-    MoeMxfp4UpRelu2 { sk_idx: usize } @ Mxfp4 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeMxfp4UpRelu2 { sk_idx }, |sk| format!("launch_moe_mxfp4_up_relu2_implILi{sk}EE")),
+    MoeMxfp4UpRelu2 { sk4: bool } @ Mxfp4 [2] => sk4 as usize ;
+        |t, u| t.for_sk(u, &SK_1_4, |i| H::MoeMxfp4UpRelu2 { sk4: i == 1 }, |sk| format!("launch_moe_mxfp4_up_relu2_implILi{sk}EE")),
     MoeMxfp4UpRelu2Grouped @ Mxfp4 ; sub1!(H::MoeMxfp4UpRelu2Grouped, "launch_moe_mxfp4_up_relu2_grouped_xmxE"),
     GptOssRouterTopk @ Mxfp4 ; sub1!(H::GptOssRouterTopk, "launch_gpt_oss_router_topkE"),
 
-    // Gqa64Sink
+    // Gqa64Sink (5)
     QkvBiasRopeKvwrite64 @ Gqa64Sink ; sub1!(H::QkvBiasRopeKvwrite64, "launch_qkv_bias_rope_kvwrite_64E"),
-    Gqa64SinkDecode { sk_idx: usize } @ Gqa64Sink [4] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_INKLING, |sk_idx| H::Gqa64SinkDecode { sk_idx }, |sk| format!("launch_gqa64_sink_decode_implILi{sk}EE")),
+    Gqa64SinkDecode { sk16: bool } @ Gqa64Sink [2] => sk16 as usize ;
+        |t, u| t.for_sk(u, &SK_1_16, |i| H::Gqa64SinkDecode { sk16: i == 1 }, |sk| format!("launch_gqa64_sink_decode_implILi{sk}EE")),
     Gqa64SinkPrefill @ Gqa64Sink ; sub1!(H::Gqa64SinkPrefill, "launch_gqa64_sink_prefillE"),
     ZeroPadRowsF16 @ Gqa64Sink ; sub1!(H::ZeroPadRowsF16, "launch_zero_pad_rows_f16E"),
 
-    // Mla
+    // Mla (15)
     MlaRopeKvWrite @ Mla ; sub1!(H::MlaRopeKvWrite, "launch_mla_rope_kv_writeE"),
     MlaAbsorbQ @ Mla ; sub1!(H::MlaAbsorbQ, "launch_mla_absorb_qE"),
     MlaAbsorbedDecode { single_split: bool } @ Mla [2] => single_split as usize ;
@@ -465,7 +389,7 @@ hot_kernels! {
         t.sub(H::MlaUnabsorbedFlashPrefillSlab { is_d128: true }, u, "launch_mla_unabsorbed_flash_prefill_slab_implILi128ELi128EE");
     },
 
-    // NemoChonk
+    // NemoChonk (12)
     NemoChonkClampedRelu2Inplace @ NemoChonk ; sub1!(H::NemoChonkClampedRelu2Inplace, "launch_clamped_relu2_inplaceE"),
     NemoChonkWideResInit @ NemoChonk ; sub1!(H::NemoChonkWideResInit, "launch_wide_res_initE"),
     NemoChonkWideResReadRmsnorm @ NemoChonk ; sub1!(H::NemoChonkWideResReadRmsnorm, "launch_wide_res_read_rmsnormE"),
@@ -479,65 +403,51 @@ hot_kernels! {
     NemoChonkDsaMqa256Fwd @ NemoChonk ; sub1!(H::NemoChonkDsaMqa256Fwd, "launch_dsa_mqa256_fwdE"),
     NemoChonkDsaMqa256SplitReduce @ NemoChonk ; sub1!(H::NemoChonkDsaMqa256SplitReduce, "launch_dsa_mqa256_split_reduceE"),
 
-    // W4a16G32Asym
-    W4a16G32AsymGemvSlm { sk_idx: usize } @ W4a16G32Asym [5] => sk_idx ;
+    // W4a16G32Asym (18)
+    W4a16G32AsymGemvSlm { sk_idx: usize } @ W4a16G32Asym [3] => sk_idx ;
         |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::W4a16G32AsymGemvSlm { sk_idx }, |sk| format!("launch_w4a16_g32_asym_gemv_slmILi{sk}EE")),
-    W4a16G32AsymDpasVerify { m_idx: usize, sk_idx: usize } @ W4a16G32Asym [28] => m_idx * 4 + sk_idx ;
-        |t, u| t.for_range_sk(u, 2..=8, &SK_Q8_LINEAR, |m_idx, sk_idx| H::W4a16G32AsymDpasVerify { m_idx, sk_idx }, |m, sk| format!("launch_w4a16_g32_asym_dpas_verify_slmILi{m}ELi{sk}EE")),
+    W4a16G32AsymDpasVerify { m8: bool, sk8: bool } @ W4a16G32Asym [4] => (m8 as usize) * 2 + sk8 as usize ;
+        |t, u| t.for_vals_sk(u, &M_48, &SK_1_8, |mi, si| H::W4a16G32AsymDpasVerify { m8: mi == 1, sk8: si == 1 }, |m, sk| format!("launch_w4a16_g32_asym_dpas_verify_slmILi{m}ELi{sk}EE")),
     W4a16G32AsymDpasPrefillSmall @ W4a16G32Asym ; sub1!(H::W4a16G32AsymDpasPrefillSmall, "launch_w4a16_g32_asym_dpas_prefill_smallE"),
     W4a16G32AsymDpasPrefillSlm @ W4a16G32Asym ; sub1!(H::W4a16G32AsymDpasPrefillSlm, "launch_w4a16_g32_asym_dpas_prefill_slmE"),
-    W4a16G32AsymGateUpSiluM1 { sk_idx: usize } @ W4a16G32Asym [5] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_SILU_M1, |sk_idx| H::W4a16G32AsymGateUpSiluM1 { sk_idx }, |sk| format!("launch_w4a16_g32_asym_gate_up_silu_m1ILi{sk}EE")),
-    W4a16G32AsymGateUpSiluVerify { m_idx: usize, sk_idx: usize } @ W4a16G32Asym [28] => m_idx * 4 + sk_idx ;
-        |t, u| t.for_range_sk(u, 2..=8, &SK_Q8_LINEAR, |m_idx, sk_idx| H::W4a16G32AsymGateUpSiluVerify { m_idx, sk_idx }, |m, sk| format!("launch_w4a16_g32_asym_gate_up_silu_verify_slmILi{m}ELi{sk}EE")),
+    W4a16G32AsymGateUpSiluM1 { sk_idx: usize } @ W4a16G32Asym [3] => sk_idx ;
+        |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::W4a16G32AsymGateUpSiluM1 { sk_idx }, |sk| format!("launch_w4a16_g32_asym_gate_up_silu_m1ILi{sk}EE")),
+    W4a16G32AsymGateUpSiluVerify { m8: bool, sk8: bool } @ W4a16G32Asym [4] => (m8 as usize) * 2 + sk8 as usize ;
+        |t, u| t.for_vals_sk(u, &M_48, &SK_1_8, |mi, si| H::W4a16G32AsymGateUpSiluVerify { m8: mi == 1, sk8: si == 1 }, |m, sk| format!("launch_w4a16_g32_asym_gate_up_silu_verify_slmILi{m}ELi{sk}EE")),
     W4a16G32AsymGateUpSiluPrefillSmall @ W4a16G32Asym ; sub1!(H::W4a16G32AsymGateUpSiluPrefillSmall, "launch_w4a16_g32_asym_gate_up_silu_prefill_smallE"),
     W4a16G32AsymGateUpSiluPrefillSlm @ W4a16G32Asym ; sub1!(H::W4a16G32AsymGateUpSiluPrefillSlm, "launch_w4a16_g32_asym_gate_up_silu_prefill_slmE"),
 
-    // MoeW4a16G32Asym
-    MoeW4a16G32AsymGateUpSwiglu { sk_idx: usize, softcap: bool } @ MoeW4a16G32Asym [6] => sk_idx * 2 + softcap as usize ;
-        |t, u| t.for_sk_bool(u, &SK_MOE_GU, |sk_idx, softcap| H::MoeW4a16G32AsymGateUpSwiglu { sk_idx, softcap }, |sk, b| format!("launch_moe_w4a16_g32_asym_gate_up_swiglu_implILi{sk}ELb{b}EE")),
-    MoeW4a16G32AsymDownAccum { sk_idx: usize } @ MoeW4a16G32Asym [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16G32AsymDownAccum { sk_idx }, |sk| format!("launch_moe_w4a16_g32_asym_down_accum_implILi{sk}EE")),
-    MoeW4a16G32AsymGateUpSwigluGrouped { softcap: bool } @ MoeW4a16G32Asym [2] => softcap as usize ;
-        |t, u| t.for_bool(u, |softcap| H::MoeW4a16G32AsymGateUpSwigluGrouped { softcap }, |b| format!("launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxILb{b}EE")),
+    // MoeW4a16G32Asym (6)
+    MoeW4a16G32AsymGateUpSwiglu { sk8: bool } @ MoeW4a16G32Asym [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeW4a16G32AsymGateUpSwiglu { sk8: i == 1 }, |sk| format!("launch_moe_w4a16_g32_asym_gate_up_swiglu_implILi{sk}EE")),
+    MoeW4a16G32AsymDownAccum { sk2: bool } @ MoeW4a16G32Asym [2] => sk2 as usize ;
+        |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW4a16G32AsymDownAccum { sk2: i == 1 }, |sk| format!("launch_moe_w4a16_g32_asym_down_accum_implILi{sk}EE")),
+    MoeW4a16G32AsymGateUpSwigluGrouped @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymGateUpSwigluGrouped, "launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxE"),
     MoeW4a16G32AsymDownGroupedStage1 @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymDownGroupedStage1, "launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1E"),
 }
 
 impl HotKernel {
-    /// Map a W4A16 split-K factor (`1 | 2 | 4 | 8 | 16`) to its compact table index.
+    /// Map a W4A16/FP4/SiLU M=1 split-K factor (`1 | 8 | 16`) to its compact table index.
     #[inline]
-    pub(crate) const fn w4a16_sk_idx(sk: i32) -> Option<usize> {
+    #[must_use]
+    pub const fn w4a16_sk_idx(sk: i32) -> Option<usize> {
         lookup_sk(sk, SK_W4A16)
     }
-    /// Map a MoE gate-up split-K factor (`1 | 4 | 8`) to its compact table index.
-    #[inline]
-    pub const fn moe_gu_sk_idx(sk: i32) -> Option<usize> {
-        lookup_sk(sk, SK_MOE_GU)
-    }
-    /// Map a MoE down-projection split-K factor (`1 | 2 | 4`) to its compact table index.
-    #[inline]
-    pub(crate) const fn moe_dn_sk_idx(sk: i32) -> Option<usize> {
-        lookup_sk(sk, SK_MOE_DN)
-    }
-    /// Map a grouped MoE down-projection split-K factor (`1 | 2 | 4 | 5`) to its compact table index.
+    /// Map a grouped MoE down-projection split-K factor (`1 | 4 | 5`) to its compact table index.
     #[inline]
     pub(crate) const fn moe_dn_grp_sk_idx(sk: i32) -> Option<usize> {
         lookup_sk(sk, SK_MOE_DN_GRP)
     }
-    /// Map a fused M=1 gate-up SiLU split-K factor (`1 | 2 | 4 | 8 | 16`) to its compact table index.
+    /// Map a batch size `m in 1..=8` to its `{1, 4, 8}` tile tier index (`0 => 1, 1 => 4, 2 => 8`).
     #[inline]
-    pub const fn silu_m1_sk_idx(sk: i32) -> Option<usize> {
-        lookup_sk(sk, SK_SILU_M1)
-    }
-    /// Map an Inkling attention split-K factor (`1 | 4 | 8 | 16`) to its compact table index.
-    #[inline]
-    pub(crate) const fn inkling_sk_idx(sk: i32) -> Option<usize> {
-        lookup_sk(sk, SK_INKLING)
-    }
-    /// Map a `Q8_0_G128` linear split-K factor (`1 | 2 | 4 | 8`) to its compact table index.
-    #[inline]
-    pub(crate) const fn q8_linear_sk_idx(sk: i32) -> Option<usize> {
-        lookup_sk(sk, SK_Q8_LINEAR)
+    pub(crate) const fn m_tier_148(m: i32) -> usize {
+        if m <= 1 {
+            0
+        } else if m <= 4 {
+            1
+        } else {
+            2
+        }
     }
 }
 
@@ -674,84 +584,50 @@ impl<'a> HotTable<'a> {
         }
     }
 
-    fn for_sk_bool(
+    fn for_vals(
         &mut self,
         u: U,
-        sks: &[i32],
-        key: impl Fn(usize, bool) -> H,
-        pat: impl Fn(i32, usize) -> String,
-    ) {
-        for (i, &sk) in sks.iter().enumerate() {
-            for b in [false, true] {
-                self.sub(key(i, b), u, &pat(sk, usize::from(b)));
-            }
-        }
-    }
-
-    fn for_range(
-        &mut self,
-        u: U,
-        range: std::ops::RangeInclusive<usize>,
+        vals: &[usize],
         key: impl Fn(usize) -> H,
         pat: impl Fn(usize) -> String,
     ) {
-        for (i, v) in range.enumerate() {
+        for (i, &v) in vals.iter().enumerate() {
             self.sub(key(i), u, &pat(v));
         }
     }
 
-    fn for_range_bool(
+    fn for_vals_bool(
         &mut self,
         u: U,
-        range: std::ops::RangeInclusive<usize>,
+        vals: &[usize],
         key: impl Fn(usize, bool) -> H,
         pat: impl Fn(usize, bool) -> String,
     ) {
-        for (i, v) in range.enumerate() {
+        for (i, &v) in vals.iter().enumerate() {
             for b in [false, true] {
                 self.sub(key(i, b), u, &pat(v, b));
             }
         }
     }
 
-    fn for_range_sk(
+    fn for_vals_sk(
         &mut self,
         u: U,
-        range: std::ops::RangeInclusive<usize>,
+        vals: &[usize],
         sks: &[i32],
         key: impl Fn(usize, usize) -> H,
         pat: impl Fn(usize, i32) -> String,
     ) {
-        for (i, v) in range.enumerate() {
-            for (sk_idx, &sk) in sks.iter().enumerate() {
-                self.sub(key(i, sk_idx), u, &pat(v, sk));
+        for (i, &v) in vals.iter().enumerate() {
+            for (si, &sk) in sks.iter().enumerate() {
+                self.sub(key(i, si), u, &pat(v, sk));
             }
-        }
-    }
-
-    fn for_gate(&mut self, u: U, key: impl Fn(usize) -> H, pat: impl Fn(&str) -> String) {
-        for (gate_idx, (gc, gf)) in GATES.into_iter().enumerate() {
-            let g = format!("ILNS_12AttnGateTypeE{gc}ELb{gf}E");
-            self.sub(key(gate_idx), u, &pat(&g));
         }
     }
 
     fn for_kv(&mut self, u: U, key: impl Fn(usize) -> H, pat: impl Fn(usize) -> String) {
         for kv_idx in 0..3 {
             self.sub(key(kv_idx), u, &pat(kv_idx));
-        }
-    }
-
-    fn for_bool_kv(
-        &mut self,
-        u: U,
-        key: impl Fn(bool, usize) -> H,
-        pat: impl Fn(usize, usize) -> String,
-    ) {
-        for b in [false, true] {
-            for kv_idx in 0..3 {
-                self.sub(key(b, kv_idx), u, &pat(usize::from(b), kv_idx));
-            }
         }
     }
 
@@ -765,20 +641,6 @@ impl<'a> HotTable<'a> {
         for (sk_idx, &sk) in sks.iter().enumerate() {
             for kv_idx in 0..3 {
                 self.sub(key(sk_idx, kv_idx), u, &pat(sk, kv_idx));
-            }
-        }
-    }
-
-    fn for_gate_kv(
-        &mut self,
-        u: U,
-        key: impl Fn(usize, usize) -> H,
-        pat: impl Fn(&str, usize) -> String,
-    ) {
-        for (gate_idx, (gc, gf)) in GATES.into_iter().enumerate() {
-            let g = format!("ILNS_12AttnGateTypeE{gc}ELb{gf}E");
-            for kv_idx in 0..3 {
-                self.sub(key(gate_idx, kv_idx), u, &pat(&g, kv_idx));
             }
         }
     }
@@ -872,23 +734,17 @@ mod tests {
         let mut units: [Vec<KernelMeta<'_>>; KernelUnit::ALL.len()] =
             std::array::from_fn(|_| Vec::new());
         units[KernelUnit::W4a16Gemv.id() as usize] = vec![
-            meta(0, "_ZTSZZ_launch_w4a16_gemv_slmILi8ELb0EE_sycl", 16, 0),
-            meta(1, "_ZTSZZ_launch_w4a16_gemv_slmILi8ELb0EE_esimd", 1, 0),
+            meta(0, "_ZTSZZ_launch_w4a16_gemv_slmILi8EE_sycl", 16, 0),
+            meta(1, "_ZTSZZ_launch_w4a16_gemv_slmILi8EE_esimd", 1, 0),
             meta(
                 2,
-                "_ZTSZZ_launch_w4a16_dpas_verify_slmILi4ELi8ELb1EE_esimd",
+                "_ZTSZZ_launch_w4a16_dpas_verify_slmILi4ELi8EE_esimd",
                 1,
                 0,
             ),
             meta(
                 3,
                 "_ZTSZN6xedeek7kernels36launch_fused_gate_up_silu_verify_slmILi4ELi16EE",
-                1,
-                0,
-            ),
-            meta(
-                4,
-                "_ZTSZN6xedeek7kernels36launch_fused_gate_up_silu_verify_slmILi3ELi16EE",
                 1,
                 0,
             ),
@@ -913,22 +769,21 @@ mod tests {
             0,
         )];
         let table = resolve_hot_table_from_meta(&units);
-        let sk16 = |m_idx| table[HotKernel::FusedGateUpSiluVerifySk16 { m_idx }.index()];
-        assert_eq!(sk16(1), Some((KernelUnit::W4a16Gemv.id() as u8, 4)));
-        assert_eq!(sk16(2), Some((KernelUnit::W4a16Gemv.id() as u8, 3)));
+        assert_eq!(
+            table[HotKernel::FusedGateUpSiluVerifyM4Sk16.index()],
+            Some((KernelUnit::W4a16Gemv.id() as u8, 3))
+        );
         assert_eq!(
             table[HotKernel::W4a16GemvSlm {
                 sk_idx: HotKernel::w4a16_sk_idx(8).unwrap(),
-                split: false
             }
             .index()],
             Some((KernelUnit::W4a16Gemv.id() as u8, 1))
         );
         assert_eq!(
             table[HotKernel::W4a16DpasVerify {
-                m_idx: 3,
-                sk_idx: HotKernel::w4a16_sk_idx(8).unwrap(),
-                split: true
+                m8: false,
+                sk8: true,
             }
             .index()],
             Some((KernelUnit::W4a16Gemv.id() as u8, 2))
@@ -950,18 +805,11 @@ mod tests {
             Some((KernelUnit::MoeW4a16.id() as u8, 1))
         );
         assert_eq!(
-            table[HotKernel::Q8G128LinearF16 {
-                split_k_idx: HotKernel::q8_linear_sk_idx(8).unwrap()
-            }
-            .index()],
+            table[HotKernel::Q8G128LinearF16 { sk8: true }.index()],
             Some((KernelUnit::EmbedSample.id() as u8, 0))
         );
         assert_eq!(
-            HotKernel::W4a16GemvSlm {
-                sk_idx: 0,
-                split: false
-            }
-            .unit(),
+            HotKernel::W4a16GemvSlm { sk_idx: 0 }.unit(),
             KernelUnit::W4a16Gemv
         );
         assert_eq!(HotKernel::MlaRopeKvWrite.unit(), KernelUnit::Mla);
@@ -976,6 +824,12 @@ mod tests {
             std::array::from_fn(|uid| synth[uid].as_slice());
         let table = build_hot_kernel_table(&unit_slices);
         assert_eq!(table.len(), HOT_KERNEL_COUNT);
+        const {
+            assert!(
+                HOT_KERNEL_COUNT <= 320,
+                "HOT_KERNEL_COUNT exceeded Stage 7 target (<= 320)"
+            );
+        }
 
         let mut seen = HashSet::with_capacity(HOT_KERNEL_COUNT);
         table.iter().enumerate().for_each(|(slot_idx, entry)| {

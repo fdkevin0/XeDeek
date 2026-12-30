@@ -97,8 +97,9 @@ inline sycl::event launch_moe_down_accum_hc_inject_impl(
 XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(W4A16MoeTrait, launch_moe_gate_up_swiglu_grouped_impl,
                                     launch_moe_w4a16_gate_up_swiglu_xmx_impl,
                                     launch_moe_w4a16_down_grouped_stage1,
-                                    launch_moe_w4a16_down_grouped_xmx_stage1,
-                                    launch_moe_w4a16_down_reduce_stage2)
+                                    launch_moe_w4a16_down_grouped_xmx_stage1)
+
+XEDEEK_DEFINE_MOE_DOWN_REDUCE_STAGE2(W4A16MoeTrait, launch_moe_w4a16_down_reduce_stage2)
 
 template <int VEC_W, int LOCAL_W>
 inline sycl::event launch_moe_w4a16_down_reduce_stage2_hc_inject_impl(
@@ -219,8 +220,8 @@ inline sycl::event launch_moe_w4a16_down_mb_hc_inject_ordered(
     sycl::half* x_hc, const float* mlp_post, int mlp_post_stride, const sycl::half* shared_out,
     const float* sh_post, int sh_post_stride, const sycl::half* shared_mid,
     const uint32_t* shared_dn_qw, const sycl::half* shared_dn_sc, int num_groups, int hidden,
-    int inter) {
-  static_assert(M_TILE >= 2 && M_TILE <= 4, "M_TILE must be in [2, 4]");
+    int inter, int m) {
+  static_assert(M_TILE == 4, "M_TILE must be 4 (runtime p.m handles 2..4)");
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4,
                 "MoE down_mb_hc_inject SPLIT_K must be 1, 2, or 4");
   constexpr int kTileN = W4A16MoeTrait::kTileN;
@@ -260,7 +261,7 @@ inline sycl::event launch_moe_w4a16_down_mb_hc_inject_ordered(
       hidden,
       mlp_post_stride,
       sh_post_stride,
-      0u,
+      m,
   };
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                                           sycl::range<1>(kLocal)),
@@ -274,47 +275,28 @@ inline sycl::event launch_moe_w4a16_down_mb_hc_inject_ordered(
                               static_cast<const sycl::half*>(p.shared_mid), p.shared_dn_qw,
                               static_cast<const sycl::half*>(p.shared_dn_sc), p.sh_post, p.mlp_post,
                               p.mlp_post_stride, static_cast<const sycl::half*>(p.shared_out),
-                              p.sh_post_stride, p.hidden, static_cast<sycl::half*>(p.x_hc));
+                              p.sh_post_stride, p.hidden, static_cast<sycl::half*>(p.x_hc), p.m);
                         });
 }
 
-namespace {
-
-template <int... SKs>
-void anchor_moe_gu(void (**&out)()) {
-  ((*out++ = reinterpret_cast<void (*)()>(&launch_moe_gate_up_swiglu_impl<SKs, false>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_gate_up_swiglu_impl<SKs, true>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_gate_up_swiglu_grouped_impl<SKs, false>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_gate_up_swiglu_grouped_impl<SKs, true>)),
-   ...);
-}
-
-template <int... SKs>
-void anchor_moe_dn(void (**&out)()) {
-  ((*out++ = reinterpret_cast<void (*)()>(&launch_moe_down_accum_impl<SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_down_accum_hc_inject_impl<SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_grouped_stage1<SKs>),
-    *out++ = reinterpret_cast<void (*)()>(
-        &launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_impl<SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_mb_hc_inject_ordered<2, SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_mb_hc_inject_ordered<3, SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_mb_hc_inject_ordered<4, SKs>)),
-   ...);
-}
-
-}  // namespace
-
 void anchor_moe_w4a16_kernels(void (**out)()) {
-  anchor_moe_gu<1, 4, 8>(out);
-  anchor_moe_dn<1, 2, 4>(out);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_grouped_stage1<5>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_gate_up_swiglu_xmx_impl<false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_gate_up_swiglu_xmx_impl<true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_grouped_xmx_stage1);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_reduce_stage2);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_reduce_stage2_hc_inject_impl<64, 8>);
-  *out++ =
-      reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_reduce_stage2_hc_inject_impl<16, 16>);
+  for_each_c<1, 8>([&](auto sk) {
+    anchor_fns(out, &launch_moe_gate_up_swiglu_impl<sk>,
+               &launch_moe_gate_up_swiglu_grouped_impl<sk>);
+  });
+  for_each_c<1, 2>([&](auto sk) {
+    anchor_fns(out, &launch_moe_down_accum_impl<sk>, &launch_moe_down_accum_hc_inject_impl<sk>,
+               &launch_moe_w4a16_down_mb_hc_inject_ordered<4, sk>);
+  });
+  for_each_c<1, 4>([&](auto sk) {
+    anchor_fns(out, &launch_moe_w4a16_down_grouped_stage1<sk>,
+               &launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_impl<sk>);
+  });
+  anchor_fns(out, &launch_moe_w4a16_down_grouped_stage1<5>,
+             &launch_moe_w4a16_gate_up_swiglu_xmx_impl, &launch_moe_w4a16_down_grouped_xmx_stage1,
+             &launch_moe_w4a16_down_reduce_stage2,
+             &launch_moe_w4a16_down_reduce_stage2_hc_inject_impl<64, 8>,
+             &launch_moe_w4a16_down_reduce_stage2_hc_inject_impl<16, 16>);
 }
 
 sycl::event launch_moe_build_hot_pack_dev(sycl::queue& q, const int32_t* d_routed_ids,

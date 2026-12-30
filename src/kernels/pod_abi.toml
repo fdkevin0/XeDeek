@@ -1,6 +1,6 @@
 # Single source of truth for host <-> device #[repr(C)] POD kernel ABI structs.
 # Regenerate C++ (`src/kernels/esimd_pod_abi_gen.hpp`) and Rust
-# (`crates/xedeek-l0/src/pack/pod_abi.rs`) via:
+# (`crates/xedeek-gpu/src/pack/pod_abi.rs`) via:
 #   python3 scripts/gen_kernel_pod_abi.py
 # Verified in offline CI by `scripts/check_kernel_abi.py`.
 
@@ -61,14 +61,14 @@ fields = [
 
 [[structs]]
 name = "FusedQknormRopeKvwriteParams"
-doc = "128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (QK-norm × `Q8_0`/`Q4_0`/`K8V4`)."
+doc = "136-byte by-value parameter block shared by head_dim=128 `launch_fused_qknorm_rope_kvwrite_impl` and head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl` (runtime QK-norm & `KvQuantMode`)."
 by_value = true
 fields = [
   { name = "qkv", ty = "const_ptr", doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`." },
   { name = "q_norm", ty = "const_f32_ptr", doc = "Optional FP32 Q RMSNorm weights `[head_dim]` (0 if disabled)." },
   { name = "k_norm", ty = "const_f32_ptr", doc = "Optional FP32 K RMSNorm weights `[head_dim]` (0 if disabled)." },
-  { name = "rope_cos", ty = "const_f32_ptr", doc = "FP32 RoPE cosine table `[max_ctx, half_dim]`." },
-  { name = "rope_sin", ty = "const_f32_ptr", doc = "FP32 RoPE sine table `[max_ctx, half_dim]`." },
+  { name = "rope_cos", ty = "const_f32_ptr", doc = "FP32 RoPE cosine table `[max_ctx, half_rot]`." },
+  { name = "rope_sin", ty = "const_f32_ptr", doc = "FP32 RoPE sine table `[max_ctx, half_rot]`." },
   { name = "q_out", ty = "ptr", doc = "Output FP16 rotated/normalized Q buffer `[m, q_dim]`." },
   { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table (`int32_t[]`)." },
   { name = "k_pages", ty = "i8_ptr", doc = "Quantized K paged cache storage (`int8_t[]`)." },
@@ -80,10 +80,12 @@ fields = [
   { name = "pos_start_imm", ty = "i32", doc = "Immediate starting token position when `pos_start_dev == 0`." },
   { name = "qkv_dim", ty = "i32", doc = "Packed QKV row stride in FP16 elements (`q_dim + 2 * kv_dim`)." },
   { name = "n_heads", ty = "i32", doc = "Number of query attention heads." },
-  { name = "q_dim", ty = "i32", doc = "Query output row stride in FP16 elements (`n_heads * 128`)." },
+  { name = "q_dim", ty = "i32", doc = "Query output row stride in FP16 elements (`n_heads * head_dim`)." },
   { name = "n_kv_heads", ty = "i32", doc = "Number of KV attention heads." },
-  { name = "kv_dim", ty = "i32", doc = "KV slice width in FP16 elements (`n_kv_heads * 128`)." },
+  { name = "kv_dim", ty = "i32", doc = "KV slice width in FP16 elements (`n_kv_heads * head_dim`)." },
   { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
+  { name = "flags", ty = "u32", doc = "Runtime flags: bits `[1:0]` = `KvQuantMode`." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
 ]
 
 [[structs]]
@@ -208,35 +210,8 @@ fields = [
 ]
 
 [[structs]]
-name = "QknormPropeKvwriteParams"
-doc = "128-byte by-value parameter block for head_dim=256 `launch_qwen38_qknorm_prope_kvwrite_impl` (`Q8_0`/`Q4_0`/`K8V4`)."
-by_value = true
-fields = [
-  { name = "qkv", ty = "const_ptr", doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`." },
-  { name = "q_norm", ty = "const_f32_ptr", doc = "Optional FP32 Q RMSNorm weights `[256]`." },
-  { name = "k_norm", ty = "const_f32_ptr", doc = "Optional FP32 K RMSNorm weights `[256]`." },
-  { name = "rope_cos", ty = "const_f32_ptr", doc = "FP32 partial-RoPE cosine table." },
-  { name = "rope_sin", ty = "const_f32_ptr", doc = "FP32 partial-RoPE sine table." },
-  { name = "q_out", ty = "ptr", doc = "Output FP16 rotated Q buffer `[m, q_dim]`." },
-  { name = "k_pages", ty = "i8_ptr", doc = "INT8 paged K cache storage." },
-  { name = "k_scales", ty = "ptr", doc = "FP16 paged K per-head quantization scales." },
-  { name = "v_pages", ty = "i8_ptr", doc = "INT8 paged V cache storage." },
-  { name = "v_scales", ty = "ptr", doc = "FP16 paged V per-head quantization scales." },
-  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table." },
-  { name = "pos_start_dev", ty = "const_i32_ptr", doc = "Optional device pointer holding `pos_start` (0 uses `pos_start_imm`)." },
-  { name = "total_heads", ty = "i32", doc = "`n_heads + 2 * n_kv_heads`." },
-  { name = "pos_start_imm", ty = "i32", doc = "Immediate starting token position." },
-  { name = "qkv_dim", ty = "i32", doc = "Packed QKV row stride (`q_dim + 2 * kv_dim`)." },
-  { name = "n_heads", ty = "i32", doc = "Number of query heads." },
-  { name = "q_dim", ty = "i32", doc = "`n_heads * 256`." },
-  { name = "n_kv_heads", ty = "i32", doc = "Number of KV heads." },
-  { name = "kv_dim", ty = "i32", doc = "`n_kv_heads * 256`." },
-  { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
-]
-
-[[structs]]
 name = "QknormPropeKvwriteWithIdxParams"
-doc = "192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl` (`Q8_0`/`Q4_0`/`K8V4`)."
+doc = "192-byte by-value parameter block for fused `launch_qwen38_qknorm_prope_kvwrite_with_idx_impl` (runtime QK-norm & `KvQuantMode`)."
 by_value = true
 fields = [
   { name = "qkv", ty = "const_ptr", doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`." },
@@ -269,7 +244,7 @@ fields = [
   { name = "idx_compress", ty = "i32", doc = "Indexer block compression factor." },
   { name = "inv_compress", ty = "f32", doc = "`1.0f / idx_compress`." },
   { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "flags", ty = "u32", doc = "Runtime flags: bits `[1:0]` = `KvQuantMode`." },
 ]
 
 [[structs]]
@@ -299,12 +274,12 @@ fields = [
   { name = "q_dim", ty = "i32", doc = "`n_heads * 256`." },
   { name = "row_slot_stride", ty = "i32", doc = "Row stride in `row_slots`." },
   { name = "vram_cap_tokens", ty = "i32", doc = "Token capacity of the VRAM KV tier." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "flags", ty = "u32", doc = "Runtime flags: bits `[1:0]` = `AttnGateType`." },
 ]
 
 [[structs]]
 name = "MoeRouter512Stage2Params"
-doc = "128-byte by-value parameter block for MoE router Stage-2 Top-K + hot-pack (`M=1` fast 256/512 & batched `M=1..8`)."
+doc = "144-byte by-value parameter block shared by MoE router Stage-2 Top-K (`M=1` fast, batched, `DeviceHotBatchMeta`, & prefill)."
 by_value = true
 fields = [
   { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, hidden]`." },
@@ -318,35 +293,11 @@ fields = [
   { name = "slot_table_layer", ty = "const_i16_ptr", doc = "Optional per-layer hot expert slot table `[num_experts]`." },
   { name = "out_hot_slots", ty = "i32_ptr", doc = "Optional packed hot VRAM slot IDs `[m, top_k]`." },
   { name = "out_hot_wts", ty = "f32_ptr", doc = "Optional packed hot VRAM routing weights `[m, top_k]`." },
+  { name = "out_batch_meta", ty = "i32_ptr", doc = "Optional output `DeviceHotBatchMeta` buffer." },
+  { name = "m", ty = "i32", doc = "Batch/prefill token count (`>= 1`)." },
   { name = "num_experts", ty = "i32", doc = "Total routed expert count." },
   { name = "hidden", ty = "i32", doc = "Hidden dimension." },
   { name = "num_c32", ty = "i32", doc = "`hidden / 32`." },
-  { name = "top_k", ty = "i32", doc = "Top-K experts selected per token." },
-  { name = "moe_min_k", ty = "i32", doc = "Minimum experts kept under top-p truncation." },
-  { name = "use_sigmoid", ty = "u32", doc = "Non-zero for sigmoid routing instead of softmax." },
-  { name = "norm_topk_prob", ty = "u32", doc = "Non-zero to renormalize selected top-K probabilities." },
-  { name = "broadcast_mlp_post", ty = "u32", doc = "Non-zero to broadcast row-0 `mlp_hc_post` across batch rows." },
-  { name = "route_scale", ty = "f32", doc = "Post-normalization routing weight scale." },
-  { name = "moe_top_p", ty = "f32", doc = "Optional cumulative probability cutoff (`<= 0` disabled)." },
-]
-
-[[structs]]
-name = "MoeRouter512Stage2MetaParams"
-doc = "120-byte by-value parameter block for `M=2..4` MoE router Stage-2 Top-K + `DeviceHotBatchMeta` builder."
-by_value = true
-fields = [
-  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, hidden]`." },
-  { name = "logits_scratch", ty = "const_f32_ptr", doc = "Stage-1 router FP32 logits `[m, num_experts]`." },
-  { name = "out_ids", ty = "i32_ptr", doc = "Output selected expert IDs `[m, top_k]`." },
-  { name = "out_wts", ty = "f32_ptr", doc = "Output routing weights `[m, top_k]`." },
-  { name = "out_k_eff", ty = "i32_ptr", doc = "Optional output effective-K buffer `[m]`." },
-  { name = "shared_gate_w", ty = "const_ptr", doc = "Optional FP16 shared-expert gate weight `[hidden]`." },
-  { name = "mlp_hc_post", ty = "const_f32_ptr", doc = "Optional FP32 MLP HC post weights." },
-  { name = "out_shared_hc_post", ty = "f32_ptr", doc = "Optional FP32 scaled shared-expert HC post output." },
-  { name = "slot_table_layer", ty = "const_i16_ptr", doc = "Per-layer hot expert slot table `[num_experts]`." },
-  { name = "out_batch_meta", ty = "i32_ptr", doc = "Output `DeviceHotBatchMeta` buffer." },
-  { name = "num_experts", ty = "i32", doc = "Total routed expert count." },
-  { name = "hidden", ty = "i32", doc = "Hidden dimension." },
   { name = "top_k", ty = "i32", doc = "Top-K experts selected per token." },
   { name = "moe_min_k", ty = "i32", doc = "Minimum experts kept under top-p truncation." },
   { name = "use_sigmoid", ty = "u32", doc = "Non-zero for sigmoid routing instead of softmax." },
@@ -386,7 +337,7 @@ fields = [
   { name = "hidden", ty = "i32", doc = "Hidden dimension." },
   { name = "mlp_post_stride", ty = "i32", doc = "Row stride of `mlp_post` (`0` broadcast or `4`)." },
   { name = "sh_post_stride", ty = "i32", doc = "Row stride of `sh_post` (`0` broadcast or `4`)." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "m", ty = "i32", doc = "Actual batch token count (`2..=4`)." },
 ]
 
 [[structs]]
@@ -416,12 +367,12 @@ fields = [
   { name = "do_inject", ty = "u32", doc = "Non-zero when `inject_w_f16` and `out_post` are active." },
   { name = "inv_h", ty = "f32", doc = "`1.0f / hidden`." },
   { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "m", ty = "i32", doc = "Actual batch token count (`1..=8`)." },
 ]
 
 [[structs]]
 name = "GdnRecurrentBatchedParams"
-doc = "128-byte by-value parameter block for `launch_gdn_recurrent_{m1,m2_pingpong,batched,batched_pingpong}`."
+doc = "128-byte by-value parameter block shared by `launch_gdn_recurrent_{m1,m2_pingpong,batched,batched_pingpong}` and `launch_gdn_chunked_prefill_impl`."
 by_value = true
 fields = [
   { name = "qkv_conv", ty = "const_ptr", doc = "Input FP16 Conv1D+SiLU QKV activations `[m, qkv_stride]`." },
@@ -431,18 +382,18 @@ fields = [
   { name = "a_log", ty = "const_f32_ptr", doc = "FP32 per-head log-decay parameters `[num_v_heads]`." },
   { name = "dt_bias", ty = "const_f32_ptr", doc = "FP32 per-head dt bias `[num_v_heads]`." },
   { name = "norm_w", ty = "const_f32_ptr", doc = "FP32 per-V-head RMSNorm weights `[128]`." },
-  { name = "rec_src", ty = "const_f32_ptr", doc = "Input FP32 recurrent state `[num_v_heads, 128, 128]` (also updated in-place for `m2_pingpong`)." },
-  { name = "rec_dst", ty = "f32_ptr", doc = "Output FP32 recurrent state (equals `rec_src` for in-place, `rec_spec` for ping-pong)." },
+  { name = "rec_src", ty = "const_f32_ptr", doc = "Input FP32 recurrent state `[num_v_heads, 128, 128]`." },
+  { name = "rec_dst", ty = "f32_ptr", doc = "Output FP32 recurrent state (equals `rec_src` for in-place / chunked prefill)." },
   { name = "out", ty = "ptr", doc = "Output FP16 gated RMSNorm activations `[m, v_dim]`." },
   { name = "q_dim", ty = "u64", doc = "`num_k_heads * 128`." },
   { name = "v_dim", ty = "u64", doc = "`num_v_heads * 128`." },
   { name = "qkv_stride", ty = "u64", doc = "`2 * q_dim + v_dim`." },
   { name = "kv_ratio", ty = "i32", doc = "`num_v_heads / num_k_heads`." },
-  { name = "m", ty = "i32", doc = "Batch token count (`1..=8`)." },
+  { name = "m", ty = "i32", doc = "Batch or prefill token count (`>= 1`)." },
   { name = "num_v_heads", ty = "i32", doc = "Number of value heads." },
-  { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
+  { name = "eps", ty = "f32", doc = "L2 / RMSNorm epsilon." },
   { name = "q_scale", ty = "f32", doc = "Query inverse-sqrt scaling factor." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "flags", ty = "u32", doc = "Runtime flags: bits `[1:0]` = `AttnGateType`." },
 ]
 
 [[structs]]
@@ -859,31 +810,6 @@ fields = [
 ]
 
 [[structs]]
-name = "MoeRouter512PrefillParams"
-doc = "104-byte by-value parameter block for `launch_moe_router_512_topk_prefill` Stage 2."
-by_value = true
-fields = [
-  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, hidden]`." },
-  { name = "logits_scratch", ty = "const_f32_ptr", doc = "Stage-1 FP32 router logits `[m, num_experts]`." },
-  { name = "out_ids", ty = "i32_ptr", doc = "Output selected expert IDs `[m, top_k]`." },
-  { name = "out_wts", ty = "f32_ptr", doc = "Output FP32 routing weights `[m, top_k]`." },
-  { name = "out_k_eff", ty = "i32_ptr", doc = "Optional output effective-K buffer `[m]`." },
-  { name = "shared_gate_w", ty = "const_ptr", doc = "Optional FP16 shared-expert gate weights `[hidden]`." },
-  { name = "mlp_hc_post", ty = "const_f32_ptr", doc = "Optional FP32 MLP HC post weights." },
-  { name = "out_shared_hc_post", ty = "f32_ptr", doc = "Optional FP32 scaled shared-expert HC post output." },
-  { name = "m", ty = "i32", doc = "Prefill token count." },
-  { name = "num_experts", ty = "i32", doc = "Total routed expert count." },
-  { name = "hidden", ty = "i32", doc = "Hidden dimension." },
-  { name = "top_k", ty = "i32", doc = "Top-K experts selected per token." },
-  { name = "moe_min_k", ty = "i32", doc = "Minimum experts kept under top-p truncation." },
-  { name = "use_sigmoid", ty = "u32", doc = "Non-zero for sigmoid routing instead of softmax." },
-  { name = "norm_topk_prob", ty = "u32", doc = "Non-zero to renormalize selected top-K probabilities." },
-  { name = "broadcast_mlp_post", ty = "u32", doc = "Non-zero to broadcast row-0 `mlp_hc_post`." },
-  { name = "route_scale", ty = "f32", doc = "Post-normalization routing weight scale." },
-  { name = "moe_top_p", ty = "f32", doc = "Optional cumulative probability cutoff (`<= 0` disabled)." },
-]
-
-[[structs]]
 name = "MoeBuildPrefillHotMetaParams"
 doc = "104-byte by-value parameter block for `launch_moe_build_prefill_hot_meta_dev`."
 by_value = true
@@ -977,33 +903,7 @@ fields = [
   { name = "num_chunks", ty = "i32", doc = "`channels / 64`." },
   { name = "channels", ty = "i32", doc = "Total Conv1D channel width." },
   { name = "ring_pos_imm", ty = "i32", doc = "Immediate Conv1D ring position when `ring_pos_dev == 0`." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
-]
-
-[[structs]]
-name = "GdnChunkedPrefillParams"
-doc = "128-byte by-value parameter block shared by Stage A and Stage B of `launch_gdn_chunked_prefill_impl`."
-by_value = true
-fields = [
-  { name = "qkv_conv", ty = "const_ptr", doc = "Input FP16 Conv1D+SiLU QKV activations `[m, qkv_stride]`." },
-  { name = "z", ty = "const_ptr", doc = "Optional FP16 output gate tensor `[m, v_dim]`." },
-  { name = "a", ty = "const_ptr", doc = "Input FP16 decay-gate `a` projections `[m, num_v_heads]`." },
-  { name = "b", ty = "const_ptr", doc = "Input FP16 update-gate `b` projections `[m, num_v_heads]`." },
-  { name = "a_log", ty = "const_f32_ptr", doc = "FP32 per-head log-decay parameters `[num_v_heads]`." },
-  { name = "dt_bias", ty = "const_f32_ptr", doc = "FP32 per-head dt bias `[num_v_heads]`." },
-  { name = "norm_w", ty = "const_f32_ptr", doc = "FP32 per-V-head RMSNorm weights `[128]`." },
-  { name = "rec_state", ty = "f32_ptr", doc = "In-place FP32 recurrent state `[num_v_heads, 128, 128]`." },
-  { name = "out", ty = "ptr", doc = "Output FP16 gated RMSNorm activations `[m, v_dim]`." },
-  { name = "q_dim", ty = "u64", doc = "`num_k_heads * 128`." },
-  { name = "v_dim", ty = "u64", doc = "`num_v_heads * 128`." },
-  { name = "qkv_stride", ty = "u64", doc = "`2 * q_dim + v_dim`." },
-  { name = "total_heads", ty = "u64", doc = "`m * num_v_heads` (for Stage B)." },
-  { name = "kv_ratio", ty = "i32", doc = "`num_v_heads / num_k_heads`." },
-  { name = "m", ty = "i32", doc = "Prefill token count." },
-  { name = "num_v_heads", ty = "i32", doc = "Number of value heads." },
-  { name = "eps", ty = "f32", doc = "L2 / RMSNorm epsilon." },
-  { name = "q_scale", ty = "f32", doc = "Query inverse-sqrt scaling factor." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "m", ty = "i32", doc = "Actual batch token count (`1..=4`)." },
 ]
 
 [[structs]]
@@ -1051,6 +951,8 @@ fields = [
   { name = "gqa_ratio", ty = "i32", doc = "`n_heads / n_kv_heads`." },
   { name = "q_dim", ty = "i32", doc = "`n_heads * 256`." },
   { name = "row_slot_stride", ty = "i32", doc = "Row stride in `row_slots`." },
+  { name = "flags", ty = "u32", doc = "Runtime flags: bits `[1:0]` = `AttnGateType`." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
 ]
 
 [[structs]]
@@ -1166,6 +1068,8 @@ fields = [
   { name = "write_norm", ty = "u32", doc = "Non-zero to write post-norm FP16 activations to `out_norm_f16`." },
   { name = "inv_hidden", ty = "f32", doc = "`1.0f / hidden`." },
   { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
+  { name = "block_size", ty = "i32", doc = "Actual draft block size (`1..=8`)." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
 ]
 
 [[structs]]
@@ -1189,7 +1093,7 @@ fields = [
   { name = "gqa_ratio", ty = "i32", doc = "`n_heads / n_kv_heads`." },
   { name = "q_dim", ty = "i32", doc = "`n_heads * 256`." },
   { name = "q_wg_tiles", ty = "i32", doc = "Prefill query WG tiles `ceil(m / 32)` (`0` for decode)." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "flags", ty = "u32", doc = "Runtime flags: bits `[1:0]` = `AttnGateType`." },
 ]
 
 [[structs]]
@@ -1319,7 +1223,7 @@ fields = [
   { name = "num_k_groups", ty = "i32", doc = "`hidden / 128`." },
   { name = "num_sh_tiles", ty = "i32", doc = "`sh_inter / 16`." },
   { name = "sh_inter", ty = "i32", doc = "Shared-expert intermediate width (`% 16 == 0`)." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "m", ty = "i32", doc = "Actual batch token count (`1..=4`)." },
 ]
 
 [[structs]]

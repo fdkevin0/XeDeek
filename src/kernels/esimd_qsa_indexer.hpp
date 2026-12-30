@@ -11,6 +11,7 @@
 #include "kernels/esimd_abi_types.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 #include "kernels/esimd_quant_primitives.hpp"
+#include "kernels/esimd_radix_common.hpp"
 
 namespace xedeek {
 
@@ -32,13 +33,6 @@ namespace {
 constexpr int kQsaIdxHeadDim = 128;
 constexpr int kQsaIdxQHeads = 4;
 constexpr int kQsaIdxChunk = 32;
-
-// Order-preserving IEEE-754 float32 -> uint32_t mapping for exact radix-select.
-// Higher finite float32 maps strictly to higher uint32_t.
-ESIMD_INLINE uint32_t float_to_ordered_u32(float x) {
-  const uint32_t u = std::bit_cast<uint32_t>(x);
-  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-}
 
 }  // namespace
 
@@ -90,13 +84,9 @@ ESIMD_INLINE float qsa_score_block(const float* q_row, const float* k_row,
 template <bool kForceCurTok>
 ESIMD_INLINE int qsa_radix_select_row(int tid, int n_kv, int n_bid, int compress, int budget,
                                       const float* scores_scratch, int32_t* out_indices) {
-  constexpr int kRadixThreads = 32;
-  constexpr uint32_t kHistBytes = 256u * kRadixThreads * sizeof(uint32_t);  // 32,768 B
-  constexpr uint32_t kBinTotOff = kHistBytes;                               // 1,024 B
-  constexpr uint32_t kMetaOff = kBinTotOff + 256u * sizeof(uint32_t);       // 512 B
-
+  namespace rd = kernels::radix_detail;
   if (n_kv <= budget) {
-    for (int i = tid; i < n_kv; i += kRadixThreads) {
+    for (int i = tid; i < n_kv; i += rd::kRadixThreads) {
       out_indices[i] = i;
     }
     return n_kv;
@@ -105,171 +95,18 @@ ESIMD_INLINE int qsa_radix_select_row(int tid, int n_kv, int n_bid, int compress
   int top_blocks = (budget + compress - 1) / compress;
   if (top_blocks > n_bid) top_blocks = n_bid;
 
-  if (tid == 0) {
-    esimd::slm_scalar_store<uint32_t>(kMetaOff + 0u, 0u);  // prefix_val
-    esimd::slm_scalar_store<uint32_t>(kMetaOff + 4u, 0u);  // prefix_mask
-    esimd::slm_scalar_store<uint32_t>(kMetaOff + 8u, static_cast<uint32_t>(top_blocks));
-    esimd::slm_scalar_store<uint32_t>(kMetaOff + 12u, 0u);  // last_block_sel
-    esimd::slm_scalar_store<uint32_t>(kMetaOff + 16u, 0u);  // early_done
-  }
-  esimd::barrier();
-
   constexpr auto kScoreUnalignedProps = xedeek::esimd_lsc::kLoadCached4;
   constexpr auto kIdxStoreProps = xedeek::esimd_lsc::kAlign4;
-  const esimd::simd<uint32_t, 32> zero32 = 0u;
 
-  for (int pass = 0; pass < 4; ++pass) {
-    if (pass > 0 && esimd::slm_scalar_load<uint32_t>(kMetaOff + 16u) != 0u) {
-      break;
-    }
-    const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
-    const uint32_t prefix_val = esimd::slm_scalar_load<uint32_t>(kMetaOff + 0u);
-    const uint32_t prefix_mask = esimd::slm_scalar_load<uint32_t>(kMetaOff + 4u);
-
-    const int bin_start = tid * 8;
-    for (int b = bin_start; b < bin_start + 8; ++b) {
-      esimd::slm_block_store<uint32_t, 32>(static_cast<uint32_t>(b) * 128u, zero32);
-    }
-    esimd::barrier();
-
-    const int n_vec = (n_bid / 16) * 16;
-    for (int base = tid * 16; base < n_vec; base += kRadixThreads * 16) {
-      esimd::simd<float, 16> sv =
-          esimd::block_load<float, 16>(scores_scratch + base, kScoreUnalignedProps);
-      const esimd::simd<uint32_t, 16> uv = sv.bit_cast_view<uint32_t>();
-      const esimd::simd_mask<16> neg = (uv & 0x80000000u) != 0u;
-      esimd::simd<uint32_t, 16> keys = uv ^ 0x80000000u;
-      keys.merge(~uv, neg);
-      uint32_t m = esimd::pack_mask((keys & prefix_mask) == prefix_val);
-      while (m != 0u) {
-        const int lane = __builtin_ctz(m);
-        m &= (m - 1u);
-        const uint32_t key = keys[lane];
-        const uint32_t bin = (key >> shift) & 0xFFu;
-        const uint32_t addr = (bin * 32u + static_cast<uint32_t>(tid)) * 4u;
-        const uint32_t prev = esimd::slm_scalar_load<uint32_t>(addr);
-        esimd::slm_scalar_store<uint32_t>(addr, prev + 1u);
-      }
-    }
-    for (int i = n_vec + tid; i < n_bid; i += kRadixThreads) {
-      const uint32_t key = float_to_ordered_u32(scores_scratch[i]);
-      if ((key & prefix_mask) == prefix_val) {
-        const uint32_t bin = (key >> shift) & 0xFFu;
-        const uint32_t addr = (bin * 32u + static_cast<uint32_t>(tid)) * 4u;
-        const uint32_t prev = esimd::slm_scalar_load<uint32_t>(addr);
-        esimd::slm_scalar_store<uint32_t>(addr, prev + 1u);
-      }
-    }
-    esimd::barrier();
-
-    // Parallel 32-thread bin reduction: each thread reduces 8 bins (32x less serial latency).
-    esimd::simd<uint32_t, 8> my_bins;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const uint32_t b = static_cast<uint32_t>(bin_start + j);
-      my_bins[j] =
-          esimd::reduce<uint32_t>(esimd::slm_block_load<uint32_t, 32>(b * 128u), std::plus<>{});
-    }
-    esimd::slm_block_store<uint32_t, 8>(kBinTotOff + static_cast<uint32_t>(tid) * 32u, my_bins);
-    esimd::barrier();
-
-    if (tid == 0) {
-      uint32_t rem_k = esimd::slm_scalar_load<uint32_t>(kMetaOff + 8u);
-      uint32_t chosen_bin = 0u;
-      uint32_t chosen_cnt = 0u;
-      for (int g = 15; g >= 0; --g) {
-        const esimd::simd<uint32_t, 16> chunk16 =
-            esimd::slm_block_load<uint32_t, 16>(kBinTotOff + static_cast<uint32_t>(g) * 64u);
-        const uint32_t grp_sum = esimd::reduce<uint32_t>(chunk16, std::plus<>{});
-        if (grp_sum >= rem_k) {
-          for (int lane = 15; lane >= 0; --lane) {
-            const uint32_t c = static_cast<uint32_t>(chunk16[lane]);
-            if (c >= rem_k) {
-              chosen_bin = static_cast<uint32_t>(g * 16 + lane);
-              chosen_cnt = c;
-              break;
-            }
-            rem_k -= c;
-          }
-          break;
-        }
-        rem_k -= grp_sum;
-      }
-      esimd::slm_scalar_store<uint32_t>(kMetaOff + 0u, prefix_val | (chosen_bin << shift));
-      esimd::slm_scalar_store<uint32_t>(kMetaOff + 4u, prefix_mask | (0xFFu << shift));
-      esimd::slm_scalar_store<uint32_t>(kMetaOff + 8u, rem_k);
-      if (chosen_cnt == rem_k) {
-        esimd::slm_scalar_store<uint32_t>(kMetaOff + 16u, 1u);
-      }
-    }
-    esimd::barrier();
-  }
-
-  const uint32_t thresh_key = esimd::slm_scalar_load<uint32_t>(kMetaOff + 0u);
-  const uint32_t rem_eq = esimd::slm_scalar_load<uint32_t>(kMetaOff + 8u);
-
-  const int chunk = (n_bid + kRadixThreads - 1) / kRadixThreads;
-  const int b_start = tid * chunk;
-  const int b_end = (b_start + chunk < n_bid) ? (b_start + chunk) : n_bid;
-
-  uint32_t my_gt = 0u;
-  uint32_t my_eq = 0u;
-  int i = b_start;
-  for (; i + 16 <= b_end; i += 16) {
-    esimd::simd<float, 16> sv =
-        esimd::block_load<float, 16>(scores_scratch + i, kScoreUnalignedProps);
-    const esimd::simd<uint32_t, 16> uv = sv.bit_cast_view<uint32_t>();
-    const esimd::simd_mask<16> neg = (uv & 0x80000000u) != 0u;
-    esimd::simd<uint32_t, 16> keys = uv ^ 0x80000000u;
-    keys.merge(~uv, neg);
-    my_gt += static_cast<uint32_t>(__builtin_popcount(esimd::pack_mask(keys > thresh_key)));
-    my_eq += static_cast<uint32_t>(__builtin_popcount(esimd::pack_mask(keys == thresh_key)));
-  }
-  for (; i < b_end; ++i) {
-    const uint32_t key = float_to_ordered_u32(scores_scratch[i]);
-    if (key > thresh_key) {
-      ++my_gt;
-    } else if (key == thresh_key) {
-      ++my_eq;
-    }
-  }
-  esimd::slm_scalar_store<uint32_t>(kMetaOff + static_cast<uint32_t>(16 + tid) * 4u, my_gt);
-  esimd::slm_scalar_store<uint32_t>(kMetaOff + static_cast<uint32_t>(48 + tid) * 4u, my_eq);
-  esimd::barrier();
-
-  if (tid == 0) {
-    const esimd::simd<uint32_t, 32> g_vec =
-        esimd::slm_block_load<uint32_t, 32>(kMetaOff + 16u * 4u);
-    const esimd::simd<uint32_t, 32> e_vec =
-        esimd::slm_block_load<uint32_t, 32>(kMetaOff + 48u * 4u);
-    esimd::simd<uint32_t, 32> g_off;
-    esimd::simd<uint32_t, 32> e_off;
-    uint32_t gt_acc = 0u;
-    uint32_t eq_acc = 0u;
-#pragma unroll
-    for (int t = 0; t < kRadixThreads; ++t) {
-      g_off[t] = gt_acc;
-      e_off[t] = eq_acc;
-      gt_acc += static_cast<uint32_t>(g_vec[t]);
-      eq_acc += static_cast<uint32_t>(e_vec[t]);
-    }
-    esimd::slm_block_store<uint32_t, 32>(kMetaOff + 80u * 4u, g_off);
-    esimd::slm_block_store<uint32_t, 32>(kMetaOff + 16u * 4u, e_off);
-  }
-  esimd::barrier();
-
-  const uint32_t my_gt_off =
-      esimd::slm_scalar_load<uint32_t>(kMetaOff + static_cast<uint32_t>(80 + tid) * 4u);
-  const uint32_t my_eq_off =
-      esimd::slm_scalar_load<uint32_t>(kMetaOff + static_cast<uint32_t>(16 + tid) * 4u);
-  const uint32_t eq_before = (my_eq_off < rem_eq) ? my_eq_off : rem_eq;
-  uint32_t my_eq_budget =
-      (my_eq_off < rem_eq) ? (((rem_eq - my_eq_off) < my_eq) ? (rem_eq - my_eq_off) : my_eq) : 0u;
+  uint32_t thresh_key = 0u, my_gt_off = 0u, eq_before = 0u, my_eq_budget = 0u;
+  int b_start = 0, b_end = 0;
+  rd::radix_select_f32_32t(tid, scores_scratch, n_bid, top_blocks, kScoreUnalignedProps, thresh_key,
+                           b_start, b_end, my_gt_off, eq_before, my_eq_budget);
 
   int tok_out = static_cast<int>(my_gt_off + eq_before) * compress;
   auto emit_block = [&](int blk) SYCL_ESIMD_FUNCTION {
     if (blk == n_bid - 1) {
-      esimd::slm_scalar_store<uint32_t>(kMetaOff + 12u, 1u);
+      esimd::slm_scalar_store<uint32_t>(rd::kRadixMetaOff + 12u, 1u);
     }
     const int tok_base = blk * compress;
     if (compress == 4 && tok_base + 4 <= n_kv && tok_out + 4 <= budget) {
@@ -288,12 +125,8 @@ ESIMD_INLINE int qsa_radix_select_row(int tid, int n_kv, int n_bid, int compress
 
   int j = b_start;
   for (; j + 16 <= b_end; j += 16) {
-    esimd::simd<float, 16> sv =
-        esimd::block_load<float, 16>(scores_scratch + j, kScoreUnalignedProps);
-    const esimd::simd<uint32_t, 16> uv = sv.bit_cast_view<uint32_t>();
-    const esimd::simd_mask<16> neg = (uv & 0x80000000u) != 0u;
-    esimd::simd<uint32_t, 16> keys = uv ^ 0x80000000u;
-    keys.merge(~uv, neg);
+    const auto keys = rd::float16_to_ordered_u32(
+        esimd::block_load<float, 16>(scores_scratch + j, kScoreUnalignedProps));
     const uint32_t gt_bits = esimd::pack_mask(keys > thresh_key);
     const uint32_t eq_bits = (my_eq_budget > 0u) ? esimd::pack_mask(keys == thresh_key) : 0u;
     uint32_t take_bits = gt_bits | eq_bits;
@@ -310,7 +143,7 @@ ESIMD_INLINE int qsa_radix_select_row(int tid, int n_kv, int n_bid, int compress
     }
   }
   for (; j < b_end; ++j) {
-    const uint32_t key = float_to_ordered_u32(scores_scratch[j]);
+    const uint32_t key = rd::float_to_ordered_u32(scores_scratch[j]);
     if (key > thresh_key) {
       emit_block(j);
     } else if (key == thresh_key && my_eq_budget > 0u) {
@@ -322,7 +155,7 @@ ESIMD_INLINE int qsa_radix_select_row(int tid, int n_kv, int n_bid, int compress
 
   if (tid != 0) return 0;
 
-  const uint32_t last_sel = esimd::slm_scalar_load<uint32_t>(kMetaOff + 12u);
+  const uint32_t last_sel = esimd::slm_scalar_load<uint32_t>(rd::kRadixMetaOff + 12u);
   const int tail_pad = (last_sel != 0u) ? (n_bid * compress - n_kv) : 0;
   int total_toks = top_blocks * compress - tail_pad;
   if (total_toks > budget) total_toks = budget;
@@ -567,35 +400,12 @@ ESIMD_INLINE void qsa_indexer_prep_qk_body(int tid, const sycl::half* qk_f16, co
   }
   const int pos_base = (pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm;
   for (int t = 0; t < m; ++t) {
-    const int pos = pos_base + t;
-    const int bid = pos / compress;
-    const int slot = pos % compress;
     const sycl::half* src = qk_f16 + static_cast<size_t>(t) * row_stride +
                             static_cast<size_t>(kQsaIdxQHeads) * kQsaIdxHeadDim;
-    esimd::simd<float, 64> k0 = esimd::block_load<sycl::half, 64>(src + 0, kLoadProps);
-    esimd::simd<float, 64> k1 = esimd::block_load<sycl::half, 64>(src + 64, kLoadProps);
-    if (k_norm != nullptr) {
-      const float inv_rms =
-          esimd::rsqrt(esimd::reduce<float>(k0 * k0 + k1 * k1, std::plus<>{}) * inv_hd + eps);
-      k0 = k0 * inv_rms * kn0;
-      k1 = k1 * inv_rms * kn1;
-    }
-    k0 *= inv_compress;
-    k1 *= inv_compress;
-    float* dst = k_idx_cache + static_cast<size_t>(bid) * kQsaIdxHeadDim;
-    if (slot != 0) {
-      k0 += esimd::block_load<float, 64>(dst + 0, kLoadProps);
-      k1 += esimd::block_load<float, 64>(dst + 64, kLoadProps);
-    }
-    esimd::block_store<float, 64>(dst + 0, k0, kStoreProps);
-    esimd::block_store<float, 64>(dst + 64, k1, kStoreProps);
-    if constexpr (kBatched) {
-      if (k_idx_causal_out != nullptr) {
-        float* cdst = k_idx_causal_out + static_cast<size_t>(t) * kQsaIdxHeadDim;
-        esimd::block_store<float, 64>(cdst + 0, k0, kStoreProps);
-        esimd::block_store<float, 64>(cdst + 64, k1, kStoreProps);
-      }
-    }
+    float* causal_out = kBatched ? k_idx_causal_out : nullptr;
+    kernels::attn_detail::qsa_indexer_load_norm_accum_k(
+        src, pos_base + t, compress, inv_compress, k_norm != nullptr, kn0, kn1, eps, k_idx_cache,
+        causal_out, t, kLoadProps, kStoreProps);
   }
 }
 

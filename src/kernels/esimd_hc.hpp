@@ -10,6 +10,7 @@
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_attn_common.hpp"
 #include "kernels/esimd_quant_primitives.hpp"
 
 namespace xedeek {
@@ -250,7 +251,7 @@ sycl::event launch_hc_block_inject_impl(sycl::queue& q, const sycl::half* x_hc,
       });
 }
 
-template <int CHUNK, int LOCAL, bool HAS_RES, bool HAS_B>
+template <int CHUNK, int LOCAL>
 sycl::event launch_hc_dual_block_inject_impl(sycl::queue& q, const sycl::half* x_hc,
                                              const sycl::half* out_a, const float* h_post_a,
                                              const sycl::half* out_b, const float* h_post_b,
@@ -277,7 +278,7 @@ sycl::event launch_hc_dual_block_inject_impl(sycl::queue& q, const sycl::half* x
 
         esimd::simd<float, CHUNK> va =
             esimd::block_load<sycl::half, CHUNK>(out_a + tok_h + h_off, kLoadProps);
-        if constexpr (HAS_RES) {
+        if (d_y_cpu != nullptr) {
           va += esimd::simd<float, CHUNK>(
               esimd::block_load<sycl::half, CHUNK>(d_y_cpu + tok_h + h_off, kLoadProps));
         }
@@ -287,55 +288,36 @@ sycl::event launch_hc_dual_block_inject_impl(sycl::queue& q, const sycl::half* x
         const sycl::half* base_in = x_hc + hc_tok_base + h_off;
         sycl::half* base_out = x_hc_out + hc_tok_base + h_off;
 
-        const esimd::simd<float, CHUNK> x0 =
-            esimd::block_load<sycl::half, CHUNK>(base_in, kLoadProps);
-        const esimd::simd<float, CHUNK> x1 =
+        esimd::simd<float, CHUNK> x0 = esimd::block_load<sycl::half, CHUNK>(base_in, kLoadProps);
+        esimd::simd<float, CHUNK> x1 =
             esimd::block_load<sycl::half, CHUNK>(base_in + h_stride, kLoadProps);
-        const esimd::simd<float, CHUNK> x2 =
+        esimd::simd<float, CHUNK> x2 =
             esimd::block_load<sycl::half, CHUNK>(base_in + 2u * h_stride, kLoadProps);
-        const esimd::simd<float, CHUNK> x3 =
+        esimd::simd<float, CHUNK> x3 =
             esimd::block_load<sycl::half, CHUNK>(base_in + 3u * h_stride, kLoadProps);
 
-        if constexpr (HAS_B) {
+        x0 += static_cast<float>(pa[0]) * va;
+        x1 += static_cast<float>(pa[1]) * va;
+        x2 += static_cast<float>(pa[2]) * va;
+        x3 += static_cast<float>(pa[3]) * va;
+        if (out_b != nullptr && h_post_b != nullptr) {
           const esimd::simd<float, CHUNK> vb =
               esimd::block_load<sycl::half, CHUNK>(out_b + tok_h + h_off, kLoadProps);
           const esimd::simd<float, 4> pb = esimd::block_load<float, 4>(
               h_post_b + static_cast<size_t>(tok) * kHcCount, kMetaProps);
-
-          esimd::block_store<sycl::half, CHUNK>(
-              base_out,
-              esimd::simd<sycl::half, CHUNK>(x0 + static_cast<float>(pa[0]) * va +
-                                             static_cast<float>(pb[0]) * vb),
-              kStoreProps);
-          esimd::block_store<sycl::half, CHUNK>(
-              base_out + h_stride,
-              esimd::simd<sycl::half, CHUNK>(x1 + static_cast<float>(pa[1]) * va +
-                                             static_cast<float>(pb[1]) * vb),
-              kStoreProps);
-          esimd::block_store<sycl::half, CHUNK>(
-              base_out + 2u * h_stride,
-              esimd::simd<sycl::half, CHUNK>(x2 + static_cast<float>(pa[2]) * va +
-                                             static_cast<float>(pb[2]) * vb),
-              kStoreProps);
-          esimd::block_store<sycl::half, CHUNK>(
-              base_out + 3u * h_stride,
-              esimd::simd<sycl::half, CHUNK>(x3 + static_cast<float>(pa[3]) * va +
-                                             static_cast<float>(pb[3]) * vb),
-              kStoreProps);
-        } else {
-          esimd::block_store<sycl::half, CHUNK>(
-              base_out, esimd::simd<sycl::half, CHUNK>(x0 + static_cast<float>(pa[0]) * va),
-              kStoreProps);
-          esimd::block_store<sycl::half, CHUNK>(
-              base_out + h_stride,
-              esimd::simd<sycl::half, CHUNK>(x1 + static_cast<float>(pa[1]) * va), kStoreProps);
-          esimd::block_store<sycl::half, CHUNK>(
-              base_out + 2u * h_stride,
-              esimd::simd<sycl::half, CHUNK>(x2 + static_cast<float>(pa[2]) * va), kStoreProps);
-          esimd::block_store<sycl::half, CHUNK>(
-              base_out + 3u * h_stride,
-              esimd::simd<sycl::half, CHUNK>(x3 + static_cast<float>(pa[3]) * va), kStoreProps);
+          x0 += static_cast<float>(pb[0]) * vb;
+          x1 += static_cast<float>(pb[1]) * vb;
+          x2 += static_cast<float>(pb[2]) * vb;
+          x3 += static_cast<float>(pb[3]) * vb;
         }
+        esimd::block_store<sycl::half, CHUNK>(base_out, esimd::simd<sycl::half, CHUNK>(x0),
+                                              kStoreProps);
+        esimd::block_store<sycl::half, CHUNK>(base_out + h_stride,
+                                              esimd::simd<sycl::half, CHUNK>(x1), kStoreProps);
+        esimd::block_store<sycl::half, CHUNK>(base_out + 2u * h_stride,
+                                              esimd::simd<sycl::half, CHUNK>(x2), kStoreProps);
+        esimd::block_store<sycl::half, CHUNK>(base_out + 3u * h_stride,
+                                              esimd::simd<sycl::half, CHUNK>(x3), kStoreProps);
       });
 }
 
@@ -551,8 +533,8 @@ namespace {
 template <int M_TILE, int K_LOCAL>
 sycl::event launch_gdn_ab_proj_f16_impl(sycl::queue& q, const sycl::half* x, const sycl::half* wa,
                                         const sycl::half* wb, sycl::half* out_a, sycl::half* out_b,
-                                        int num_v_heads, int hidden) {
-  static_assert(M_TILE >= 1 && M_TILE <= 8, "M_TILE must be in 1..8");
+                                        int num_v_heads, int hidden, int m) {
+  static_assert(M_TILE == 1 || M_TILE == 4 || M_TILE == 8, "M_TILE must be 1, 4, or 8");
   static_assert(K_LOCAL == 16 || K_LOCAL == 40, "K_LOCAL must be 16 or 40");
   constexpr int kSlmStride = (K_LOCAL <= 16) ? 16 : 64;
   constexpr uint32_t kSlmBytes = static_cast<uint32_t>(2 * M_TILE * kSlmStride) * sizeof(float);
@@ -565,6 +547,7 @@ sycl::event launch_gdn_ab_proj_f16_impl(sycl::queue& q, const sycl::half* x, con
         esimd::slm_init<kSlmBytes>();
         const int v = static_cast<int>(item.get_group(0));
         const int tid = static_cast<int>(item.get_local_id(1));
+        const int active_m = (M_TILE == 1) ? 1 : m;
 
         constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached32;
         constexpr auto kWeightProps = xedeek::esimd_lsc::kLoadStream32;
@@ -578,89 +561,16 @@ sycl::event launch_gdn_ab_proj_f16_impl(sycl::queue& q, const sycl::half* x, con
         const int k_end = (((tid + 1) * num_c32) / K_LOCAL) * 32;
 
         if constexpr (K_LOCAL == 16) {
-          esimd::simd<float, 16> acc_a[M_TILE];
-          esimd::simd<float, 16> acc_b[M_TILE];
-#pragma unroll
-          for (int t = 0; t < M_TILE; ++t) {
-            acc_a[t] = 0.0f;
-            acc_b[t] = 0.0f;
-          }
-          for (int c = tid * 16; c < hidden; c += 16 * 16) {
-            const esimd::simd<float, 16> av =
-                esimd::block_load<sycl::half, 16>(wa_row + c, kWeightProps);
-            const esimd::simd<float, 16> bv =
-                esimd::block_load<sycl::half, 16>(wb_row + c, kWeightProps);
-#pragma unroll
-            for (int t = 0; t < M_TILE; ++t) {
-              const esimd::simd<float, 16> xv = esimd::block_load<sycl::half, 16>(
-                  x + static_cast<size_t>(t) * h_sz + static_cast<size_t>(c), kLoadProps);
-              acc_a[t] += xv * av;
-              acc_b[t] += xv * bv;
-            }
-          }
-#pragma unroll
-          for (int t = 0; t < M_TILE; ++t) {
-            esimd::slm_scalar_store<float>(static_cast<uint32_t>(t * kSlmStride + tid) * 4u,
-                                           esimd::reduce<float>(acc_a[t], std::plus<>{}));
-            esimd::slm_scalar_store<float>(
-                static_cast<uint32_t>((M_TILE + t) * kSlmStride + tid) * 4u,
-                esimd::reduce<float>(acc_b[t], std::plus<>{}));
-          }
+          kernels::attn_detail::gdn_ab_proj_dot_slm<M_TILE, 16, kSlmStride>(
+              wa_row, wb_row, x, h_sz, active_m, tid * 16, hidden, 16 * 16, tid, kWeightProps,
+              kLoadProps);
         } else {
-          esimd::simd<float, 32> acc_a[M_TILE];
-          esimd::simd<float, 32> acc_b[M_TILE];
-#pragma unroll
-          for (int t = 0; t < M_TILE; ++t) {
-            acc_a[t] = 0.0f;
-            acc_b[t] = 0.0f;
-          }
-
-          int c = k_begin;
-          for (; c + 64 <= k_end; c += 64) {
-            esimd::simd<sycl::half, 64> wah =
-                esimd::block_load<sycl::half, 64>(wa_row + c, kWeightProps);
-            esimd::simd<sycl::half, 64> wbh =
-                esimd::block_load<sycl::half, 64>(wb_row + c, kWeightProps);
-            const esimd::simd<float, 32> a0 = wah.select<32, 1>(0);
-            const esimd::simd<float, 32> a1 = wah.select<32, 1>(32);
-            const esimd::simd<float, 32> b0 = wbh.select<32, 1>(0);
-            const esimd::simd<float, 32> b1 = wbh.select<32, 1>(32);
-#pragma unroll
-            for (int t = 0; t < M_TILE; ++t) {
-              esimd::simd<sycl::half, 64> xh = esimd::block_load<sycl::half, 64>(
-                  x + static_cast<size_t>(t) * h_sz + static_cast<size_t>(c), kLoadProps);
-              const esimd::simd<float, 32> x0 = xh.select<32, 1>(0);
-              const esimd::simd<float, 32> x1 = xh.select<32, 1>(32);
-              acc_a[t] += x0 * a0 + x1 * a1;
-              acc_b[t] += x0 * b0 + x1 * b1;
-            }
-          }
-          for (; c < k_end; c += 32) {
-            const esimd::simd<float, 32> av =
-                esimd::block_load<sycl::half, 32>(wa_row + c, kWeightProps);
-            const esimd::simd<float, 32> bv =
-                esimd::block_load<sycl::half, 32>(wb_row + c, kWeightProps);
-#pragma unroll
-            for (int t = 0; t < M_TILE; ++t) {
-              const esimd::simd<float, 32> xv = esimd::block_load<sycl::half, 32>(
-                  x + static_cast<size_t>(t) * h_sz + static_cast<size_t>(c), kLoadProps);
-              acc_a[t] += xv * av;
-              acc_b[t] += xv * bv;
-            }
-          }
-
-#pragma unroll
-          for (int t = 0; t < M_TILE; ++t) {
-            esimd::slm_scalar_store<float>(static_cast<uint32_t>(t * kSlmStride + tid) * 4u,
-                                           esimd::reduce<float>(acc_a[t], std::plus<>{}));
-            esimd::slm_scalar_store<float>(
-                static_cast<uint32_t>((M_TILE + t) * kSlmStride + tid) * 4u,
-                esimd::reduce<float>(acc_b[t], std::plus<>{}));
-          }
+          kernels::attn_detail::gdn_ab_proj_dot_slm<M_TILE, 32, kSlmStride>(
+              wa_row, wb_row, x, h_sz, active_m, k_begin, k_end, 32, tid, kWeightProps, kLoadProps);
         }
         esimd::barrier();
 
-        if (tid < M_TILE) {
+        if (tid < active_m) {
           esimd::simd<float, kSlmStride> va = esimd::slm_block_load<float, kSlmStride>(
               static_cast<uint32_t>(tid * kSlmStride) * 4u);
           esimd::simd<float, kSlmStride> vb = esimd::slm_block_load<float, kSlmStride>(

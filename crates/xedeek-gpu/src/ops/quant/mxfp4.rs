@@ -74,9 +74,9 @@ impl Mxfp4Kernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GptOssRouterTopk, 1d(32, p.m as u32),
             [
-                r_ptr: (p.x, bytes_2d_i32(p.m, p.hidden, 2)), i32: p.hidden, i32: p.num_experts,
-                r_ptr: p.router_w, i32: p.hidden / 32, r_opt: p.router_bias, i32: p.top_k,
-                w_ptr: (p.out_ids, tk_b), w_ptr: (p.out_wts, tk_b),
+                r_ptr: (p.x, bytes_2d_i32(p.m, p.hidden, 2)), r_ptr: p.router_w,
+                r_opt: p.router_bias, w_ptr: (p.out_ids, tk_b), w_ptr: (p.out_wts, tk_b),
+                i32: p.num_experts, i32: p.hidden, i32: p.hidden / 32, i32: p.top_k,
             ],
             signal, wait
         )

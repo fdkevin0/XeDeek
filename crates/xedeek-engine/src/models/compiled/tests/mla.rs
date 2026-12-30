@@ -354,13 +354,13 @@ fn compiled_mla_modes_batch_profiler_and_strict_boundaries() {
     check_run!(
         h.env,
         h.run(1, 12),
-        "ELb1E mla_absorbed_decode moe_gate_up_swiglu",
+        "w4a16_gemv_slm mla_absorbed_decode moe_gate_up_swiglu",
         "mla_unabsorbed"
     );
     check_run!(
         h.env,
         h.run(4, 12),
-        "ELb1E mla_absorbed_decode gate_up_swiglu_grouped",
+        "w4a16_dpas_verify mla_absorbed_decode gate_up_swiglu_grouped",
         "mla_unabsorbed"
     );
     check_run!(

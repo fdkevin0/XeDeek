@@ -24,18 +24,6 @@ ESIMD_INLINE float sigmoid_f32(float x) { return 1.0f / (1.0f + esimd::exp(-x));
 
 ESIMD_INLINE float rsqrt_newton_f32(float x) { return attn_detail::rsqrt_nr(x); }
 
-template <int N>
-ESIMD_INLINE esimd::simd<float, N> apply_gate_vec(const esimd::simd<float, N>& z,
-                                                  AttnGateType gate_type) {
-  if (gate_type == AttnGateType::kSwish) {
-    return z / (1.0f + esimd::exp(-z));
-  }
-  if (gate_type == AttnGateType::kSigmoid) {
-    return 1.0f / (1.0f + esimd::exp(-z));
-  }
-  return esimd::simd<float, N>(1.0f);
-}
-
 // L2-normalize a 128-dim FP16 vector into two 64-wide FP32 halves (with optional scale).
 ESIMD_INLINE void load_l2_norm_128_f32(const sycl::half* ptr, float eps, float scale,
                                        esimd::simd<float, 64>& v0, esimd::simd<float, 64>& v1) {
@@ -120,14 +108,15 @@ ESIMD_INLINE float slm_rmsnorm_inv128(uint32_t slm_off, float eps) {
   return attn_detail::slm_reduce_inv_rms<kThreads, true>(slm_off, 1.0f / 128.0f, eps);
 }
 
-template <int kN, AttnGateType kGateType, bool kHasGate, typename LoadProps, typename StoreProps>
+template <int kN, typename LoadProps, typename StoreProps>
 ESIMD_INLINE void gdn_norm_gate_store(const esimd::simd<float, kN>& o_loc, float inv_rms,
-                                      const esimd::simd<float, kN>& nw, const sycl::half* z_ptr,
-                                      sycl::half* out_ptr, LoadProps lp, StoreProps sp) {
+                                      const esimd::simd<float, kN>& nw, uint32_t gate_flags,
+                                      const sycl::half* z_ptr, sycl::half* out_ptr, LoadProps lp,
+                                      StoreProps sp) {
   esimd::simd<float, kN> y = (o_loc * inv_rms) * nw;
-  if constexpr (kHasGate) {
+  if (gate_flags != 0u && z_ptr != nullptr) {
     const esimd::simd<float, kN> zv = esimd::block_load<sycl::half, kN>(z_ptr, lp);
-    y *= apply_gate_vec(zv, kGateType);
+    y *= attn_detail::apply_gate_vec_runtime(zv, gate_flags);
   }
   esimd::block_store<sycl::half, kN>(out_ptr, esimd::simd<sycl::half, kN>(y), sp);
 }
@@ -153,8 +142,8 @@ ESIMD_INLINE void load_conv4_w_and_ring(const float* conv_w, const sycl::half* c
 }
 
 // Shared causal depthwise conv1d (k=4) + SiLU + 4-slot ring state update for 64 channels.
-// kFixedM == 0 uses runtime `m`; kFixedM in 1..4 unrolls the token loop and writes every slot.
-template <bool kHasBias, int kFixedM>
+// kFixedM == 0 uses runtime `m`; kFixedM == 1 unrolls single-token decode.
+template <int kFixedM>
 ESIMD_INLINE void gdn_conv1d_silu_chunk(int cid, int m, int channels, int pos0,
                                         const sycl::half* qkv_in, const float* conv_w,
                                         const float* conv_bias, sycl::half* conv_state,
@@ -167,8 +156,9 @@ ESIMD_INLINE void gdn_conv1d_silu_chunk(int cid, int m, int channels, int pos0,
   esimd::simd<float, 64> w0, w1, w2, w3;
   esimd::simd<sycl::half, 64> s0, s1, s2;
   load_conv4_w_and_ring(conv_w, conv_state, c_stride, c_off, pos0, w0, w1, w2, w3, s0, s1, s2);
-  [[maybe_unused]] esimd::simd<float, 64> bf = 0.0f;
-  if constexpr (kHasBias) {
+  const bool has_bias = (conv_bias != nullptr);
+  esimd::simd<float, 64> bf = 0.0f;
+  if (has_bias) {
     bf = esimd::block_load<float, 64>(conv_bias + c_off, kLoadProps);
   }
 
@@ -183,7 +173,7 @@ ESIMD_INLINE void gdn_conv1d_silu_chunk(int cid, int m, int channels, int pos0,
     }
     esimd::simd<float, 64> acc = w0 * esimd::simd<float, 64>(s0) + w1 * esimd::simd<float, 64>(s1) +
                                  w2 * esimd::simd<float, 64>(s2) + w3 * esimd::simd<float, 64>(xh);
-    if constexpr (kHasBias) acc += bf;
+    if (has_bias) acc += bf;
     const esimd::simd<float, 64> y = acc / (1.0f + esimd::exp(-acc));
     esimd::block_store<sycl::half, 64>(qkv_out + static_cast<size_t>(tok) * c_stride + c_off,
                                        esimd::simd<sycl::half, 64>(y), kStoreProps);
@@ -193,7 +183,6 @@ ESIMD_INLINE void gdn_conv1d_silu_chunk(int cid, int m, int channels, int pos0,
   }
 }
 
-template <bool kHasBias>
 inline sycl::event launch_gdn_conv1d_silu_impl(sycl::queue& q, const sycl::half* qkv_in,
                                                const float* conv_w, const float* conv_bias,
                                                sycl::half* conv_state, sycl::half* qkv_out, int m,
@@ -202,74 +191,36 @@ inline sycl::event launch_gdn_conv1d_silu_impl(sycl::queue& q, const sycl::half*
   const int num_chunks = channels / 64;
   constexpr size_t kLocal = 16u;
   const size_t global = ((static_cast<size_t>(num_chunks) + kLocal - 1u) / kLocal) * kLocal;
-
-#define GDN_LAUNCH_CONV1D_SILU(HAS_BIAS, BIAS_ARG, ...)                                      \
-  return q.parallel_for(                                                                     \
-      sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kLocal)),                     \
-      [__VA_ARGS__](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                               \
-        const int cid = static_cast<int>(item.get_global_linear_id());                       \
-        if (cid >= num_chunks) return;                                                       \
-        const int pos0 = (ring_pos_dev != nullptr) ? ring_pos_dev[0] : ring_pos_imm;         \
-        gdn_conv1d_silu_chunk<HAS_BIAS, 0>(cid, m, channels, pos0, qkv_in, conv_w, BIAS_ARG, \
-                                           conv_state, qkv_out);                             \
-      })
-
-  if constexpr (kHasBias) {
-    GDN_LAUNCH_CONV1D_SILU(true, conv_bias, num_chunks, channels, ring_pos_dev, ring_pos_imm,
-                           conv_w, conv_bias, conv_state, m, qkv_in, qkv_out);
-  } else {
-    GDN_LAUNCH_CONV1D_SILU(false, nullptr, num_chunks, channels, ring_pos_dev, ring_pos_imm, conv_w,
-                           conv_state, m, qkv_in, qkv_out);
-  }
-#undef GDN_LAUNCH_CONV1D_SILU
+  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kLocal)),
+                        [num_chunks, channels, ring_pos_dev, ring_pos_imm, conv_w, conv_bias,
+                         conv_state, m, qkv_in, qkv_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          const int cid = static_cast<int>(item.get_global_linear_id());
+                          if (cid >= num_chunks) return;
+                          const int pos0 =
+                              (ring_pos_dev != nullptr) ? ring_pos_dev[0] : ring_pos_imm;
+                          gdn_conv1d_silu_chunk<0>(cid, m, channels, pos0, qkv_in, conv_w,
+                                                   conv_bias, conv_state, qkv_out);
+                        });
 }
 
 // Heterogeneous WG-fused GDN a/b FP16 projection + causal depthwise conv1d + SiLU
-// for M_TILE in {1..4}. wg < num_v_heads computes ab_proj; wg >= num_v_heads
-// computes conv1d_silu. Zero cross-WG sync, <=512B SLM, 0 B GRF spill.
+// for M_TILE in {1, 4} (with runtime `active_m` <= M_TILE).
 template <int M_TILE>
 ESIMD_INLINE void gdn_ab_proj_wg(int wg, int tid, int num_v_heads, int hidden, const sycl::half* x,
                                  const sycl::half* wa, const sycl::half* wb, sycl::half* out_a,
-                                 sycl::half* out_b) {
+                                 sycl::half* out_b, int active_m) {
   constexpr int kLocal = 16;
   constexpr auto kAbActProps = xedeek::esimd_lsc::kLoadCached32;
   constexpr auto kAbWeightProps = xedeek::esimd_lsc::kLoadStream32;
 
   const size_t h_sz = static_cast<size_t>(hidden);
   const size_t row_off = static_cast<size_t>(wg) * h_sz;
-  const sycl::half* wa_row = wa + row_off;
-  const sycl::half* wb_row = wb + row_off;
-
-  esimd::simd<float, 32> acc_a[M_TILE];
-  esimd::simd<float, 32> acc_b[M_TILE];
-#pragma unroll
-  for (int t = 0; t < M_TILE; ++t) {
-    acc_a[t] = 0.0f;
-    acc_b[t] = 0.0f;
-  }
-
-  for (int c = tid * 32; c < hidden; c += kLocal * 32) {
-    const esimd::simd<float, 32> av = esimd::block_load<sycl::half, 32>(wa_row + c, kAbWeightProps);
-    const esimd::simd<float, 32> bv = esimd::block_load<sycl::half, 32>(wb_row + c, kAbWeightProps);
-#pragma unroll
-    for (int t = 0; t < M_TILE; ++t) {
-      const esimd::simd<float, 32> xv = esimd::block_load<sycl::half, 32>(
-          x + static_cast<size_t>(t) * h_sz + static_cast<size_t>(c), kAbActProps);
-      acc_a[t] += xv * av;
-      acc_b[t] += xv * bv;
-    }
-  }
-
-#pragma unroll
-  for (int t = 0; t < M_TILE; ++t) {
-    esimd::slm_scalar_store<float>(static_cast<uint32_t>(t * kLocal + tid) * 4u,
-                                   esimd::reduce<float>(acc_a[t], std::plus<>{}));
-    esimd::slm_scalar_store<float>(static_cast<uint32_t>((M_TILE + t) * kLocal + tid) * 4u,
-                                   esimd::reduce<float>(acc_b[t], std::plus<>{}));
-  }
+  attn_detail::gdn_ab_proj_dot_slm<M_TILE, 32, kLocal>(wa + row_off, wb + row_off, x, h_sz,
+                                                       active_m, tid * 32, hidden, kLocal * 32, tid,
+                                                       kAbWeightProps, kAbActProps);
   esimd::barrier();
 
-  if (tid < M_TILE) {
+  if (tid < active_m) {
     const esimd::simd<float, kLocal> va =
         esimd::slm_block_load<float, kLocal>(static_cast<uint32_t>(tid * kLocal) * 4u);
     const esimd::simd<float, kLocal> vb =
@@ -281,45 +232,43 @@ ESIMD_INLINE void gdn_ab_proj_wg(int wg, int tid, int num_v_heads, int hidden, c
   }
 }
 
-template <int M_TILE, bool kHasBias>
+template <int M_TILE>
 inline sycl::event launch_gdn_ab_conv1d_silu_fused_impl(
     sycl::queue& q, const sycl::half* x, const sycl::half* wa, const sycl::half* wb,
     sycl::half* out_a, sycl::half* out_b, int num_v_heads, int hidden, const sycl::half* qkv_in,
     const float* conv_w, const float* conv_bias, sycl::half* conv_state, sycl::half* qkv_out,
-    int channels, int ring_pos_imm, const int32_t* ring_pos_dev) {
-  static_assert(M_TILE >= 1 && M_TILE <= 4, "M_TILE must be in 1..4");
+    int channels, int ring_pos_imm, const int32_t* ring_pos_dev, int m) {
+  static_assert(M_TILE == 1 || M_TILE == 4, "M_TILE must be 1 or 4");
   constexpr int kLocal = 16;
   constexpr uint32_t kSlmBytes = static_cast<uint32_t>(2 * M_TILE * kLocal) * sizeof(float);
   const int num_chunks = channels / 64;
   const int conv_wgs = (num_chunks + kLocal - 1) / kLocal;
   const int total_wgs = num_v_heads + conv_wgs;
   const ::xedeek::GdnAbConv1dSiluParams p{
-      x,          wa,         wb,           out_a,
-      out_b,      qkv_in,     conv_w,       kHasBias ? conv_bias : nullptr,
-      conv_state, qkv_out,    ring_pos_dev, num_v_heads,
-      hidden,     num_chunks, channels,     ring_pos_imm,
-      0u,
+      x,         wa,           wb,      out_a,        out_b,       qkv_in, conv_w,
+      conv_bias, conv_state,   qkv_out, ring_pos_dev, num_v_heads, hidden, num_chunks,
+      channels,  ring_pos_imm, m,
   };
 
   return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
+      esimd_lsc::nd_range_1d(static_cast<size_t>(total_wgs), kLocal),
       [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int wg = static_cast<int>(item.get_group(0));
         const int tid = static_cast<int>(item.get_local_id(0));
+        const int active_m = (M_TILE == 1) ? 1 : p.m;
         if (wg < p.num_v_heads) {
           gdn_ab_proj_wg<M_TILE>(
               wg, tid, p.num_v_heads, p.hidden, static_cast<const sycl::half*>(p.x),
               static_cast<const sycl::half*>(p.wa), static_cast<const sycl::half*>(p.wb),
-              static_cast<sycl::half*>(p.out_a), static_cast<sycl::half*>(p.out_b));
+              static_cast<sycl::half*>(p.out_a), static_cast<sycl::half*>(p.out_b), active_m);
         } else {
           const int cid = (wg - p.num_v_heads) * kLocal + tid;
           if (cid >= p.num_chunks) return;
           const int pos0 = (p.ring_pos_dev != nullptr) ? p.ring_pos_dev[0] : p.ring_pos_imm;
-          gdn_conv1d_silu_chunk<kHasBias, M_TILE>(
-              cid, M_TILE, p.channels, pos0, static_cast<const sycl::half*>(p.qkv_in), p.conv_w,
-              kHasBias ? p.conv_bias : nullptr, static_cast<sycl::half*>(p.conv_state),
+          gdn_conv1d_silu_chunk<(M_TILE == 1) ? 1 : 0>(
+              cid, active_m, p.channels, pos0, static_cast<const sycl::half*>(p.qkv_in), p.conv_w,
+              p.conv_bias, static_cast<sycl::half*>(p.conv_state),
               static_cast<sycl::half*>(p.qkv_out));
         }
       });
@@ -341,13 +290,13 @@ ESIMD_INLINE void gdn_norm_partials(int lid, int m, uint32_t out_off, uint32_t s
 
 // Fast M=1 decode path: Q and K live in registers (32 GRFs), S streams 1 row (16 GRFs)
 // at a time -> ~60 GRFs total, 0 spills, single VRAM read+write pass over S.
-template <AttnGateType kGateType, bool kHasGate>
 inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv_conv,
                                            const sycl::half* z, const sycl::half* a,
                                            const sycl::half* b, const float* a_log,
                                            const float* dt_bias, const float* norm_w,
                                            float* rec_state, sycl::half* out, int num_k_heads,
-                                           int num_v_heads, float eps, float q_scale) {
+                                           int num_v_heads, float eps, float q_scale,
+                                           uint32_t gate_flags) {
   constexpr int kHeadDim = 128;
   constexpr int kHalfDim = 64;
   constexpr int kThreads = kNormThreads;
@@ -359,7 +308,7 @@ inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv
   const uint64_t v_dim = static_cast<uint64_t>(num_v_heads) * kHeadDim;
   const ::xedeek::GdnRecurrentBatchedParams p{
       qkv_conv,
-      kHasGate ? z : nullptr,
+      z,
       a,
       b,
       a_log,
@@ -376,12 +325,11 @@ inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv
       num_v_heads,
       eps,
       q_scale,
-      0u,
+      gate_flags,
   };
 
   return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),
-                        sycl::range<2>(1u, kThreads)),
+      esimd_lsc::nd_range_2d(static_cast<size_t>(num_v_heads), kThreads, 1u, kThreads),
       [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int vh = static_cast<int>(item.get_group(0));
@@ -424,11 +372,11 @@ inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv
         const esimd::simd<float, kRowsPerThr> nw =
             esimd::block_load<float, kRowsPerThr>(p.norm_w + row0);
         const size_t out_off = static_cast<size_t>(vh) * kHeadDim + row0;
-        const sycl::half* z_p = nullptr;
-        if constexpr (kHasGate) z_p = static_cast<const sycl::half*>(p.z) + out_off;
-        gdn_norm_gate_store<kRowsPerThr, kGateType, kHasGate>(
-            o_loc, inv_rms, nw, z_p, static_cast<sycl::half*>(p.out) + out_off, esimd::properties{},
-            esimd::properties{});
+        const sycl::half* z_p =
+            (p.z != nullptr) ? (static_cast<const sycl::half*>(p.z) + out_off) : nullptr;
+        gdn_norm_gate_store<kRowsPerThr>(o_loc, inv_rms, nw, p.flags, z_p,
+                                         static_cast<sycl::half*>(p.out) + out_off,
+                                         esimd::properties{}, esimd::properties{});
       });
 }
 
@@ -436,14 +384,11 @@ inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv
 //   Reads S_0 once from rec_cur, computes tok=0 -> stores S_1 in-place to rec_cur,
 //   computes tok=1 in registers -> stores S_2 to rec_spec. 0-ULP identical to 2x M=1,
 //   single VRAM read + 2 writes (195 MiB total for 30L), 0 B GRF spill.
-template <AttnGateType kGateType, bool kHasGate>
-inline sycl::event launch_gdn_recurrent_m2_pingpong(sycl::queue& q, const sycl::half* qkv_conv,
-                                                    const sycl::half* z, const sycl::half* a,
-                                                    const sycl::half* b, const float* a_log,
-                                                    const float* dt_bias, const float* norm_w,
-                                                    float* rec_cur, float* rec_spec,
-                                                    sycl::half* out, int num_k_heads,
-                                                    int num_v_heads, float eps, float q_scale) {
+inline sycl::event launch_gdn_recurrent_m2_pingpong(
+    sycl::queue& q, const sycl::half* qkv_conv, const sycl::half* z, const sycl::half* a,
+    const sycl::half* b, const float* a_log, const float* dt_bias, const float* norm_w,
+    float* rec_cur, float* rec_spec, sycl::half* out, int num_k_heads, int num_v_heads, float eps,
+    float q_scale, uint32_t gate_flags) {
   static constexpr int kHeadDim = 128;
   static constexpr int kHalfDim = 64;
   static constexpr int kThreads = 32;
@@ -457,7 +402,7 @@ inline sycl::event launch_gdn_recurrent_m2_pingpong(sycl::queue& q, const sycl::
   const uint64_t v_dim = static_cast<uint64_t>(num_v_heads) * kHeadDim;
   const ::xedeek::GdnRecurrentBatchedParams p{
       qkv_conv,
-      kHasGate ? z : nullptr,
+      z,
       a,
       b,
       a_log,
@@ -474,12 +419,11 @@ inline sycl::event launch_gdn_recurrent_m2_pingpong(sycl::queue& q, const sycl::
       num_v_heads,
       eps,
       q_scale,
-      0u,
+      gate_flags,
   };
 
   return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),
-                        sycl::range<2>(1u, kThreads)),
+      esimd_lsc::nd_range_2d(static_cast<size_t>(num_v_heads), kThreads, 1u, kThreads),
       [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int vh = static_cast<int>(item.get_group(0));
@@ -547,29 +491,27 @@ inline sycl::event launch_gdn_recurrent_m2_pingpong(sycl::queue& q, const sycl::
             esimd::block_load<float, kRowsPerThr>(p.norm_w + row0);
         const size_t out_row_off = static_cast<size_t>(vh) * kHeadDim + row0;
         const size_t out_row1_off = p.v_dim + out_row_off;
-        const sycl::half* z0_p = nullptr;
-        const sycl::half* z1_p = nullptr;
-        if constexpr (kHasGate) {
-          const sycl::half* z_base = static_cast<const sycl::half*>(p.z);
-          z0_p = z_base + out_row_off;
-          z1_p = z_base + out_row1_off;
-        }
+        const sycl::half* z_base = static_cast<const sycl::half*>(p.z);
+        const sycl::half* z0_p = (z_base != nullptr) ? (z_base + out_row_off) : nullptr;
+        const sycl::half* z1_p = (z_base != nullptr) ? (z_base + out_row1_off) : nullptr;
         sycl::half* out_base = static_cast<sycl::half*>(p.out);
-        gdn_norm_gate_store<kRowsPerThr, kGateType, kHasGate>(
-            o_loc0, inv_rms0, nw, z0_p, out_base + out_row_off, kRowLoadProps, kRowStoreProps);
-        gdn_norm_gate_store<kRowsPerThr, kGateType, kHasGate>(
-            o_loc1, inv_rms1, nw, z1_p, out_base + out_row1_off, kRowLoadProps, kRowStoreProps);
+        gdn_norm_gate_store<kRowsPerThr>(o_loc0, inv_rms0, nw, p.flags, z0_p,
+                                         out_base + out_row_off, kRowLoadProps, kRowStoreProps);
+        gdn_norm_gate_store<kRowsPerThr>(o_loc1, inv_rms1, nw, p.flags, z1_p,
+                                         out_base + out_row1_off, kRowLoadProps, kRowStoreProps);
       });
 }
 
 // Shared batched M=2..8 body used by both in-place (`rec_src == rec_dst`) and
 // out-of-place ping-pong (`rec_cur -> rec_spec`) verify paths.
-template <AttnGateType kGateType, bool kHasGate>
-ESIMD_INLINE void gdn_recurrent_batched_body(
-    int vh, int lid, int kv_ratio, int m, size_t q_dim, size_t v_dim, size_t qkv_stride,
-    int num_v_heads, float eps, float q_scale, const sycl::half* qkv_conv, const sycl::half* z,
-    const sycl::half* a, const sycl::half* b, const float* a_log, const float* dt_bias,
-    const float* norm_w, const float* rec_src, float* rec_dst, sycl::half* out) {
+ESIMD_INLINE void gdn_recurrent_batched_body(int vh, int lid, int kv_ratio, int m, size_t q_dim,
+                                             size_t v_dim, size_t qkv_stride, int num_v_heads,
+                                             float eps, float q_scale, uint32_t gate_flags,
+                                             const sycl::half* qkv_conv, const sycl::half* z,
+                                             const sycl::half* a, const sycl::half* b,
+                                             const float* a_log, const float* dt_bias,
+                                             const float* norm_w, const float* rec_src,
+                                             float* rec_dst, sycl::half* out) {
   constexpr int kHeadDim = 128;
   constexpr int kHalfDim = 64;
   constexpr int kMaxM = 8;
@@ -651,83 +593,61 @@ ESIMD_INLINE void gdn_recurrent_batched_body(
         slm_rmsnorm_inv128<kNormThreads>(kSqSlmOff + static_cast<uint32_t>(tok) * kNormStride, eps);
     const size_t out_off = static_cast<size_t>(tok) * v_dim + static_cast<size_t>(vh) * kHeadDim +
                            static_cast<size_t>(row0);
-    const sycl::half* z_ptr = kHasGate ? (z + out_off) : nullptr;
-    gdn_norm_gate_store<kRowsPerThr, kGateType, kHasGate>(o_loc, inv_rms, nw, z_ptr, out + out_off,
-                                                          kRowLoadProps, kRowStoreProps);
+    const sycl::half* z_ptr = (z != nullptr) ? (z + out_off) : nullptr;
+    gdn_norm_gate_store<kRowsPerThr>(o_loc, inv_rms, nw, gate_flags, z_ptr, out + out_off,
+                                     kRowLoadProps, kRowStoreProps);
   }
 }
 
-template <AttnGateType kGateType, bool kHasGate>
 inline sycl::event launch_gdn_recurrent_batched(sycl::queue& q, const sycl::half* qkv_conv,
                                                 const sycl::half* z, const sycl::half* a,
                                                 const sycl::half* b, const float* a_log,
                                                 const float* dt_bias, const float* norm_w,
                                                 float* rec_state, sycl::half* out, int m,
                                                 int num_k_heads, int num_v_heads, float eps,
-                                                float q_scale) {
+                                                float q_scale, uint32_t gate_flags) {
   constexpr int kHeadDim = 128, kThreads = 32;
   const int kv_ratio = num_v_heads / num_k_heads;
   const uint64_t q_dim = static_cast<uint64_t>(num_k_heads) * kHeadDim;
   const uint64_t v_dim = static_cast<uint64_t>(num_v_heads) * kHeadDim;
   const uint64_t qkv_stride = 2u * q_dim + v_dim;
   const ::xedeek::GdnRecurrentBatchedParams p{
-      qkv_conv,   kHasGate ? z : nullptr,
-      a,          b,
-      a_log,      dt_bias,
-      norm_w,     rec_state,
-      rec_state,  out,
-      q_dim,      v_dim,
-      qkv_stride, kv_ratio,
-      m,          num_v_heads,
-      eps,        q_scale,
-      0u,
+      qkv_conv, z,     a,          b,        a_log, dt_bias,     norm_w, rec_state, rec_state,  out,
+      q_dim,    v_dim, qkv_stride, kv_ratio, m,     num_v_heads, eps,    q_scale,   gate_flags,
   };
   return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),
-                        sycl::range<2>(1u, kThreads)),
+      esimd_lsc::nd_range_2d(static_cast<size_t>(num_v_heads), kThreads, 1u, kThreads),
       [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        gdn_recurrent_batched_body<kGateType, kHasGate>(
+        gdn_recurrent_batched_body(
             static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(1)), p.kv_ratio,
-            p.m, p.q_dim, p.v_dim, p.qkv_stride, p.num_v_heads, p.eps, p.q_scale,
-            static_cast<const sycl::half*>(p.qkv_conv),
-            kHasGate ? static_cast<const sycl::half*>(p.z) : nullptr,
+            p.m, p.q_dim, p.v_dim, p.qkv_stride, p.num_v_heads, p.eps, p.q_scale, p.flags,
+            static_cast<const sycl::half*>(p.qkv_conv), static_cast<const sycl::half*>(p.z),
             static_cast<const sycl::half*>(p.a), static_cast<const sycl::half*>(p.b), p.a_log,
             p.dt_bias, p.norm_w, p.rec_src, p.rec_dst, static_cast<sycl::half*>(p.out));
       });
 }
 
-template <AttnGateType kGateType, bool kHasGate>
 inline sycl::event launch_gdn_recurrent_batched_pingpong(
     sycl::queue& q, const sycl::half* qkv_conv, const sycl::half* z, const sycl::half* a,
     const sycl::half* b, const float* a_log, const float* dt_bias, const float* norm_w,
     const float* rec_cur, float* rec_spec, sycl::half* out, int m, int num_k_heads, int num_v_heads,
-    float eps, float q_scale) {
+    float eps, float q_scale, uint32_t gate_flags) {
   constexpr int kHeadDim = 128, kThreads = 32;
   const int kv_ratio = num_v_heads / num_k_heads;
   const uint64_t q_dim = static_cast<uint64_t>(num_k_heads) * kHeadDim;
   const uint64_t v_dim = static_cast<uint64_t>(num_v_heads) * kHeadDim;
   const uint64_t qkv_stride = 2u * q_dim + v_dim;
   const ::xedeek::GdnRecurrentBatchedParams p{
-      qkv_conv,   kHasGate ? z : nullptr,
-      a,          b,
-      a_log,      dt_bias,
-      norm_w,     rec_cur,
-      rec_spec,   out,
-      q_dim,      v_dim,
-      qkv_stride, kv_ratio,
-      m,          num_v_heads,
-      eps,        q_scale,
-      0u,
+      qkv_conv, z,     a,          b,        a_log, dt_bias,     norm_w, rec_cur, rec_spec,   out,
+      q_dim,    v_dim, qkv_stride, kv_ratio, m,     num_v_heads, eps,    q_scale, gate_flags,
   };
   return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),
-                        sycl::range<2>(1u, kThreads)),
+      esimd_lsc::nd_range_2d(static_cast<size_t>(num_v_heads), kThreads, 1u, kThreads),
       [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        gdn_recurrent_batched_body<kGateType, kHasGate>(
+        gdn_recurrent_batched_body(
             static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(1)), p.kv_ratio,
-            p.m, p.q_dim, p.v_dim, p.qkv_stride, p.num_v_heads, p.eps, p.q_scale,
-            static_cast<const sycl::half*>(p.qkv_conv),
-            kHasGate ? static_cast<const sycl::half*>(p.z) : nullptr,
+            p.m, p.q_dim, p.v_dim, p.qkv_stride, p.num_v_heads, p.eps, p.q_scale, p.flags,
+            static_cast<const sycl::half*>(p.qkv_conv), static_cast<const sycl::half*>(p.z),
             static_cast<const sycl::half*>(p.a), static_cast<const sycl::half*>(p.b), p.a_log,
             p.dt_bias, p.norm_w, p.rec_src, p.rec_dst, static_cast<sycl::half*>(p.out));
       });
@@ -736,14 +656,13 @@ inline sycl::event launch_gdn_recurrent_batched_pingpong(
 // 16-Token WY-Form Chunked GDN Prefill (0-spill 96-WG FP32 SIMD64 + 19.6 KiB SLM):
 //   Stage A: 2 WGs per V-head (96 WGs = 3.0 WGs/Xe-core on A770), 32 threads/WG.
 //   Stage B: fused per-V-head RMSNorm(O, norm_w, eps) * gate(z) in-place.
-template <AttnGateType kGateType, bool kHasGate>
 inline sycl::event launch_gdn_chunked_prefill_impl(sycl::queue& q, const sycl::half* qkv_conv,
                                                    const sycl::half* z, const sycl::half* a,
                                                    const sycl::half* b, const float* a_log,
                                                    const float* dt_bias, const float* norm_w,
                                                    float* rec_state, sycl::half* out, int m,
                                                    int num_k_heads, int num_v_heads, float eps,
-                                                   float q_scale) {
+                                                   float q_scale, uint32_t gate_flags) {
   static constexpr int kHeadDim = 128;
   static constexpr int kHalfDim = 64;
   static constexpr int kChunk = 16;
@@ -766,17 +685,9 @@ inline sycl::event launch_gdn_chunked_prefill_impl(sycl::queue& q, const sycl::h
   const size_t v_dim = static_cast<size_t>(num_v_heads) * kHeadDim;
   const size_t qkv_stride = 2u * q_dim + v_dim;
   const size_t total_heads = static_cast<size_t>(m) * static_cast<size_t>(num_v_heads);
-  const ::xedeek::GdnChunkedPrefillParams p{
-      qkv_conv,    kHasGate ? z : nullptr,
-      a,           b,
-      a_log,       dt_bias,
-      norm_w,      rec_state,
-      out,         q_dim,
-      v_dim,       qkv_stride,
-      total_heads, kv_ratio,
-      m,           num_v_heads,
-      eps,         q_scale,
-      0u,
+  const ::xedeek::GdnRecurrentBatchedParams p{
+      qkv_conv, z,     a,          b,        a_log, dt_bias,     norm_w, rec_state, rec_state,  out,
+      q_dim,    v_dim, qkv_stride, kv_ratio, m,     num_v_heads, eps,    q_scale,   gate_flags,
   };
 
   // Stage A: WY-form 16-token chunked scan (96 WGs x 32 threads, 32 GRFs for S).
@@ -799,7 +710,7 @@ inline sycl::event launch_gdn_chunked_prefill_impl(sycl::queue& q, const sycl::h
         const float exp_a_log = esimd::exp(p.a_log[vh]);
         const float dt_bias_v = p.dt_bias[vh];
 
-        float* s_base = p.rec_state + static_cast<size_t>(vh) * kHeadDim * kHeadDim;
+        float* s_base = p.rec_dst + static_cast<size_t>(vh) * kHeadDim * kHeadDim;
         esimd::simd<float, kHalfDim> s0_lo, s0_hi, s1_lo, s1_hi;
         load_vec128_f32(s_base + static_cast<size_t>(rv0 + 0) * kHeadDim, s0_lo, s0_hi);
         load_vec128_f32(s_base + static_cast<size_t>(rv0 + 1) * kHeadDim, s1_lo, s1_hi);
@@ -976,7 +887,8 @@ inline sycl::event launch_gdn_chunked_prefill_impl(sycl::queue& q, const sycl::h
       sycl::nd_range<1>(sycl::range<1>(global_h), sycl::range<1>(kNormLocal)),
       [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         const size_t idx = item.get_global_linear_id();
-        if (idx >= p.total_heads) return;
+        const size_t total_h = static_cast<size_t>(p.m) * static_cast<size_t>(p.num_v_heads);
+        if (idx >= total_h) return;
 
         constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
         constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream64;
@@ -998,14 +910,14 @@ inline sycl::event launch_gdn_chunked_prefill_impl(sycl::queue& q, const sycl::h
             esimd::block_load<float, kHalfDim>(p.norm_w + kHalfDim, kLoadProps);
         o0 = (o0 * inv_rms) * nw0;
         o1 = (o1 * inv_rms) * nw1;
-        if constexpr (kHasGate) {
+        if (p.flags != 0u && p.z != nullptr) {
           const sycl::half* z_p = static_cast<const sycl::half*>(p.z);
           const esimd::simd<float, kHalfDim> z0 =
               esimd::block_load<sycl::half, kHalfDim>(z_p + off, kLoadProps);
           const esimd::simd<float, kHalfDim> z1 =
               esimd::block_load<sycl::half, kHalfDim>(z_p + off + kHalfDim, kLoadProps);
-          o0 *= apply_gate_vec(z0, kGateType);
-          o1 *= apply_gate_vec(z1, kGateType);
+          o0 *= attn_detail::apply_gate_vec_runtime(z0, p.flags);
+          o1 *= attn_detail::apply_gate_vec_runtime(z1, p.flags);
         }
         esimd::block_store<sycl::half, kHalfDim>(out_p + off, esimd::simd<sycl::half, kHalfDim>(o0),
                                                  kStoreProps);
@@ -1238,32 +1150,15 @@ inline sycl::event launch_gdn_restore_and_replay_36l_impl(
       });
 }
 
-template <AttnGateType G, bool H>
-void anchor_gdn_gate(void (**&out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_recurrent_m1<G, H>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_recurrent_m2_pingpong<G, H>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_recurrent_batched<G, H>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_recurrent_batched_pingpong<G, H>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_chunked_prefill_impl<G, H>);
-}
-
-template <int... Ms>
-void anchor_gdn_ab_conv(void (**&out)()) {
-  ((*out++ = reinterpret_cast<void (*)()>(&launch_gdn_ab_conv1d_silu_fused_impl<Ms, false>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_gdn_ab_conv1d_silu_fused_impl<Ms, true>)),
-   ...);
-}
-
 }  // namespace detail
 
 void anchor_gated_deltanet_kernels(void (**out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&detail::launch_gdn_conv1d_silu_impl<false>);
-  *out++ = reinterpret_cast<void (*)()>(&detail::launch_gdn_conv1d_silu_impl<true>);
-  detail::anchor_gdn_ab_conv<1, 2, 3, 4>(out);
-  detail::anchor_gdn_gate<AttnGateType::kNone, false>(out);
-  detail::anchor_gdn_gate<AttnGateType::kSigmoid, true>(out);
-  detail::anchor_gdn_gate<AttnGateType::kSwish, true>(out);
-  *out++ = reinterpret_cast<void (*)()>(&detail::launch_gdn_restore_and_replay_36l_impl<true>);
+  anchor_fns(
+      out, &detail::launch_gdn_conv1d_silu_impl, &detail::launch_gdn_ab_conv1d_silu_fused_impl<1>,
+      &detail::launch_gdn_ab_conv1d_silu_fused_impl<4>, &detail::launch_gdn_recurrent_m1,
+      &detail::launch_gdn_recurrent_m2_pingpong, &detail::launch_gdn_recurrent_batched,
+      &detail::launch_gdn_recurrent_batched_pingpong, &detail::launch_gdn_chunked_prefill_impl,
+      &detail::launch_gdn_restore_and_replay_36l_impl<true>);
 }
 
 sycl::event launch_gdn_state_copy(sycl::queue& q, const sycl::half* src_conv, const float* src_rec,

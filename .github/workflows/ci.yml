@@ -74,6 +74,7 @@ jobs:
               - 'scripts/build_zebin_pack.sh'
               - 'scripts/lint_esimd_kernels.py'
               - 'scripts/check_kernel_abi.py'
+              - 'scripts/check_duplication.py'
               - 'crates/xedeek-core/**'
               - 'crates/xedeek-gpu/**'
               - 'crates/xedeek-engine/**'
@@ -152,7 +153,7 @@ jobs:
         run: ./scripts/check.sh --strict hygiene shell toml docs typos workflows
 
   kernels:
-    name: Kernel Format, ESIMD Lint & ABI Parity
+    name: Kernel Format, ESIMD Lint, ABI Parity & CPD
     runs-on: ubuntu-24.04
     needs: [changes]
     if: needs.changes.outputs.kernels == 'true'
@@ -164,8 +165,29 @@ jobs:
       - name: Install clang-format
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-format
 
-      - name: Run kernel format, ESIMD lint, and ABI checks
-        run: ./scripts/check.sh --strict kernels
+      - name: Cache PMD 7.30.0
+        id: pmd-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/xedeek-pmd/pmd-bin-7.30.0
+          key: pmd-bin-7.30.0-14fbf34dbcb5
+
+      - name: Install PMD CPD (pinned SHA-256)
+        env:
+          PMD_CACHE_HIT: ${{ steps.pmd-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          PMD_DIR="$HOME/.cache/xedeek-pmd/pmd-bin-7.30.0"
+          if [ "$PMD_CACHE_HIT" != "true" ]; then
+            mkdir -p "$HOME/.cache/xedeek-pmd"
+            curl -fsSL "https://github.com/pmd/pmd/releases/download/pmd_releases%2F7.30.0/pmd-dist-7.30.0-bin.zip" -o "$RUNNER_TEMP/pmd.zip"
+            echo "14fbf34dbcb51e895e27c33898cd6d7e9d028b1cc22ae23a5e8b100f7538446e  $RUNNER_TEMP/pmd.zip" | sha256sum -c -
+            unzip -q "$RUNNER_TEMP/pmd.zip" -d "$HOME/.cache/xedeek-pmd"
+          fi
+          echo "$PMD_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Run kernel format, ESIMD lint, ABI parity, and CPD checks
+        run: ./scripts/check.sh --strict kernels kernels-cpd
 
       - name: Install Rust toolchain (for xedeek-pack-zebin)
         if: needs.changes.outputs.kernel_compile == 'true'

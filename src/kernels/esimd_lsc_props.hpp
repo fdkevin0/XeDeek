@@ -128,4 +128,13 @@ inline constexpr esimd::properties kStoreUncached16{
     esimd::cache_hint_L2<esimd::cache_hint::uncached>,
 };
 
+// Compact SYCL 1D/2D `nd_range` constructors (preserves caller lambda kernel names).
+inline sycl::nd_range<1> nd_range_1d(size_t num_wgs, size_t local) {
+  return sycl::nd_range<1>(sycl::range<1>(num_wgs * local), sycl::range<1>(local));
+}
+
+inline sycl::nd_range<2> nd_range_2d(size_t g0, size_t g1, size_t l0, size_t l1) {
+  return sycl::nd_range<2>(sycl::range<2>(g0, g1), sycl::range<2>(l0, l1));
+}
+
 }  // namespace xedeek::esimd_lsc

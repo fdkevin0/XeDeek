@@ -4,8 +4,8 @@
 
 use xedeek_core::{AttnGateType, ModelConfig, TensorDType};
 use xedeek_gpu::{
-    ComputeSink, DevBufMut, DeviceArena, GdnAbConv1dSiluParams, GdnChunkedPrefillParams,
-    GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, KernelCatalog,
+    ComputeSink, DevBufMut, DeviceArena, GdnAbConv1dSiluParams, GdnConv1dArgs, GdnKernels,
+    GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, KernelCatalog,
 };
 
 use crate::arena_upload::{check_packed_shape, WeightPass};
@@ -385,21 +385,9 @@ fn dispatch_gdn_steps<S: ComputeSink + ?Sized>(
                 )?;
             }
             GdnRecurrentMode::Chunked => {
-                let p = GdnChunkedPrefillParams {
-                    qkv_conv: rec.qkv_conv,
-                    z: rec.z,
-                    a: rec.a,
-                    b: rec.b,
-                    a_log: rec.a_log,
-                    dt_bias: rec.dt_bias,
-                    norm_w: rec.norm_w,
-                    rec_state: rec.rec_src,
-                    out: rec.out,
-                    m: rec.m,
-                    num_v_heads: rec.num_v_heads,
-                    eps: rec.eps,
-                    q_scale: rec.q_scale,
-                    ..Default::default()
+                let p = GdnRecurrentBatchedParams {
+                    rec_dst: rec.rec_src,
+                    ..rec
                 };
                 gdn_k.gdn_chunked_prefill(sink, &p, gdn_kh, env.gate_type)?;
             }

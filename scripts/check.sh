@@ -14,7 +14,7 @@ Options:
   --strict   Fail if any optional tool is missing (CI mode).
 Subcommands (default: all):
   hygiene shell toml docs typos workflows xe-genxml rust-fmt rust-lint rust-arch
-  rust-cpd test-cpd test-hygiene rust-dsm rust-enums rust-doc rust-test python-fmt
+  rust-cpd test-cpd kernels-cpd test-hygiene rust-dsm rust-enums rust-doc rust-test python-fmt
   python-lint python-test kernels schema deps all
 EOF
 }
@@ -167,6 +167,15 @@ run_python_test() {
   uv run --frozen --group dev python tools/bench.py check
 }
 
+run_kernels_cpd() {
+  step "kernels-cpd"
+  if have_tool pmd; then
+    python3 scripts/check_duplication.py --tool pmd --scope kernels
+  else
+    warn_or_fail "pmd is not installed (brew install pmd)"
+  fi
+}
+
 run_kernels() {
   step "kernels"
   shopt -s nullglob; local kf=(src/kernels/*.cpp src/kernels/*.hpp); shopt -u nullglob
@@ -188,7 +197,7 @@ run_deps() {
 ALL_CHECKS=(
   hygiene shell toml docs typos workflows xe-genxml
   rust-fmt rust-lint rust-arch rust-cpd test-cpd test-hygiene rust-dsm rust-enums rust-doc rust-test
-  python-fmt python-lint python-test kernels schema deps
+  python-fmt python-lint python-test kernels kernels-cpd schema deps
 )
 
 run_one() {

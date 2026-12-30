@@ -497,4 +497,91 @@ ESIMD_INLINE void dpas_prefill_slm_128x128_kernel(sycl::nd_item<1> item, int num
   }
 }
 
+// Deinterleave two 16x uint32_t vectors into contiguous lo16 / hi16 32-element pairs.
+SYCL_ESIMD_FUNCTION inline void deinterleave_u16_pair(esimd::simd<uint32_t, 16> w_sub0,
+                                                      esimd::simd<uint32_t, 16> w_sub1,
+                                                      esimd::simd<uint16_t, 32>& lo_pair,
+                                                      esimd::simd<uint16_t, 32>& hi_pair) {
+  auto p0_16 = w_sub0.bit_cast_view<uint16_t>();
+  auto p1_16 = w_sub1.bit_cast_view<uint16_t>();
+  lo_pair.select<16, 1>(0) = p0_16.select<16, 2>(0);
+  lo_pair.select<16, 1>(16) = p1_16.select<16, 2>(0);
+  hi_pair.select<16, 1>(0) = p0_16.select<16, 2>(1);
+  hi_pair.select<16, 1>(16) = p1_16.select<16, 2>(1);
+}
+
+// Scale-accumulate M_TILE x 16 DPAS partial tiles with FP16 per-channel scales.
+template <int M_TILE>
+SYCL_ESIMD_FUNCTION inline void dpas_scale_accum(esimd::simd<float, M_TILE * 8>& acc0,
+                                                 esimd::simd<float, M_TILE * 8>& acc1,
+                                                 esimd::simd<float, M_TILE * 8>& grp0,
+                                                 esimd::simd<float, M_TILE * 8>& grp1,
+                                                 esimd::simd<sycl::half, 16>& sh) {
+  const esimd::simd<float, 8> s0 = sh.select<8, 1>(0);
+  const esimd::simd<float, 8> s1 = sh.select<8, 1>(8);
+#pragma unroll
+  for (int r = 0; r < M_TILE; ++r) {
+    acc0.template select<8, 1>(r * 8) += grp0.template select<8, 1>(r * 8) * s0;
+    acc1.template select<8, 1>(r * 8) += grp1.template select<8, 1>(r * 8) * s1;
+  }
+}
+
+// W4A16_G32_ASYM 8x16 DPAS with SLM-staged A[8, 32] (parameterized by weight LSC cache hint).
+template <typename WProps>
+SYCL_ESIMD_FUNCTION inline void dpas8_w4_g32_asym_slm_a_impl(const uint32_t* w64_ptr,
+                                                             const sycl::half* sm32_ptr,
+                                                             WProps w_props,
+                                                             esimd::simd<float, 64>& C0,
+                                                             esimd::simd<float, 64>& C1) {
+  esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(sm32_ptr, kScaleProps);
+  const esimd::simd<sycl::half, 16> d_h = sm32.select<16, 1>(0);
+  const esimd::simd<sycl::half, 16> m_h = sm32.select<16, 1>(16);
+
+#pragma nounroll
+  for (int ks = 0; ks < 2; ++ks) {
+    const auto A = esimd::slm_block_load<sycl::half, 128>(static_cast<uint32_t>(ks) * 256u);
+    const auto w32 = esimd::block_load<uint32_t, 32>(w64_ptr + ks * 32, w_props);
+    esimd::simd<sycl::half, 128> B0, B1;
+    unpack_w4_g32_asym_k16_to_vnni(w32, d_h, m_h, B0, B1);
+    C0 = sycl::ext::intel::esimd::xmx::dpas<8, 8, float>(C0, B0, A);
+    C1 = sycl::ext::intel::esimd::xmx::dpas<8, 8, float>(C1, B1, A);
+  }
+}
+
+// W4A16_G32_ASYM M=1 paired gate+up K-group dot accumulation across [kg_begin, kg_end).
+template <typename WProps>
+SYCL_ESIMD_FUNCTION inline void w4_g32_asym_gate_up_m1_accum(
+    const sycl::half* x_ptr, const uint32_t* qw, const sycl::half* sm, int nt, size_t padded_kg,
+    int kg_begin, int kg_end, WProps w_props, esimd::simd<float, 16>& gate_acc,
+    esimd::simd<float, 16>& up_acc) {
+#pragma nounroll
+  for (int branch = 0; branch < 2; ++branch) {
+    const size_t tile_idx = static_cast<size_t>(2 * nt + branch);
+    const size_t w_base = tile_idx * padded_kg * 64u;
+    const size_t s_base = tile_idx * padded_kg * 32u;
+    esimd::simd<float, 16> acc = 0.0f;
+    for (int kg = kg_begin; kg < kg_end; ++kg) {
+      acc += w4_g32_asym_kgroup_dot16(
+          x_ptr + static_cast<size_t>(kg) * 32u, qw + w_base + static_cast<size_t>(kg) * 64u,
+          sm + s_base + static_cast<size_t>(kg) * 32u, w_props, kScaleProps);
+    }
+    if (branch == 0) {
+      gate_acc = acc;
+    } else {
+      up_acc = acc;
+    }
+  }
+}
+
+template <typename Trait, typename Params, typename EmitRowFn>
+SYCL_ESIMD_FUNCTION inline void dpas_prefill_slm_128x128_pod(sycl::nd_item<1> item, const Params& p,
+                                                             int k_dim, int num_kg,
+                                                             int total_chunks,
+                                                             const sycl::half* scales_p,
+                                                             EmitRowFn&& emit_row) {
+  dpas_prefill_slm_128x128_kernel<Trait>(item, p.num_m_wgs, p.num_n_wgs, p.num_n_tiles, p.m, k_dim,
+                                         num_kg, total_chunks, static_cast<const sycl::half*>(p.x),
+                                         p.qweight, scales_p, static_cast<EmitRowFn&&>(emit_row));
+}
+
 }  // namespace xedeek::esimd_quant

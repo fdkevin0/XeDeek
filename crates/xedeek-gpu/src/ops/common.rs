@@ -41,56 +41,55 @@ pub(crate) const fn clamp_split_k_pow2(mut sk: i32, limit: i32) -> i32 {
 pub(crate) struct SplitKPolicy;
 
 impl SplitKPolicy {
-    /// W4A16_G128 linear split-K (`1 | 2 | 4 | 8 | 16`).
+    /// W4A16_G128 linear split-K (`1 | 8 | 16`, or `1 | 8` when capped at 8).
     #[inline]
     pub(crate) fn linear_w4a16(n: i32, k: i32) -> i32 {
-        Self::linear_tiled(n, k, k / 128, 96, 16)
+        Self::linear_tiled(n, k, k / 128, 16)
     }
 
-    /// NVFP4_G16 linear split-K (`1 | 2 | 4 | 8 | 16`, capped by `max_sk`).
+    /// NVFP4_G16 linear split-K (`1 | 8 | 16`, capped by `max_sk`).
     #[inline]
     pub(crate) fn linear_nvfp4(n: i32, k: i32, max_sk: i32) -> i32 {
-        Self::linear_tiled(n, k, k / 64, 192, max_sk)
+        Self::linear_tiled(n, k, k / 64, max_sk)
     }
 
-    /// W4A16_G32_ASYM linear split-K (`1 | 2 | 4 | 8 | 16`, capped by `max_sk`).
+    /// W4A16_G32_ASYM linear split-K (`1 | 8 | 16`, capped by `max_sk`).
     #[inline]
     pub(crate) fn linear_w4a16_g32_asym(n: i32, k: i32, max_sk: i32) -> i32 {
-        Self::linear_tiled(n, k, k / 32, 384, max_sk)
+        Self::linear_tiled(n, k, k / 32, max_sk)
     }
 
     #[inline]
-    fn linear_tiled(n: i32, k: i32, num_k: i32, mid_k_thresh: i32, max_sk: i32) -> i32 {
+    fn linear_tiled(n: i32, k: i32, num_k: i32, max_sk: i32) -> i32 {
         let num_n_tiles = n / 16;
         let desired = if num_n_tiles >= 4096 {
             1
-        } else if num_n_tiles <= 128 && num_k >= 16 {
-            16
-        } else if num_n_tiles >= 256 && num_k >= mid_k_thresh {
-            4
-        } else if n >= 12288 && k <= 8192 {
+        } else if (num_n_tiles <= 128 && num_k >= 16) || (n >= 12288 && k <= 8192) {
             16
         } else {
             8
         };
-        clamp_split_k_pow2(desired.min(max_sk), num_k)
-    }
-
-    /// Q8_0_G128 linear / gate-up split-K (`1 | 2 | 4 | 8`).
-    #[inline]
-    pub(crate) const fn q8(num_k_groups: i32) -> i32 {
-        if num_k_groups >= 16 {
+        let sk = desired.min(max_sk);
+        if sk >= 16 && num_k >= 16 {
+            16
+        } else if sk >= 8 && num_k >= 8 {
             8
-        } else if num_k_groups >= 8 {
-            4
-        } else if num_k_groups >= 2 {
-            2
         } else {
             1
         }
     }
 
-    /// MoE split-K with optional caller override (`<= 0` selects largest dividing power-of-2 up to `max_auto`).
+    /// Q8_0_G128 linear / gate-up split-K (`1 | 8`).
+    #[inline]
+    pub(crate) const fn q8(num_k_groups: i32) -> i32 {
+        if num_k_groups >= 8 {
+            8
+        } else {
+            1
+        }
+    }
+
+    /// MoE split-K with optional caller override (`<= 0` selects largest dividing factor in `{1, 2}` or `{1, 4}` or `{1, 8}`).
     #[inline]
     pub(crate) const fn moe(num_kg: i32, requested: i32, max_auto: i32, max_clamp: i32) -> i32 {
         let sk = if requested <= 0 {
@@ -111,51 +110,38 @@ impl SplitKPolicy {
         clamp_split_k_pow2(sk, num_kg)
     }
 
-    /// NVFP4 MoE gate-up split-K (`1 | 4 | 8`).
+    /// MoE gate-up split-K (`1 | 8`).
     #[inline]
-    pub(crate) const fn moe_gu_nvfp4(num_kb: i32, requested: i32) -> i32 {
-        let mut sk = if requested <= 0 {
-            if (num_kb % 8) == 0 {
-                8
-            } else if (num_kb % 4) == 0 {
-                4
-            } else {
-                1
-            }
-        } else if requested >= 8 {
+    pub(crate) const fn moe_gu(num_kb: i32, requested: i32) -> i32 {
+        let want_8 = if requested <= 0 {
+            (num_kb % 8) == 0
+        } else {
+            requested >= 8
+        };
+        if want_8 && num_kb >= 8 {
             8
-        } else if requested >= 4 {
-            4
         } else {
             1
-        };
-        while sk > 1 && num_kb < sk {
-            sk = if sk == 8 { 4 } else { 1 };
         }
-        sk
     }
 
-    /// Attention window split-KV (`1 | 4 | 8 | 16`).
+    /// Attention window split-KV (`1 | 16`).
     #[inline]
     pub(crate) const fn attn_window_sk(win_len: i32) -> i32 {
-        if win_len >= 1024 {
+        if win_len >= 64 {
             16
-        } else if win_len >= 256 {
-            8
-        } else if win_len >= 64 {
-            4
         } else {
             1
         }
     }
 }
 
-/// Resolve optional output-gate pointer + `AttnGateType` into `(has_gate, gate_idx)`.
+/// Resolve optional output-gate pointer + `AttnGateType` into `(has_gate, gate_flags)`.
 #[inline]
-pub(crate) const fn resolve_gate(gate_ptr: Option<u64>, gate_type: AttnGateType) -> (bool, usize) {
+pub(crate) const fn resolve_gate(gate_ptr: Option<u64>, gate_type: AttnGateType) -> (bool, u32) {
     let has_gate = gate_ptr.is_some() && !matches!(gate_type, AttnGateType::None);
-    let idx = if has_gate { gate_type as usize } else { 0 };
-    (has_gate, idx)
+    let flags = if has_gate { gate_type as u32 } else { 0 };
+    (has_gate, flags)
 }
 
 /// Ceiling division for positive `i32` tile counts.

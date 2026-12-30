@@ -3,7 +3,7 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
-use crate::hazard::{bytes_2d_i32, AccessMode};
+use crate::hazard::bytes_2d_i32;
 use crate::hot_kernels::HotKernel;
 use crate::launch_args;
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
@@ -344,80 +344,74 @@ impl W4a16Kernels<'_> {
     ) -> L0Result<()> {
         let (is_sp, nt, kg) = (split.is_some(), n / 16, k / 128);
         let (xb, yb) = (bytes_2d_i32(m, k, 2), bytes_2d_i32(m, n, 2));
-        let finish = |args: LaunchArgs, push_n: bool| {
-            let a = args.with_synthetic(syn);
-            match split.as_ref() {
-                Some(sp) => append_split3(a, sp, m),
-                None => (if push_n { a.scalar_i32(n) } else { a })
-                    .ptr_access(res, yb, AccessMode::Read, "residual_add")
-                    .ptr_access(y, yb, AccessMode::Write, "y"),
-            }
-        };
-        if m <= 8 {
+        let sp = split.unwrap_or_else(|| PlanarSplit3::new(y, n, 0, 0, 0, 0));
+        let res_addr = if is_sp { 0 } else { res };
+        if m == 1 {
             let sk = SplitKPolicy::linear_w4a16(n, k);
             let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
-            let (key, wg, args) = if m == 1 {
-                let a = launch_args![i32: kg, i32: nt, r_ptr: (x, xb), r_ptr: qw, r_ptr: sc];
-                (
-                    HotKernel::W4a16GemvSlm {
-                        sk_idx,
-                        split: is_sp,
-                    },
-                    wg_tiles_slm(sk),
-                    finish(a, false),
-                )
-            } else {
-                let a =
-                    launch_args![i32: kg, i32: nt, r_ptr: qw, r_ptr: (x, xb), i32: k, r_ptr: sc];
-                (
-                    HotKernel::W4a16DpasVerify {
-                        m_idx: (m - 1) as usize,
-                        sk_idx,
-                        split: is_sp,
-                    },
-                    (16 / sk).max(1),
-                    finish(a, true),
-                )
-            };
-            return self.run_1d(sink, key, (wg * sk, ceil_div(nt, wg)), &args, deps);
-        }
-        if m >= 32 {
-            let (num_m_wgs, num_n_wgs) = (ceil_div(m, 128), ceil_div(nt, 8));
-            let params = W4a16DpasPrefillSlmParams {
-                x,
-                qweight: qw,
-                scales: sc,
+            let wg = wg_tiles_slm(sk);
+            let args = append_split3(
+                launch_args![synthetic: syn, i32: kg, i32: nt, r_ptr: (x, xb), r_ptr: qw, r_ptr: sc, r_ptr: (res_addr, yb)],
+                &sp,
                 m,
-                n,
-                k,
-                num_n_tiles: nt,
-                num_k_groups: kg,
-                num_m_wgs,
-                num_n_wgs,
-                residual_add: if is_sp { 0 } else { res },
-                y: if is_sp { 0 } else { y },
-                total_chunks: kg * 4,
-            };
-            let mut args = LaunchArgs::new().with_synthetic(syn).pod_struct(&params);
-            if let Some(sp) = split.as_ref() {
-                args = append_split3(args, sp, m);
-            }
+            );
             return self.run_1d(
                 sink,
-                HotKernel::W4a16DpasPrefillSlm { split: is_sp },
-                (32, num_m_wgs * num_n_wgs),
+                HotKernel::W4a16GemvSlm { sk_idx },
+                (wg * sk, ceil_div(nt, wg)),
+                &args,
+                deps,
+            );
+        }
+        let params = W4a16DpasPrefillSlmParams {
+            x,
+            qweight: qw,
+            scales: sc,
+            residual_add: res_addr,
+            y: 0,
+            m,
+            n,
+            k,
+            num_n_tiles: nt,
+            num_k_groups: kg,
+            total_chunks: kg * 4,
+            num_m_wgs: ceil_div(m, 128),
+            num_n_wgs: ceil_div(nt, 8),
+        };
+        let args = append_split3(
+            LaunchArgs::new().with_synthetic(syn).pod_struct(&params),
+            &sp,
+            m,
+        );
+        if m <= 8 {
+            let sk = SplitKPolicy::linear_w4a16(n, k);
+            let (key, sk_v) = if m <= 4 && sk >= 16 && kg >= 16 {
+                (HotKernel::W4a16DpasVerifyM4Sk16, 16)
+            } else {
+                let sk_v = if sk >= 8 && kg >= 8 { 8 } else { 1 };
+                (
+                    HotKernel::W4a16DpasVerify {
+                        m8: m > 4,
+                        sk8: sk_v == 8,
+                    },
+                    sk_v,
+                )
+            };
+            let wg = 16 / sk_v;
+            return self.run_1d(sink, key, (wg * sk_v, ceil_div(nt, wg)), &args, deps);
+        }
+        if m >= 32 {
+            return self.run_1d(
+                sink,
+                HotKernel::W4a16DpasPrefillSlm,
+                (32, params.num_m_wgs * params.num_n_wgs),
                 &args,
                 deps,
             );
         }
         check_sink_synthetic(sink, syn)?;
-        let args = finish(
-            launch_args![i32: nt, i32: m, i32: kg, r_ptr: qw, r_ptr: (x, xb), i32: k, r_ptr: sc],
-            true,
-        );
         sink.launch_2d(
-            self.0
-                .hot_kernel(HotKernel::W4a16DpasPrefill { split: is_sp })?,
+            self.0.hot_kernel(HotKernel::W4a16DpasPrefill)?,
             (16, 1),
             (ceil_div(nt, 16) as u32, ceil_div(m, 8) as u32),
             &args,
@@ -443,25 +437,18 @@ impl W4a16Kernels<'_> {
         let (sk, nt, kg) = (SplitKPolicy::linear_w4a16(p.n, p.k), p.n / 16, p.k / 128);
         let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
         let (xb, hcb) = (bytes_2d_i32(p.m, p.k, 2), bytes_2d_i32(p.m, 4 * p.n, 2));
-        let (key, wg, args) = match p.m {
-            1 => (
+        let (key, wg, args) = if p.m == 1 {
+            (
                 HotKernel::W4a16GemvHcInject { sk_idx },
                 wg_tiles_slm(sk),
                 launch_args![i32: kg, i32: nt, r_ptr: (p.x, xb), r_ptr: p.qweight, r_ptr: p.scales, rw_ptr: (p.x_hc, hcb), r_ptr: p.hc_post, i32: p.n],
-            ),
-            2 => (
-                HotKernel::W4a16M2HcInject { sk_idx },
+            )
+        } else {
+            (
+                HotKernel::W4a16MbHcInject { sk_idx },
                 (16 / sk).max(1),
-                launch_args![i32: kg, i32: nt, r_ptr: p.qweight, r_ptr: (p.x, xb), i32: p.k, r_ptr: p.scales, rw_ptr: (p.x_hc, hcb), r_ptr: p.hc_post, i32: p.hc_post_stride, i32: p.n],
-            ),
-            m => (
-                HotKernel::W4a16MbHcInject {
-                    m_idx: (m - 3) as usize,
-                    sk_idx,
-                },
-                (16 / sk).max(1),
-                launch_args![i32: kg, i32: nt, i32: p.k, r_ptr: p.qweight, r_ptr: (p.x, xb), r_ptr: p.scales, rw_ptr: (p.x_hc, hcb), r_ptr: p.hc_post, i32: p.hc_post_stride, i32: p.n],
-            ),
+                launch_args![i32: kg, i32: nt, i32: p.k, r_ptr: p.qweight, r_ptr: (p.x, xb), r_ptr: p.scales, rw_ptr: (p.x_hc, hcb), r_ptr: p.hc_post, i32: p.hc_post_stride, i32: p.n, i32: p.m],
+            )
         };
         self.run_1d(
             sink,
@@ -498,43 +485,37 @@ impl W4a16Kernels<'_> {
                 [i32: kg, i32: nt, r_ptr: (x, xb), r_ptr: qw_interleaved, r_ptr: sc_interleaved, w_ptr: (out_mid, ob)]
             );
         }
-        if m <= 8 && sk >= 4 {
-            let m_idx = (m - 2) as usize;
-            let key = if sk == 16 {
-                HotKernel::FusedGateUpSiluVerifySk16 { m_idx }
+        let params = FusedGateUpSiluPrefillSlmParams {
+            x,
+            qw_interleaved,
+            sc_interleaved,
+            out_mid,
+            m,
+            inter,
+            hidden,
+            num_tiles: nt,
+            num_k_groups: kg,
+            padded_k_groups: 0,
+            num_m_wgs: ceil_div(m, 64),
+            num_n_wgs: ceil_div(nt, 4),
+        };
+        if m <= 8 && sk >= 8 {
+            let (key, eff_sk) = if sk == 16 && m <= 4 {
+                (HotKernel::FusedGateUpSiluVerifyM4Sk16, 16)
             } else {
-                HotKernel::FusedGateUpSiluVerify {
-                    m_idx,
-                    sk8: sk == 8,
-                }
+                (HotKernel::FusedGateUpSiluVerify { m8: m > 4 }, 8)
             };
-            return dispatch_kernel!(
-                self.0, sink, hot: key, 1d((16 / sk) * sk, ceil_div(nt, 16 / sk)),
-                [i32: kg, i32: nt, r_ptr: qw_interleaved, r_ptr: (x, xb), i32: hidden, r_ptr: sc_interleaved, w_ptr: (out_mid, ob), i32: inter]
+            return dispatch_pod!(
+                self.0, sink, hot: key, 1d(16, ceil_div(nt, 16 / eff_sk)), &params
             );
         }
         if m >= 24 {
-            let (num_m_wgs, num_n_wgs) = (ceil_div(m, 64), ceil_div(nt, 4));
-            let params = FusedGateUpSiluPrefillSlmParams {
-                x,
-                qw_interleaved,
-                sc_interleaved,
-                out_mid,
-                m,
-                inter,
-                hidden,
-                num_tiles: nt,
-                num_k_groups: kg,
-                num_m_wgs,
-                num_n_wgs,
-                ..Default::default()
-            };
-            return dispatch_pod!(self.0, sink, hot: HotKernel::FusedGateUpSiluPrefillSlm, 1d(16, num_m_wgs * num_n_wgs), &params);
+            return dispatch_pod!(self.0, sink, hot: HotKernel::FusedGateUpSiluPrefillSlm, 1d(16, params.num_m_wgs * params.num_n_wgs), &params);
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::FusedGateUpSiluDpas,
             2d((16, 1), (ceil_div(nt, 16) as u32, ceil_div(m, 8) as u32)),
-            [i32: nt, i32: m, i32: kg, r_ptr: qw_interleaved, r_ptr: (x, xb), i32: hidden, r_ptr: sc_interleaved, w_ptr: (out_mid, ob), i32: inter]
+            [i32: nt, i32: m, i32: kg, r_ptr: (x, xb), r_ptr: qw_interleaved, r_ptr: sc_interleaved, i32: hidden, w_ptr: (out_mid, ob), i32: inter]
         )
     }
 
@@ -562,9 +543,10 @@ impl W4a16Kernels<'_> {
             bytes_2d_i32(m, vocab, 4),
         );
         if (2..=8).contains(&m) {
+            let kps_v = ceil_div(kg, 4);
             return dispatch_kernel!(
-                self.0, sink, hot: HotKernel::Q8LmHeadVerify { m_idx: (m - 2) as usize, sk4: sk == 4 }, 1d(16, ceil_div(nt, 16 / sk)),
-                [i32: kps, i32: kg, i32: nt, r_ptr: qweight, r_ptr: (x, xb), i32: hidden, r_ptr: scales, w_ptr: (logits_out, lb), i32: vocab]
+                self.0, sink, hot: HotKernel::Q8LmHeadVerify { m8: m > 4 }, 1d(16, ceil_div(nt, 4)),
+                [i32: kps_v, i32: kg, i32: nt, r_ptr: qweight, r_ptr: (x, xb), i32: hidden, r_ptr: scales, i32: m, w_ptr: (logits_out, lb), i32: vocab]
             );
         }
         dispatch_kernel!(
@@ -591,7 +573,7 @@ impl W4a16Kernels<'_> {
             ..*p
         };
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::Q8G128GateUpSiluF16 { split_k_idx: HotKernel::q8_linear_sk_idx(sk).unwrap_or(0) },
+            self.0, sink, hot: HotKernel::Q8G128GateUpSiluF16 { sk8: sk == 8 },
             2d((16, 1), (ceil_div(nt, 16 / sk) as u32, p.m as u32)), &params, signal, wait
         )
     }
@@ -675,7 +657,7 @@ impl W4a16Kernels<'_> {
             );
         }
         let sk = SplitKPolicy::q8(kg);
-        let split_k_idx = HotKernel::q8_linear_sk_idx(sk).unwrap_or(0);
+        let sk8 = sk == 8;
         params.kg_per_split = ceil_div(kg, sk);
         let (wgs, args) = (
             ceil_div(nt, 16 / sk),
@@ -684,10 +666,7 @@ impl W4a16Kernels<'_> {
         if p.m >= 2 {
             return self.run_1d(
                 sink,
-                HotKernel::Q8G128LinearF16Verify {
-                    m_idx: (p.m - 2) as usize,
-                    split_k_idx,
-                },
+                HotKernel::Q8G128LinearF16Verify { m8: p.m > 4, sk8 },
                 (16, wgs),
                 &args,
                 (signal, wait),
@@ -695,8 +674,7 @@ impl W4a16Kernels<'_> {
         }
         check_sink_synthetic(sink, syn)?;
         sink.launch_2d(
-            self.0
-                .hot_kernel(HotKernel::Q8G128LinearF16 { split_k_idx })?,
+            self.0.hot_kernel(HotKernel::Q8G128LinearF16 { sk8 })?,
             (16, 1),
             (wgs as u32, p.m as u32),
             &args,
@@ -715,7 +693,7 @@ mod tests {
         assert_eq!(SplitKPolicy::linear_w4a16(248_320, 2560), 1);
         assert_eq!(SplitKPolicy::linear_w4a16(1024, 2560), 16);
         assert_eq!(SplitKPolicy::linear_w4a16(2560, 2560), 8);
-        assert_eq!(SplitKPolicy::linear_w4a16(512, 256), 2);
+        assert_eq!(SplitKPolicy::linear_w4a16(512, 256), 1);
     }
 
     #[test]

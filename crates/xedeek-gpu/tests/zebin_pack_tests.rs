@@ -649,17 +649,8 @@ fn live_a770_load_from_pack_and_execute_esimd_zero_error() {
     let catalog = KernelCatalog::load_from_pack(&rt, &pack_path).unwrap();
     assert_eq!(catalog.total_kernel_count(), names.len());
     let simd = |k| catalog.hot_kernel(k).unwrap().execution_env().simd_size;
-    assert_eq!(
-        simd(HotKernel::Gqa256SparseDecode {
-            gate_idx: 0,
-            kv_idx: 0
-        }),
-        1
-    );
-    assert_eq!(
-        simd(HotKernel::MoeW4a16GateUpSwigluXmx { softcap: true }),
-        1
-    );
+    assert_eq!(simd(HotKernel::Gqa256SparseDecode { kv_idx: 0 }), 1);
+    assert_eq!(simd(HotKernel::MoeW4a16GateUpSwigluXmx), 1);
     verify_live_residual_add_f16(&ctx, &mut rt, &catalog);
     rt.enter_idle().unwrap();
 }

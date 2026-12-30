@@ -19,7 +19,7 @@ template <int MB>
 ESIMD_INLINE void dpas_w4_g32_asym_group_accum(const uint32_t* w64_ptr, const sycl::half* sm32_ptr,
                                                const sycl::half* x, int k_stride, size_t k_off,
                                                esimd::simd<float, MB * 8>& C0,
-                                               esimd::simd<float, MB * 8>& C1) {
+                                               esimd::simd<float, MB * 8>& C1, int active_m) {
   esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(sm32_ptr, kScaleProps);
   const esimd::simd<sycl::half, 16> d_h = sm32.select<16, 1>(0);
   const esimd::simd<sycl::half, 16> m_h = sm32.select<16, 1>(16);
@@ -27,8 +27,8 @@ ESIMD_INLINE void dpas_w4_g32_asym_group_accum(const uint32_t* w64_ptr, const sy
 
 #pragma unroll
   for (int ks = 0; ks < 2; ++ks) {
-    const auto A =
-        moe_detail::dpas_load_a_1ks<MB>(x, k_stride, k_off + static_cast<size_t>(ks * 16));
+    const auto A = moe_detail::dpas_load_a_1ks<MB>(x, k_stride,
+                                                   k_off + static_cast<size_t>(ks * 16), active_m);
     esimd::simd<sycl::half, 128> B0, B1;
     unpack_w4_g32_asym_k16_to_vnni(w64.select<32, 1>(ks * 32), d_h, m_h, B0, B1);
     C0 = xmx::dpas<8, MB, float>(C0, B0, A);
@@ -38,25 +38,12 @@ ESIMD_INLINE void dpas_w4_g32_asym_group_accum(const uint32_t* w64_ptr, const sy
 
 ESIMD_INLINE void dpas8_w4_g32_asym_slm_a(const uint32_t* w64_ptr, const sycl::half* sm32_ptr,
                                           esimd::simd<float, 64>& C0, esimd::simd<float, 64>& C1) {
-  esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(sm32_ptr, kScaleProps);
-  const esimd::simd<sycl::half, 16> d_h = sm32.select<16, 1>(0);
-  const esimd::simd<sycl::half, 16> m_h = sm32.select<16, 1>(16);
-
-#pragma nounroll
-  for (int ks = 0; ks < 2; ++ks) {
-    const auto A = esimd::slm_block_load<sycl::half, 128>(static_cast<uint32_t>(ks) * 256u);
-    const auto w32 = esimd::block_load<uint32_t, 32>(w64_ptr + ks * 32, kWeightProps);
-    esimd::simd<sycl::half, 128> B0, B1;
-    unpack_w4_g32_asym_k16_to_vnni(w32, d_h, m_h, B0, B1);
-    C0 = xmx::dpas<8, 8, float>(C0, B0, A);
-    C1 = xmx::dpas<8, 8, float>(C1, B1, A);
-  }
+  esimd_quant::dpas8_w4_g32_asym_slm_a_impl(w64_ptr, sm32_ptr, kWeightProps, C0, C1);
 }
 
 ESIMD_INLINE void stage_a_8x32_slm(const sycl::half* x, int a_row_clamped, int k_stride, int kg,
                                    int lid) {
-  const int row_rel = lid >> 1;
-  const int ks_half = lid & 1;
+  const int row_rel = lid >> 1, ks_half = lid & 1;
   const auto a16 = esimd::block_load<sycl::half, 16>(
       x + static_cast<size_t>(a_row_clamped) * static_cast<size_t>(k_stride) +
           static_cast<size_t>(kg) * 32u + static_cast<size_t>(ks_half * 16),
@@ -89,11 +76,10 @@ inline sycl::event launch_w4a16_g32_asym_gemv_slm(sycl::queue& q, const sycl::ha
                                                   const uint32_t* qweight,
                                                   const sycl::half* scale_min, sycl::half* y, int n,
                                                   int k, const sycl::half* residual_add = nullptr) {
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8 || SPLIT_K == 16);
-  constexpr int kTileN = W4A16G32AsymSpec::kTileN;
-  constexpr int kGroup = W4A16G32AsymSpec::kGroupSize;
-  constexpr int kWgTiles = (SPLIT_K <= 2) ? (32 / SPLIT_K) : (16 / SPLIT_K);
-  constexpr int kLocal = kWgTiles * SPLIT_K;
+  static_assert(SPLIT_K == 1 || SPLIT_K == 4 || SPLIT_K == 8 || SPLIT_K == 16);
+  constexpr int kTileN = W4A16G32AsymSpec::kTileN, kGroup = W4A16G32AsymSpec::kGroupSize;
+  constexpr int kWgTiles = (SPLIT_K <= 2) ? (32 / SPLIT_K) : (16 / SPLIT_K),
+                kLocal = kWgTiles * SPLIT_K;
 
   const int num_n_tiles = n / kTileN;
   const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
@@ -101,16 +87,13 @@ inline sycl::event launch_w4a16_g32_asym_gemv_slm(sycl::queue& q, const sycl::ha
   const int padded_kg = static_cast<int>(W4A16G32AsymSpec::padded_k_groups(k));
 
   return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
+      esimd_lsc::nd_range_1d(static_cast<size_t>(num_wgs), kLocal),
       [active_kg, padded_kg, num_n_tiles, x, qweight, scale_min, residual_add,
        y](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        if constexpr (SPLIT_K > 1) {
-          esimd::slm_init<static_cast<uint32_t>(kLocal * kTileN * sizeof(float))>();
-        }
+        constexpr uint32_t kSlmBytes = static_cast<uint32_t>(kLocal * kTileN * sizeof(float));
         int lid = 0, local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
-        moe_detail::splitk_tile_bounds<SPLIT_K, kWgTiles>(item, active_kg, lid, local_nt, s, nt,
-                                                          kg_begin, kg_end);
+        moe_detail::splitk_init_bounds<SPLIT_K, kWgTiles, kSlmBytes>(item, active_kg, lid, local_nt,
+                                                                     s, nt, kg_begin, kg_end);
 
         esimd::simd<float, kTileN> total_acc = 0.0f;
         if (nt < num_n_tiles && kg_begin < kg_end) {
@@ -137,56 +120,46 @@ inline sycl::event launch_w4a16_g32_asym_gemv_slm(sycl::queue& q, const sycl::ha
 }
 
 // ---------------------------------------------------------------------------
-// 2. M = 2..8 SLM Split-K W4A16_G32_ASYM XMX DPAS Verify (pre-scaled B)
+// 2. M_TILE in {4, 8} SLM Split-K W4A16_G32_ASYM XMX DPAS Verify
 // ---------------------------------------------------------------------------
 template <int MB, int SPLIT_K>
-inline sycl::event launch_w4a16_g32_asym_dpas_verify_slm(sycl::queue& q, const sycl::half* x,
-                                                         const uint32_t* qweight,
-                                                         const sycl::half* scale_min, sycl::half* y,
-                                                         int n, int k,
-                                                         const sycl::half* residual_add = nullptr) {
-  static_assert(MB >= 2 && MB <= 8);
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
-  constexpr int kTileN = W4A16G32AsymSpec::kTileN;
-  constexpr int kGroup = W4A16G32AsymSpec::kGroupSize;
-  constexpr int kWgTiles = 16 / SPLIT_K;
-  constexpr int kLocal = kWgTiles * SPLIT_K;
+inline sycl::event launch_w4a16_g32_asym_dpas_verify_slm(
+    sycl::queue& q, const ::xedeek::W4a16G32AsymLinearParams& p) {
+  static_assert(MB == 4 || MB == 8);
+  static_assert(SPLIT_K == 1 || SPLIT_K == 4 || SPLIT_K == 8);
+  constexpr int kTileN = W4A16G32AsymSpec::kTileN, kGroup = W4A16G32AsymSpec::kGroupSize;
+  constexpr int kWgTiles = 16 / SPLIT_K, kLocal = kWgTiles * SPLIT_K;
   constexpr uint32_t kSlmBytes =
       (SPLIT_K > 1) ? static_cast<uint32_t>(kLocal * MB * kTileN * sizeof(float)) : 0u;
-
-  const int num_n_tiles = n / kTileN;
-  const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int active_kg = k / kGroup;
-  const int padded_kg = static_cast<int>(W4A16G32AsymSpec::padded_k_groups(k));
+  const int num_wgs = (p.num_n_tiles + kWgTiles - 1) / kWgTiles;
 
   return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
-      [active_kg, padded_kg, num_n_tiles, x, k, qweight, scale_min, residual_add, n,
-       y](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        if constexpr (SPLIT_K > 1) esimd::slm_init<kSlmBytes>();
+      esimd_lsc::nd_range_1d(static_cast<size_t>(num_wgs), kLocal),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         int lid = 0, local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
-        moe_detail::splitk_tile_bounds<SPLIT_K, kWgTiles>(item, active_kg, lid, local_nt, s, nt,
-                                                          kg_begin, kg_end);
+        moe_detail::splitk_init_bounds<SPLIT_K, kWgTiles, kSlmBytes>(
+            item, p.active_kg, lid, local_nt, s, nt, kg_begin, kg_end);
 
+        const int active_m = std::min(p.m, MB);
         esimd::simd<float, MB * 8> acc0 = 0.0f, acc1 = 0.0f;
-        if (nt < num_n_tiles && kg_begin < kg_end) {
-          const size_t tile_w_base = static_cast<size_t>(nt) * static_cast<size_t>(padded_kg) * 64u;
-          const size_t tile_s_base = static_cast<size_t>(nt) * static_cast<size_t>(padded_kg) * 32u;
+        if (nt < p.num_n_tiles && kg_begin < kg_end) {
+          const size_t tile_kg = static_cast<size_t>(nt) * static_cast<size_t>(p.padded_kg);
+          const auto* x_p = static_cast<const sycl::half*>(p.x);
+          const auto* sm_p = static_cast<const sycl::half*>(p.scale_min);
           for (int kg = kg_begin; kg < kg_end; ++kg) {
             dpas_w4_g32_asym_group_accum<MB>(
-                qweight + tile_w_base + static_cast<size_t>(kg) * 64u,
-                scale_min + tile_s_base + static_cast<size_t>(kg) * 32u, x, k,
-                static_cast<size_t>(kg) * kGroup, acc0, acc1);
+                p.qweight + (tile_kg + kg) * 64u, sm_p + (tile_kg + kg) * 32u, x_p, p.k,
+                static_cast<size_t>(kg) * kGroup, acc0, acc1, active_m);
           }
         }
 
-        moe_detail::slm_reduce_rows_splitk<MB, SPLIT_K>(
-            lid, local_nt, s, nt < num_n_tiles, MB, false,
-            [&](int r) XEDEEK_ESIMD_LAMBDA { return moe_detail::join_dpas_row16(acc0, acc1, r); },
+        const auto* res_p = static_cast<const sycl::half*>(p.residual_add);
+        auto* y_p = static_cast<sycl::half*>(p.y);
+        moe_detail::slm_reduce_dpas_rows<MB, SPLIT_K>(
+            lid, local_nt, s, nt < p.num_n_tiles, active_m, acc0, acc1,
             [&](int r, esimd::simd<float, kTileN> sum) XEDEEK_ESIMD_LAMBDA {
-              store_linear_tile16(sum, residual_add, y,
-                                  static_cast<size_t>(r) * static_cast<size_t>(n) + nt * kTileN);
+              store_linear_tile16(sum, res_p, y_p,
+                                  static_cast<size_t>(r) * static_cast<size_t>(p.n) + nt * kTileN);
             });
       });
 }
@@ -196,15 +169,12 @@ inline sycl::event launch_w4a16_g32_asym_dpas_verify_slm(sycl::queue& q, const s
 // ---------------------------------------------------------------------------
 inline sycl::event launch_w4a16_g32_asym_dpas_prefill_small(
     sycl::queue& q, const ::xedeek::W4a16G32AsymLinearParams& p) {
-  constexpr int kTileN = W4A16G32AsymSpec::kTileN;
-  constexpr int kLocalN = 16;
-  const int m_blocks = (p.m + 7) / 8;
-  const int n_wgs = (p.num_n_tiles + kLocalN - 1) / kLocalN;
+  constexpr int kTileN = W4A16G32AsymSpec::kTileN, kLocalN = 16;
+  const int m_blocks = (p.m + 7) / 8, n_wgs = (p.num_n_tiles + kLocalN - 1) / kLocalN;
 
   return q.parallel_for(
-      sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(m_blocks), static_cast<size_t>(n_wgs) * kLocalN),
-          sycl::range<2>(1, kLocalN)),
+      esimd_lsc::nd_range_2d(static_cast<size_t>(m_blocks), static_cast<size_t>(n_wgs) * kLocalN,
+                             1u, kLocalN),
       [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<512u>();
         const int mb = static_cast<int>(item.get_group(0));
@@ -234,35 +204,31 @@ inline sycl::event launch_w4a16_g32_asym_dpas_prefill_small(
         }
 
         if (valid_nt) {
-          const int valid_m = ((p.m - m_base) < 8) ? (p.m - m_base) : 8;
           const auto* res_p = static_cast<const sycl::half*>(p.residual_add);
           auto* y_p = static_cast<sycl::half*>(p.y);
-          for (int r = 0; r < valid_m; ++r) {
-            store_linear_tile16(moe_detail::join_dpas_row16(C0, C1, r), res_p, y_p,
-                                static_cast<size_t>(m_base + r) * static_cast<size_t>(p.n) +
-                                    static_cast<size_t>(nt) * kTileN);
-          }
+          moe_detail::emit_dpas8_rows(
+              C0, C1, p.m, m_base,
+              [&](int row, esimd::simd<float, kTileN> sum) XEDEEK_ESIMD_LAMBDA {
+                store_linear_tile16(sum, res_p, y_p,
+                                    static_cast<size_t>(row) * static_cast<size_t>(p.n) +
+                                        static_cast<size_t>(nt) * kTileN);
+              });
         }
       });
 }
 
 inline sycl::event launch_w4a16_g32_asym_dpas_prefill_slm(
     sycl::queue& q, const ::xedeek::W4a16G32AsymLinearParams& p) {
-  constexpr int kTileN = W4A16G32AsymSpec::kTileN;
-  const int total_wgs = p.num_m_wgs * p.num_n_wgs;
-
   return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * 32u), sycl::range<1>(32)),
+      esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_m_wgs) * p.num_n_wgs, 32u),
       [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        dpas_prefill_slm_128x128_kernel<W4G32AsymPrefillSlmTrait>(
-            item, p.num_m_wgs, p.num_n_wgs, p.num_n_tiles, p.m, p.k, p.padded_kg, p.active_kg,
-            static_cast<const sycl::half*>(p.x), p.qweight,
-            static_cast<const sycl::half*>(p.scale_min),
+        dpas_prefill_slm_128x128_pod<W4G32AsymPrefillSlmTrait>(
+            item, p, p.k, p.padded_kg, p.active_kg, static_cast<const sycl::half*>(p.scale_min),
             [&](int row, int my_nt, esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA {
+              const size_t out_off = static_cast<size_t>(row) * p.n +
+                                     static_cast<size_t>(my_nt) * W4A16G32AsymSpec::kTileN;
               store_linear_tile16<true>(sum, static_cast<const sycl::half*>(p.residual_add),
-                                        static_cast<sycl::half*>(p.y),
-                                        static_cast<size_t>(row) * static_cast<size_t>(p.n) +
-                                            static_cast<size_t>(my_nt) * kTileN);
+                                        static_cast<sycl::half*>(p.y), out_off);
             });
       });
 }
@@ -276,11 +242,10 @@ inline sycl::event launch_w4a16_g32_asym_gate_up_silu_m1(sycl::queue& q, const s
                                                          const sycl::half* sm_interleaved,
                                                          sycl::half* out_mid, int inter,
                                                          int hidden) {
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8 || SPLIT_K == 16);
-  constexpr int kTileN = W4A16G32AsymSpec::kTileN;
-  constexpr int kGroup = W4A16G32AsymSpec::kGroupSize;
-  constexpr int kWgTiles = (SPLIT_K <= 4) ? (32 / SPLIT_K) : (16 / SPLIT_K);
-  constexpr int kLocal = kWgTiles * SPLIT_K;
+  static_assert(SPLIT_K == 1 || SPLIT_K == 8 || SPLIT_K == 16);
+  constexpr int kTileN = W4A16G32AsymSpec::kTileN, kGroup = W4A16G32AsymSpec::kGroupSize;
+  constexpr int kWgTiles = (SPLIT_K <= 4) ? (32 / SPLIT_K) : (16 / SPLIT_K),
+                kLocal = kWgTiles * SPLIT_K;
   constexpr uint32_t kSlmBytes =
       (SPLIT_K > 1) ? static_cast<uint32_t>(kLocal * 2 * kTileN * sizeof(float)) : 0u;
 
@@ -301,64 +266,41 @@ inline sycl::event launch_w4a16_g32_asym_gate_up_silu_m1(sycl::queue& q, const s
 
         esimd::simd<float, kTileN> gate_acc = 0.0f, up_acc = 0.0f;
         if (nt < num_tiles && kg_begin < kg_end) {
-          const size_t p_kg = static_cast<size_t>(padded_kg);
-#pragma nounroll
-          for (int branch = 0; branch < 2; ++branch) {
-            const size_t tile_idx = static_cast<size_t>(2 * nt + branch);
-            const size_t w_base = tile_idx * p_kg * 64u;
-            const size_t s_base = tile_idx * p_kg * 32u;
-            esimd::simd<float, kTileN> acc = 0.0f;
-            for (int kg = kg_begin; kg < kg_end; ++kg) {
-              acc +=
-                  w4_g32_asym_kgroup_dot16(x + static_cast<size_t>(kg) * kGroup,
-                                           qw_interleaved + w_base + static_cast<size_t>(kg) * 64u,
-                                           sm_interleaved + s_base + static_cast<size_t>(kg) * 32u,
-                                           kWeightProps, kScaleProps);
-            }
-            if (branch == 0) {
-              gate_acc = acc;
-            } else {
-              up_acc = acc;
-            }
-          }
+          esimd_quant::w4_g32_asym_gate_up_m1_accum(x, qw_interleaved, sm_interleaved, nt,
+                                                    static_cast<size_t>(padded_kg), kg_begin,
+                                                    kg_end, kWeightProps, gate_acc, up_acc);
         }
-        moe_detail::slm_reduce_pair_swiglu_m1<SPLIT_K, false>(
-            lid, local_nt, s, nt < num_tiles, gate_acc, up_acc, 0.0f, 0.0f, out_mid + nt * kTileN);
+        moe_detail::slm_reduce_pair_swiglu_m1<SPLIT_K>(lid, local_nt, s, nt < num_tiles, gate_acc,
+                                                       up_acc, 0.0f, 0.0f, out_mid + nt * kTileN);
       });
 }
 
 template <int MB, int SPLIT_K>
 inline sycl::event launch_w4a16_g32_asym_gate_up_silu_verify_slm(
-    sycl::queue& q, const sycl::half* x, const uint32_t* qw_interleaved,
-    const sycl::half* sm_interleaved, sycl::half* out_mid, int inter, int hidden) {
-  static_assert(MB >= 2 && MB <= 8);
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
-  constexpr int kTileN = W4A16G32AsymSpec::kTileN;
-  constexpr int kGroup = W4A16G32AsymSpec::kGroupSize;
-  constexpr int kWgTiles = 16 / SPLIT_K;
-  constexpr int kLocal = kWgTiles * SPLIT_K;
+    sycl::queue& q, const ::xedeek::FusedGateUpSiluPrefillSlmParams& p) {
+  static_assert(MB == 4 || MB == 8);
+  static_assert(SPLIT_K == 1 || SPLIT_K == 4 || SPLIT_K == 8);
+  constexpr int kTileN = W4A16G32AsymSpec::kTileN, kGroup = W4A16G32AsymSpec::kGroupSize;
+  constexpr int kWgTiles = 16 / SPLIT_K, kLocal = kWgTiles * SPLIT_K;
   constexpr uint32_t kSlmBytes =
       (SPLIT_K > 1) ? static_cast<uint32_t>(kLocal * 2 * MB * kTileN * sizeof(float)) : 0u;
-
-  const int num_tiles = inter / kTileN;
-  const int num_wgs = (num_tiles + kWgTiles - 1) / kWgTiles;
-  const int active_kg = hidden / kGroup;
-  const int padded_kg = static_cast<int>(W4A16G32AsymSpec::padded_k_groups(hidden));
+  const int num_wgs = (p.num_tiles + kWgTiles - 1) / kWgTiles;
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [active_kg, padded_kg, num_tiles, x, hidden, qw_interleaved, sm_interleaved, inter,
-       out_mid](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         if constexpr (SPLIT_K > 1) esimd::slm_init<kSlmBytes>();
         int lid = 0, local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
-        moe_detail::splitk_tile_bounds<SPLIT_K, kWgTiles>(item, active_kg, lid, local_nt, s, nt,
-                                                          kg_begin, kg_end);
+        moe_detail::splitk_tile_bounds<SPLIT_K, kWgTiles>(item, p.num_k_groups, lid, local_nt, s,
+                                                          nt, kg_begin, kg_end);
 
-        esimd::simd<float, MB * 8> g0 = 0.0f, g1 = 0.0f;
-        esimd::simd<float, MB * 8> u0 = 0.0f, u1 = 0.0f;
-        if (nt < num_tiles && kg_begin < kg_end) {
-          const size_t p_kg = static_cast<size_t>(padded_kg);
+        const int active_m = (p.m < MB) ? p.m : MB;
+        const auto* x_p = static_cast<const sycl::half*>(p.x);
+        const auto* sm_p = static_cast<const sycl::half*>(p.sc_interleaved);
+        esimd::simd<float, MB * 8> g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+        if (nt < p.num_tiles && kg_begin < kg_end) {
+          const size_t p_kg = static_cast<size_t>(p.padded_k_groups);
           const size_t gate_w_base = static_cast<size_t>(2 * nt) * p_kg * 64u;
           const size_t up_w_base = static_cast<size_t>(2 * nt + 1) * p_kg * 64u;
           const size_t gate_s_base = static_cast<size_t>(2 * nt) * p_kg * 32u;
@@ -367,26 +309,27 @@ inline sycl::event launch_w4a16_g32_asym_gate_up_silu_verify_slm(
           for (int kg = kg_begin; kg < kg_end; ++kg) {
             const size_t k_off = static_cast<size_t>(kg) * kGroup;
             dpas_w4_g32_asym_group_accum<MB>(
-                qw_interleaved + gate_w_base + static_cast<size_t>(kg) * 64u,
-                sm_interleaved + gate_s_base + static_cast<size_t>(kg) * 32u, x, hidden, k_off, g0,
-                g1);
+                p.qw_interleaved + gate_w_base + static_cast<size_t>(kg) * 64u,
+                sm_p + gate_s_base + static_cast<size_t>(kg) * 32u, x_p, p.hidden, k_off, g0, g1,
+                active_m);
             dpas_w4_g32_asym_group_accum<MB>(
-                qw_interleaved + up_w_base + static_cast<size_t>(kg) * 64u,
-                sm_interleaved + up_s_base + static_cast<size_t>(kg) * 32u, x, hidden, k_off, u0,
-                u1);
+                p.qw_interleaved + up_w_base + static_cast<size_t>(kg) * 64u,
+                sm_p + up_s_base + static_cast<size_t>(kg) * 32u, x_p, p.hidden, k_off, u0, u1,
+                active_m);
           }
         }
 
+        auto* out_p = static_cast<sycl::half*>(p.out_mid);
         moe_detail::slm_reduce_pair_rows_splitk<MB, SPLIT_K>(
-            lid, local_nt, s, nt < num_tiles, MB, false,
+            lid, local_nt, s, nt < p.num_tiles, active_m, false,
             [&](int r, esimd::simd<float, 16>& gv, esimd::simd<float, 16>& uv) XEDEEK_ESIMD_LAMBDA {
               gv = moe_detail::join_dpas_row16(g0, g1, r);
               uv = moe_detail::join_dpas_row16(u0, u1, r);
             },
             [&](int r, esimd::simd<float, 16> gv, esimd::simd<float, 16> uv) XEDEEK_ESIMD_LAMBDA {
               esimd::block_store<sycl::half, 16>(
-                  out_mid + static_cast<size_t>(r) * static_cast<size_t>(inter) + nt * kTileN,
-                  moe_detail::eval_swiglu16<false>(gv, uv, 0.0f, 0.0f), kStoreProps);
+                  out_p + static_cast<size_t>(r) * static_cast<size_t>(p.inter) + nt * kTileN,
+                  moe_detail::eval_swiglu16(gv, uv, 0.0f, 0.0f), kStoreProps);
             });
       });
 }
@@ -394,13 +337,11 @@ inline sycl::event launch_w4a16_g32_asym_gate_up_silu_verify_slm(
 inline sycl::event launch_w4a16_g32_asym_gate_up_silu_prefill_small(
     sycl::queue& q, const sycl::half* x, const uint32_t* qw_interleaved,
     const sycl::half* sm_interleaved, sycl::half* out_mid, int m, int inter, int hidden) {
-  constexpr int kTileN = W4A16G32AsymSpec::kTileN;
-  constexpr int kLocalN = 16;
+  constexpr int kTileN = W4A16G32AsymSpec::kTileN, kLocalN = 16;
   const int num_tiles = inter / kTileN;
   const int active_kg = hidden / W4A16G32AsymSpec::kGroupSize;
   const int padded_kg = static_cast<int>(W4A16G32AsymSpec::padded_k_groups(hidden));
-  const int m_blocks = (m + 7) / 8;
-  const int n_wgs = (num_tiles + kLocalN - 1) / kLocalN;
+  const int m_blocks = (m + 7) / 8, n_wgs = (num_tiles + kLocalN - 1) / kLocalN;
 
   return q.parallel_for(
       sycl::nd_range<2>(
@@ -417,8 +358,7 @@ inline sycl::event launch_w4a16_g32_asym_gate_up_silu_prefill_small(
         const int row_rel = lid >> 1;
         const int a_row_clamped = ((m_base + row_rel) < m) ? (m_base + row_rel) : (m - 1);
 
-        esimd::simd<float, 64> g0 = 0.0f, g1 = 0.0f;
-        esimd::simd<float, 64> u0 = 0.0f, u1 = 0.0f;
+        esimd::simd<float, 64> g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
         const size_t safe_nt = static_cast<size_t>(valid_nt ? nt : 0);
         const size_t p_kg = static_cast<size_t>(padded_kg);
 
@@ -453,9 +393,8 @@ inline sycl::event launch_w4a16_g32_asym_gate_up_silu_prefill_small(
             esimd::block_store<sycl::half, 16>(
                 out_mid + static_cast<size_t>(m_base + r) * static_cast<size_t>(inter) +
                     static_cast<size_t>(nt) * kTileN,
-                moe_detail::eval_swiglu16<false>(moe_detail::join_dpas_row16(g0, g1, r),
-                                                 moe_detail::join_dpas_row16(u0, u1, r), 0.0f,
-                                                 0.0f),
+                moe_detail::eval_swiglu16(moe_detail::join_dpas_row16(g0, g1, r),
+                                          moe_detail::join_dpas_row16(u0, u1, r), 0.0f, 0.0f),
                 kStoreProps);
           }
         }
@@ -464,152 +403,54 @@ inline sycl::event launch_w4a16_g32_asym_gate_up_silu_prefill_small(
 
 inline sycl::event launch_w4a16_g32_asym_gate_up_silu_prefill_slm(
     sycl::queue& q, const ::xedeek::FusedGateUpSiluPrefillSlmParams& p) {
-  constexpr int kTileN = W4A16G32AsymSpec::kTileN;
-  constexpr int kGroup = W4A16G32AsymSpec::kGroupSize;
-  constexpr int kBM = 64;
-  constexpr int kBNInter = 4;
-  constexpr int kGM = 8;
-  constexpr uint32_t kASlmBytes = kBM * 32u * sizeof(sycl::half);
-  constexpr uint32_t kBSlmBytes = 8u * 16u * 32u * sizeof(sycl::half);
-  constexpr uint32_t kSlmBytes = kASlmBytes + kBSlmBytes;
-
   const int total_wgs = p.num_m_wgs * p.num_n_wgs;
-
   return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * 16u), sycl::range<1>(16)),
+      esimd_lsc::nd_range_1d(static_cast<size_t>(total_wgs), 16u),
       [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<kSlmBytes>();
-        const int group_id = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        int wg_m = 0, wg_n = 0;
-        moe_detail::gm_strip_swizzle(group_id, p.num_m_wgs, p.num_n_wgs, kGM, wg_m, wg_n);
-
-        const int tm = lid >> 2, tn = lid & 3;
-        const int u_wt = lid >> 1, u_ks = lid & 1;
-
-        const int m_wg_base = wg_m * kBM;
-        const int nt_wg_base = wg_n * kBNInter;
-        const int my_nt = nt_wg_base + tn;
-        const int unpack_wt = 2 * nt_wg_base + u_wt;
-        const int safe_u_wt = (unpack_wt < 2 * p.num_tiles) ? unpack_wt : (2 * p.num_tiles - 1);
-        const int a_row0 = m_wg_base + lid * 4;
-        size_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
-        moe_detail::clamp_4_row_offsets(a_row0, p.m, static_cast<size_t>(p.hidden), r0, r1, r2, r3);
-
-        esimd::simd<float, 64> g0_0 = 0.0f, g0_1 = 0.0f, g1_0 = 0.0f, g1_1 = 0.0f;
-        esimd::simd<float, 64> u0_0 = 0.0f, u0_1 = 0.0f, u1_0 = 0.0f, u1_1 = 0.0f;
-
-        const size_t p_kg = static_cast<size_t>(p.padded_k_groups);
-        const size_t u_w_base = static_cast<size_t>(safe_u_wt) * p_kg * 64u + u_ks * 32u;
-        const size_t u_s_base = static_cast<size_t>(safe_u_wt) * p_kg * 32u;
-        const uint32_t u_b0_off =
-            kASlmBytes + static_cast<uint32_t>(((u_wt * 2 + u_ks) * 2 + 0) * 256);
-        const uint32_t u_b1_off = u_b0_off + 256u;
-        const uint32_t a_slm_rel = static_cast<uint32_t>(lid) * 128u;
-        const auto* x_p = static_cast<const sycl::half*>(p.x);
         const auto* sm_p = static_cast<const sycl::half*>(p.sc_interleaved);
-
-#pragma nounroll
-        for (int kg = 0; kg < p.num_k_groups; ++kg) {
-          esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(
-              sm_p + u_s_base + static_cast<size_t>(kg) * 32u, kActProps);
-          esimd::simd<uint32_t, 32> w32 = esimd::block_load<uint32_t, 32>(
-              p.qw_interleaved + u_w_base + static_cast<size_t>(kg) * 64u, kWeightProps);
-
-          esimd::simd<sycl::half, 32> xr0, xr1, xr2, xr3;
-          moe_detail::load_4_rows_32(x_p, r0, r1, r2, r3, static_cast<size_t>(kg) * kGroup, xr0,
-                                     xr1, xr2, xr3);
-          {
-            esimd::simd<sycl::half, 128> B0, B1;
-            unpack_w4_g32_asym_k16_to_vnni(w32, sm32.select<16, 1>(0), sm32.select<16, 1>(16), B0,
-                                           B1);
-            esimd::slm_block_store<sycl::half, 128>(u_b0_off, B0);
-            esimd::slm_block_store<sycl::half, 128>(u_b1_off, B1);
-          }
-          moe_detail::pack_4x32_to_slm_ks01(a_slm_rel, 2048u + a_slm_rel, xr0, xr1, xr2, xr3);
-          esimd::barrier();
-
-#pragma unroll
-          for (int ks = 0; ks < 2; ++ks) {
-            const uint32_t a_base = static_cast<uint32_t>(ks * 64 + tm * 16) * 32u;
-            const auto A0 = esimd::slm_block_load<sycl::half, 128>(a_base);
-            const auto A1 = esimd::slm_block_load<sycl::half, 128>(a_base + 256u);
-
-            const uint32_t bg_base = kASlmBytes + static_cast<uint32_t>(((2 * tn) * 2 + ks) * 512);
-            auto B0 = esimd::slm_block_load<sycl::half, 128>(bg_base);
-            auto B1 = esimd::slm_block_load<sycl::half, 128>(bg_base + 256u);
-            g0_0 = xmx::dpas<8, 8, float>(g0_0, B0, A0);
-            g0_1 = xmx::dpas<8, 8, float>(g0_1, B1, A0);
-            g1_0 = xmx::dpas<8, 8, float>(g1_0, B0, A1);
-            g1_1 = xmx::dpas<8, 8, float>(g1_1, B1, A1);
-
-            const uint32_t bu_base =
-                kASlmBytes + static_cast<uint32_t>(((2 * tn + 1) * 2 + ks) * 512);
-            B0 = esimd::slm_block_load<sycl::half, 128>(bu_base);
-            B1 = esimd::slm_block_load<sycl::half, 128>(bu_base + 256u);
-            u0_0 = xmx::dpas<8, 8, float>(u0_0, B0, A0);
-            u0_1 = xmx::dpas<8, 8, float>(u0_1, B1, A0);
-            u1_0 = xmx::dpas<8, 8, float>(u1_0, B0, A1);
-            u1_1 = xmx::dpas<8, 8, float>(u1_1, B1, A1);
-          }
-          esimd::barrier();
-        }
-
-        if (my_nt < p.num_tiles) {
-          const int row_base = m_wg_base + tm * 16;
-          auto* out_p = static_cast<sycl::half*>(p.out_mid);
-          auto store_silu_block = [&](int off_r, esimd::simd<float, 64>& ga0,
-                                      esimd::simd<float, 64>& ga1, esimd::simd<float, 64>& ua0,
-                                      esimd::simd<float, 64>& ua1) SYCL_ESIMD_FUNCTION {
-            const int rr0 = row_base + off_r;
-            if (rr0 >= p.m) return;
-            const int valid = ((p.m - rr0) < 8) ? (p.m - rr0) : 8;
-            for (int r = 0; r < valid; ++r) {
-              esimd::block_store<sycl::half, 16>(
-                  out_p + static_cast<size_t>(rr0 + r) * static_cast<size_t>(p.inter) +
-                      static_cast<size_t>(my_nt) * kTileN,
-                  moe_detail::eval_swiglu16<false>(moe_detail::join_dpas_row16(ga0, ga1, r),
-                                                   moe_detail::join_dpas_row16(ua0, ua1, r), 0.0f,
-                                                   0.0f),
-                  kStoreProps);
-            }
-          };
-          store_silu_block(0, g0_0, g0_1, u0_0, u0_1);
-          store_silu_block(8, g1_0, g1_1, u1_0, u1_1);
-        }
+        moe_detail::fused_gate_up_silu_prefill_slm_body<true>(
+            item, p, 1, W4A16G32AsymSpec::kGroupSize,
+            [&](int safe_u_wt, int u_ks, int kg, int, int k_group, const sycl::half* x_p, size_t r0,
+                size_t r1, size_t r2, size_t r3, uint32_t a_slm_rel, uint32_t u_b0_off,
+                uint32_t u_b1_off, auto&& dpas_step) XEDEEK_ESIMD_LAMBDA {
+              const size_t p_kg = static_cast<size_t>(p.padded_k_groups);
+              const size_t u_w_base = static_cast<size_t>(safe_u_wt) * p_kg * 64u + u_ks * 32u;
+              const size_t u_s_base = static_cast<size_t>(safe_u_wt) * p_kg * 32u;
+              esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(
+                  sm_p + u_s_base + static_cast<size_t>(kg) * 32u, kActProps);
+              esimd::simd<uint32_t, 32> w32 = esimd::block_load<uint32_t, 32>(
+                  p.qw_interleaved + u_w_base + static_cast<size_t>(kg) * 64u, kWeightProps);
+              esimd::simd<sycl::half, 32> xr0, xr1, xr2, xr3;
+              moe_detail::load_4_rows_32(x_p, r0, r1, r2, r3, static_cast<size_t>(kg) * k_group,
+                                         xr0, xr1, xr2, xr3);
+              {
+                esimd::simd<sycl::half, 128> B0, B1;
+                unpack_w4_g32_asym_k16_to_vnni(w32, sm32.select<16, 1>(0), sm32.select<16, 1>(16),
+                                               B0, B1);
+                esimd::slm_block_store<sycl::half, 128>(u_b0_off, B0);
+                esimd::slm_block_store<sycl::half, 128>(u_b1_off, B1);
+              }
+              moe_detail::pack_4x32_to_slm_ks01(a_slm_rel, 2048u + a_slm_rel, xr0, xr1, xr2, xr3);
+              dpas_step();
+            });
       });
 }
 
-namespace {
-
-template <int... SKs>
-void anchor_gemv_and_gu_m1(void (**&out)()) {
-  ((*out++ = reinterpret_cast<void (*)()>(&launch_w4a16_g32_asym_gemv_slm<SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_g32_asym_gate_up_silu_m1<SKs>)),
-   ...);
-}
-
-template <int MB, int... SKs>
-void anchor_verify_row(void (**&out)()) {
-  ((*out++ = reinterpret_cast<void (*)()>(&launch_w4a16_g32_asym_dpas_verify_slm<MB, SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_g32_asym_gate_up_silu_verify_slm<MB, SKs>)),
-   ...);
-}
-
-template <int... MBs>
-void anchor_verify_all(void (**&out)()) {
-  (anchor_verify_row<MBs, 1, 2, 4, 8>(out), ...);
-}
-
-}  // namespace
-
 void anchor_w4a16_g32_asym_kernels(void (**out)()) {
-  anchor_gemv_and_gu_m1<1, 2, 4, 8, 16>(out);
-  anchor_verify_all<2, 3, 4, 5, 6, 7, 8>(out);
-  *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_g32_asym_dpas_prefill_small);
-  *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_g32_asym_dpas_prefill_slm);
-  *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_g32_asym_gate_up_silu_prefill_small);
-  *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_g32_asym_gate_up_silu_prefill_slm);
+  for_each_c<1, 8, 16>([&](auto sk) {
+    anchor_fns(out, &launch_w4a16_g32_asym_gemv_slm<sk>,
+               &launch_w4a16_g32_asym_gate_up_silu_m1<sk>);
+  });
+  for_each_c<4, 8>([&](auto mb) {
+    for_each_c<1, 8>([&](auto sk) {
+      anchor_fns(out, &launch_w4a16_g32_asym_dpas_verify_slm<mb, sk>,
+                 &launch_w4a16_g32_asym_gate_up_silu_verify_slm<mb, sk>);
+    });
+  });
+  anchor_fns(out, &launch_w4a16_g32_asym_dpas_prefill_small,
+             &launch_w4a16_g32_asym_dpas_prefill_slm,
+             &launch_w4a16_g32_asym_gate_up_silu_prefill_small,
+             &launch_w4a16_g32_asym_gate_up_silu_prefill_slm);
 }
 
 }  // namespace xedeek::kernels

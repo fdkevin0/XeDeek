@@ -206,7 +206,7 @@ fn xe_direct_step5_zero_umd_child() {
     run_bcs_roundtrip_check(&device, &mut dispatcher, 65536);
 
     let heap = InstructionHeap::from_zebin_pack(&device, &pack).expect("instruction heap");
-    assert!(heap.kernel_count() >= 818 && device.vram_used_bytes() <= DEFAULT_VRAM_BUDGET_BYTES);
+    assert!(heap.kernel_count() >= 347 && device.vram_used_bytes() <= DEFAULT_VRAM_BUDGET_BYTES);
 
     let a = fill_f16_vec(1024, 0x1111, 1.0);
     let b = fill_f16_vec(1024, 0x2222, 1.0);

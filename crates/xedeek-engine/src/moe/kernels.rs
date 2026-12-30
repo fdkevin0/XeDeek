@@ -6,9 +6,8 @@ use xedeek_core::ModelConfig;
 use xedeek_gpu::{
     ComputeSink, DeviceArena, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs,
     MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels,
-    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512PrefillParams,
-    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
-    MoeW4a16DownAccumHcInjectParams, Mxfp4Kernels, Nvfp4Kernels,
+    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512Stage2Params,
+    MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, Mxfp4Kernels, Nvfp4Kernels,
 };
 
 use crate::causal_target::{DenseNvfp4SeqBuf, DevSlice, ExpertQuant, MAX_VERIFY_M};
@@ -264,7 +263,7 @@ impl Router512Dispatch {
         );
         if let Router512Mode::BatchMeta { d_slot_row, dm } = self.mode {
             if (2..=4).contains(&self.m) {
-                let p = router_p!(MoeRouter512Stage2MetaParams {
+                let p = router_p!(MoeRouter512Stage2Params {
                     x: self.x,
                     out_ids: self.out_ids,
                     out_wts: self.out_wts,
@@ -273,7 +272,7 @@ impl Router512Dispatch {
                     out_shared_hc_post,
                     slot_table_layer: d_slot_row,
                     out_batch_meta: dm,
-                    pad: 0,
+                    ..Default::default()
                 });
                 return moe.moe_router_512_topk_mb_with_batch_meta(
                     sink,
@@ -286,7 +285,7 @@ impl Router512Dispatch {
             }
         }
         if matches!(self.mode, Router512Mode::Chunked) && self.m > 8 && self.m <= PREFILL_CHUNK_M {
-            let p = router_p!(MoeRouter512PrefillParams {
+            let p = router_p!(MoeRouter512Stage2Params {
                 x: self.x,
                 out_ids: self.out_ids,
                 out_wts: self.out_wts,
@@ -294,6 +293,7 @@ impl Router512Dispatch {
                 mlp_hc_post,
                 out_shared_hc_post,
                 m: self.m as i32,
+                ..Default::default()
             });
             return moe.moe_router_512_topk_prefill(sink, self.router_w, self.router_bias, &p);
         }

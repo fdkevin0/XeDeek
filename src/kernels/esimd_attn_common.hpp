@@ -54,38 +54,79 @@ ESIMD_INLINE float slm_reduce_inv_rms(uint32_t slm_off, float inv_dim, float eps
   return esimd::rsqrt(val);
 }
 
-// Optional fused attention output gate (Swish or Sigmoid).
-template <AttnGateType kGateType, bool kHasGate, int kWidth, typename Props>
-ESIMD_INLINE void apply_attn_gate(esimd::simd<float, kWidth>& acc, const sycl::half* gate_ptr,
-                                  Props load_props) {
-  if constexpr (kHasGate) {
+// Optional fused attention output gate (Swish or Sigmoid) selected at runtime via `gate_flags`
+// (0 = kNone, 1 = kSigmoid, 2 = kSwish). Checked once in the post-loop epilogue.
+template <int kN>
+ESIMD_INLINE esimd::simd<float, kN> apply_gate_vec_runtime(const esimd::simd<float, kN>& z,
+                                                           uint32_t gate_flags) {
+  if (gate_flags == static_cast<uint32_t>(AttnGateType::kSwish)) {
+    return z / (1.0f + esimd::exp(-z));
+  }
+  if (gate_flags == static_cast<uint32_t>(AttnGateType::kSigmoid)) {
+    return 1.0f / (1.0f + esimd::exp(-z));
+  }
+  return esimd::simd<float, kN>(1.0f);
+}
+
+template <int kWidth, typename Props>
+ESIMD_INLINE void apply_attn_gate_runtime(esimd::simd<float, kWidth>& acc, uint32_t gate_flags,
+                                          const sycl::half* gate_ptr, Props load_props) {
+  if (gate_flags != 0u && gate_ptr != nullptr) {
     const esimd::simd<float, kWidth> gv =
         esimd::block_load<sycl::half, kWidth>(gate_ptr, load_props);
-    if constexpr (kGateType == AttnGateType::kSwish) {
-      acc *= gv / (1.0f + esimd::exp(-gv));
-    } else if constexpr (kGateType == AttnGateType::kSigmoid) {
-      acc *= 1.0f / (1.0f + esimd::exp(-gv));
-    }
-  } else {
-    (void)acc;
-    (void)gate_ptr;
-    (void)load_props;
+    acc *= apply_gate_vec_runtime(gv, gate_flags);
   }
 }
 
-template <AttnGateType kGateType, bool kHasGate, int kWidth>
-ESIMD_INLINE void apply_attn_gate(esimd::simd<float, kWidth>& acc, const sycl::half* gate_ptr) {
-  if constexpr (kHasGate) {
+template <int kWidth>
+ESIMD_INLINE void apply_attn_gate_runtime(esimd::simd<float, kWidth>& acc, uint32_t gate_flags,
+                                          const sycl::half* gate_ptr) {
+  if (gate_flags != 0u && gate_ptr != nullptr) {
     const esimd::simd<float, kWidth> gv = esimd::block_load<sycl::half, kWidth>(gate_ptr);
-    if constexpr (kGateType == AttnGateType::kSwish) {
-      acc *= gv / (1.0f + esimd::exp(-gv));
-    } else if constexpr (kGateType == AttnGateType::kSigmoid) {
-      acc *= 1.0f / (1.0f + esimd::exp(-gv));
-    }
-  } else {
-    (void)acc;
-    (void)gate_ptr;
+    acc *= apply_gate_vec_runtime(gv, gate_flags);
   }
+}
+
+// Q4_0 128-element nibble dot product (2x 64-elem halves, 4x 32-elem sub-blocks with affine scale+min).
+template <typename QElem>
+ESIMD_INLINE float q4_dot_128(esimd::simd<QElem, 64> q_lo, esimd::simd<QElem, 64> q_hi,
+                              const esimd::simd<float, 4>& q_sum,
+                              const esimd::simd<uint8_t, 64>& kb,
+                              const esimd::simd<sycl::half, 8>& sz_h) {
+  esimd::simd<uint8_t, 64> lo = kb & uint8_t(0x0F);
+  esimd::simd<uint8_t, 64> hi = kb >> uint8_t(4);
+  const esimd::simd<float, 8> sz = sz_h;
+  const esimd::simd<float, 32> acc =
+      esimd::simd<float, 32>(q_lo.template select<32, 1>(0)) *
+          esimd::simd<float, 32>(lo.select<32, 1>(0)) * static_cast<float>(sz[0]) +
+      esimd::simd<float, 32>(q_lo.template select<32, 1>(32)) *
+          esimd::simd<float, 32>(lo.select<32, 1>(32)) * static_cast<float>(sz[1]) +
+      esimd::simd<float, 32>(q_hi.template select<32, 1>(0)) *
+          esimd::simd<float, 32>(hi.select<32, 1>(0)) * static_cast<float>(sz[2]) +
+      esimd::simd<float, 32>(q_hi.template select<32, 1>(32)) *
+          esimd::simd<float, 32>(hi.select<32, 1>(32)) * static_cast<float>(sz[3]);
+  return esimd::reduce<float>(acc, std::plus<>{}) +
+         static_cast<float>(q_sum[0]) * static_cast<float>(sz[4]) +
+         static_cast<float>(q_sum[1]) * static_cast<float>(sz[5]) +
+         static_cast<float>(q_sum[2]) * static_cast<float>(sz[6]) +
+         static_cast<float>(q_sum[3]) * static_cast<float>(sz[7]);
+}
+
+// Q4_0 128-element nibble V accumulation (updates 2x 64-elem O halves and 4-elem deferred min bias).
+ESIMD_INLINE void q4_accum_v_128(esimd::simd<float, 64>& o_lo, esimd::simd<float, 64>& o_hi,
+                                 esimd::simd<float, 4>& o_bias, const esimd::simd<uint8_t, 64>& vb,
+                                 const esimd::simd<sycl::half, 8>& sz_h, float pt) {
+  esimd::simd<float, 8> sz = sz_h;
+  const esimd::simd<float, 4> ws = sz.select<4, 1>(0) * pt;
+  o_bias += sz.select<4, 1>(4) * pt;
+  esimd::simd<uint8_t, 64> vlo = vb & uint8_t(0x0F);
+  esimd::simd<uint8_t, 64> vhi = vb >> uint8_t(4);
+  o_lo.select<32, 1>(0) += esimd::simd<float, 32>(vlo.select<32, 1>(0)) * static_cast<float>(ws[0]);
+  o_lo.select<32, 1>(32) +=
+      esimd::simd<float, 32>(vlo.select<32, 1>(32)) * static_cast<float>(ws[1]);
+  o_hi.select<32, 1>(0) += esimd::simd<float, 32>(vhi.select<32, 1>(0)) * static_cast<float>(ws[2]);
+  o_hi.select<32, 1>(32) +=
+      esimd::simd<float, 32>(vhi.select<32, 1>(32)) * static_cast<float>(ws[3]);
 }
 
 // Final softmax normalization scale with optional learned attention sink logit.
@@ -254,6 +295,22 @@ ESIMD_INLINE void pack_store_v_vnni_slm(esimd::simd<sycl::half, kNumDb * 8>& va_
   }
 }
 
+// Shared WG/thread coordinate computation for XMX DPAS FlashPrefill.
+ESIMD_INLINE void prefill_wg_bounds(int wg, int lid, int q_wg_tiles, int gqa_ratio, int m,
+                                    int pos_start, int bm, int mq, int& head, int& kvh, int& wg_m0,
+                                    int& wg_max_kv, int& m_thr, int& valid_q) {
+  head = wg / q_wg_tiles;
+  const int qb_wg = wg % q_wg_tiles;
+  kvh = head / gqa_ratio;
+  wg_m0 = qb_wg * bm;
+  const int wg_valid_m = ((m - wg_m0) < bm) ? (m - wg_m0) : bm;
+  wg_max_kv = pos_start + wg_m0 + wg_valid_m;
+  m_thr = wg_m0 + lid * mq;
+  valid_q = m - m_thr;
+  if (valid_q < 0) valid_q = 0;
+  if (valid_q > mq) valid_q = mq;
+}
+
 // Per-row masked online softmax update for XMX DPAS prefill tiles, rescaling `o_tile[0..kNumDb)`.
 template <int kBN, int kMQ, int kNumDb>
 ESIMD_INLINE esimd::simd<float, kBN> prefill_online_softmax_row(
@@ -267,6 +324,205 @@ ESIMD_INLINE esimd::simd<float, kBN> prefill_online_softmax_row(
     o_tile[db].template select<8, 1>(r * 8) *= exp_old;
   }
   return p;
+}
+
+// Gather 4x8 DPAS score tiles into one 32-element row, apply scale, online softmax, and pack P_h.
+template <int kMQ, int kNumDb, bool kScaleKs>
+ESIMD_INLINE void prefill_softmax_pack32_row(
+    int r, esimd::simd<float, kMQ * 8>& s0, esimd::simd<float, kMQ * 8>& s1,
+    esimd::simd<float, kMQ * 8>& s2, esimd::simd<float, kMQ * 8>& s3,
+    const esimd::simd<float, 32>& ks_all, const esimd::simd_mask<32>& invalid, float (&m_max)[kMQ],
+    float (&l_sum)[kMQ], esimd::simd<float, kMQ * 8> (&o_tile)[kNumDb],
+    esimd::simd<sycl::half, kMQ * 16>& p_lo, esimd::simd<sycl::half, kMQ * 16>& p_hi) {
+  esimd::simd<float, 32> sc;
+  sc.select<8, 1>(0) = s0.template select<8, 1>(r * 8);
+  sc.select<8, 1>(8) = s1.template select<8, 1>(r * 8);
+  sc.select<8, 1>(16) = s2.template select<8, 1>(r * 8);
+  sc.select<8, 1>(24) = s3.template select<8, 1>(r * 8);
+  if constexpr (kScaleKs) sc *= ks_all;
+  esimd::simd<float, 32> p =
+      prefill_online_softmax_row<32, kMQ, kNumDb>(sc, invalid, r, m_max, l_sum, o_tile);
+  p_lo.template select<16, 1>(r * 16) = esimd::simd<sycl::half, 16>(p.select<16, 1>(0));
+  p_hi.template select<16, 1>(r * 16) = esimd::simd<sycl::half, 16>(p.select<16, 1>(16));
+}
+
+// Final normalization (with optional learned sink) + coalesced FP16 store for XMX DPAS prefill.
+template <int kHeadDim, int kMQ, int kNumDb>
+ESIMD_INLINE void prefill_final_norm_store(esimd::simd<float, kMQ * 8> (&o_tile)[kNumDb],
+                                           const float (&m_max)[kMQ], const float (&l_sum)[kMQ],
+                                           bool has_sink, float sink_logit, int m_thr, int valid_q,
+                                           int q_dim, int head, sycl::half* out_p) {
+  if (valid_q <= 0) return;
+#pragma unroll
+  for (int r = 0; r < kMQ; ++r) {
+    if (r < valid_q) {
+      const float out_scale = compute_sink_out_scale(m_max[r], l_sum[r], has_sink, sink_logit);
+      esimd::simd<sycl::half, kHeadDim> out_h;
+#pragma unroll
+      for (int db = 0; db < kNumDb; ++db) {
+        out_h.template select<8, 1>(db * 8) =
+            esimd::simd<sycl::half, 8>(o_tile[db].template select<8, 1>(r * 8) * out_scale);
+      }
+      const size_t q_off =
+          static_cast<size_t>(m_thr + r) * q_dim + static_cast<size_t>(head) * kHeadDim;
+      esimd::block_store<sycl::half, kHeadDim>(out_p + q_off, out_h, esimd_lsc::kStoreStream64);
+    }
+  }
+}
+
+// Construct canonical `FusedQknormRopeKvwriteParams` for head_dim=128 or 256.
+template <int kHeadDim>
+inline ::xedeek::FusedQknormRopeKvwriteParams make_kvwrite_params(
+    const sycl::half* qkv, const float* q_norm, const float* k_norm, const float* rope_cos,
+    const float* rope_sin, sycl::half* q_out, int8_t* k_pages, sycl::half* k_scales,
+    int8_t* v_pages, sycl::half* v_scales, const int32_t* page_table, int pos_start_imm,
+    const int32_t* pos_start_dev, int n_heads, int n_kv_heads, float eps, uint32_t kv_flags) {
+  const int total_heads = n_heads + 2 * n_kv_heads;
+  const int q_dim = n_heads * kHeadDim, kv_dim = n_kv_heads * kHeadDim;
+  return ::xedeek::FusedQknormRopeKvwriteParams{
+      qkv,         q_norm,        k_norm,
+      rope_cos,    rope_sin,      q_out,
+      page_table,  k_pages,       k_scales,
+      v_pages,     v_scales,      pos_start_dev,
+      total_heads, pos_start_imm, q_dim + 2 * kv_dim,
+      n_heads,     q_dim,         n_kv_heads,
+      kv_dim,      eps,           kv_flags,
+      0u,
+  };
+}
+
+// Accumulate one QSA indexer key token (load -> optional RMSNorm -> scaled cache accumulate).
+template <typename LoadProps, typename StoreProps>
+ESIMD_INLINE void qsa_indexer_load_norm_accum_k(const sycl::half* src, int pos, int compress,
+                                                float inv_compress, bool has_norm,
+                                                const esimd::simd<float, 64>& kn0,
+                                                const esimd::simd<float, 64>& kn1, float eps,
+                                                float* k_idx_cache, float* k_idx_causal_out, int t,
+                                                LoadProps load_props, StoreProps store_props) {
+  esimd::simd<float, 64> k0 = esimd::block_load<sycl::half, 64>(src + 0, load_props);
+  esimd::simd<float, 64> k1 = esimd::block_load<sycl::half, 64>(src + 64, load_props);
+  if (has_norm) {
+    const float inv_rms = esimd::rsqrt(
+        esimd::reduce<float>(k0 * k0 + k1 * k1, std::plus<>{}) * (1.0f / 128.0f) + eps);
+    k0 = k0 * inv_rms * kn0;
+    k1 = k1 * inv_rms * kn1;
+  }
+  const int bid = pos / compress;
+  const int slot = pos % compress;
+  k0 *= inv_compress;
+  k1 *= inv_compress;
+  float* dst = k_idx_cache + static_cast<size_t>(bid) * 128u;
+  if (slot != 0) {
+    k0 += esimd::block_load<float, 64>(dst + 0, load_props);
+    k1 += esimd::block_load<float, 64>(dst + 64, load_props);
+  }
+  esimd::block_store<float, 64>(dst + 0, k0, store_props);
+  esimd::block_store<float, 64>(dst + 64, k1, store_props);
+  if (k_idx_causal_out != nullptr) {
+    float* cdst = k_idx_causal_out + static_cast<size_t>(t) * 128u;
+    esimd::block_store<float, 64>(cdst + 0, k0, store_props);
+    esimd::block_store<float, 64>(cdst + 64, k1, store_props);
+  }
+}
+
+// Combined WG state for XMX DPAS FlashPrefill (reduces local setup boilerplate).
+template <int kMQ, int kNumDb>
+struct PrefillWgState {
+  int lid, head, kvh, wg_m0, wg_max_kv, m_thr, valid_q;
+  int k_nb, v_ks, v_p;
+  float m_max[kMQ], l_sum[kMQ];
+  esimd::simd<float, kMQ * 8> o_tile[kNumDb];
+  esimd::simd<uint32_t, 8> p_offs;
+};
+
+template <int kHeadDim, int kBM, int kMQ, int kNumDb, uint32_t kSlmBytes, typename Params>
+ESIMD_INLINE PrefillWgState<kMQ, kNumDb> prefill_init_wg(sycl::nd_item<1> item, const Params& prm) {
+  esimd::slm_init<kSlmBytes>();
+  PrefillWgState<kMQ, kNumDb> st;
+  const int wg = static_cast<int>(item.get_group(0));
+  st.lid = static_cast<int>(item.get_local_id(0));
+  prefill_wg_bounds(wg, st.lid, prm.q_wg_tiles, prm.gqa_ratio, prm.m, prm.pos_start, kBM, kMQ,
+                    st.head, st.kvh, st.wg_m0, st.wg_max_kv, st.m_thr, st.valid_q);
+  const uint32_t q_thr_base = static_cast<uint32_t>(st.lid * (kHeadDim / 16)) * 128u;
+  prefill_stage_q_slm<kHeadDim, kMQ>(static_cast<const sycl::half*>(prm.q_rot), st.m_thr,
+                                     st.valid_q, prm.q_dim, st.head, q_thr_base);
+#pragma unroll
+  for (int r = 0; r < kMQ; ++r) {
+    st.m_max[r] = -1e30f;
+    st.l_sum[r] = 0.0f;
+  }
+#pragma unroll
+  for (int db = 0; db < kNumDb; ++db) st.o_tile[db] = 0.0f;
+  st.k_nb = st.lid >> 2;
+  st.v_ks = st.lid >> 3;
+  st.v_p = st.lid & 7;
+  st.p_offs = esimd::simd<uint32_t, 8>(static_cast<uint32_t>(st.lid & 3) * 8u, 32u);
+  return st;
+}
+
+// Compute paged KV slot range and base token offset for page `p_idx`.
+ESIMD_INLINE size_t paged_kv_page_bounds(const int32_t* page_table, int p_idx, int kv_begin,
+                                         int kv_end, int page_tokens, int n_kv_heads, int kvh,
+                                         int& slot_begin, int& slot_end) {
+  const int page_id = page_table[p_idx];
+  const int page_tok0 = p_idx * page_tokens;
+  slot_begin = (kv_begin > page_tok0) ? (kv_begin - page_tok0) : 0;
+  slot_end = (kv_end < page_tok0 + page_tokens) ? (kv_end - page_tok0) : page_tokens;
+  return (static_cast<size_t>(page_id) * n_kv_heads + kvh) * page_tokens;
+}
+
+// Shared GDN a/b FP16 projection dot loop + SLM scalar reduction stores (used by fused & standalone).
+template <int M_TILE, int kVec, int kSlmStride, typename WProps, typename AProps>
+ESIMD_INLINE void gdn_ab_proj_dot_slm(const sycl::half* wa_row, const sycl::half* wb_row,
+                                      const sycl::half* x, size_t h_sz, int active_m, int c_begin,
+                                      int c_end, int c_step, int tid, WProps w_props,
+                                      AProps a_props) {
+  esimd::simd<float, kVec> acc_a[M_TILE];
+  esimd::simd<float, kVec> acc_b[M_TILE];
+#pragma unroll
+  for (int t = 0; t < M_TILE; ++t) {
+    acc_a[t] = 0.0f;
+    acc_b[t] = 0.0f;
+  }
+  int c = c_begin;
+  if constexpr (kVec == 32) {
+    if (c_step == 32) {
+      for (; c + 64 <= c_end; c += 64) {
+        esimd::simd<sycl::half, 64> wah = esimd::block_load<sycl::half, 64>(wa_row + c, w_props);
+        esimd::simd<sycl::half, 64> wbh = esimd::block_load<sycl::half, 64>(wb_row + c, w_props);
+        const esimd::simd<float, 32> a0 = wah.select<32, 1>(0), a1 = wah.select<32, 1>(32);
+        const esimd::simd<float, 32> b0 = wbh.select<32, 1>(0), b1 = wbh.select<32, 1>(32);
+#pragma unroll
+        for (int t = 0; t < M_TILE; ++t) {
+          const int row = (t < active_m) ? t : 0;
+          esimd::simd<sycl::half, 64> xh = esimd::block_load<sycl::half, 64>(
+              x + static_cast<size_t>(row) * h_sz + static_cast<size_t>(c), a_props);
+          const esimd::simd<float, 32> x0 = xh.select<32, 1>(0), x1 = xh.select<32, 1>(32);
+          acc_a[t] += x0 * a0 + x1 * a1;
+          acc_b[t] += x0 * b0 + x1 * b1;
+        }
+      }
+    }
+  }
+  for (; c < c_end; c += c_step) {
+    const esimd::simd<float, kVec> av = esimd::block_load<sycl::half, kVec>(wa_row + c, w_props);
+    const esimd::simd<float, kVec> bv = esimd::block_load<sycl::half, kVec>(wb_row + c, w_props);
+#pragma unroll
+    for (int t = 0; t < M_TILE; ++t) {
+      const int row = (t < active_m) ? t : 0;
+      const esimd::simd<float, kVec> xv = esimd::block_load<sycl::half, kVec>(
+          x + static_cast<size_t>(row) * h_sz + static_cast<size_t>(c), a_props);
+      acc_a[t] += xv * av;
+      acc_b[t] += xv * bv;
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < M_TILE; ++t) {
+    esimd::slm_scalar_store<float>(static_cast<uint32_t>(t * kSlmStride + tid) * 4u,
+                                   esimd::reduce<float>(acc_a[t], std::plus<>{}));
+    esimd::slm_scalar_store<float>(static_cast<uint32_t>((M_TILE + t) * kSlmStride + tid) * 4u,
+                                   esimd::reduce<float>(acc_b[t], std::plus<>{}));
+  }
 }
 
 }  // namespace xedeek::kernels::attn_detail

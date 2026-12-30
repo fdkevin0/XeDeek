@@ -253,8 +253,7 @@ sycl::event launch_gpu_topk64_logits_impl(sycl::queue& q, const LogitT* d_logits
   constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 
   return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), kThreads),
-                        sycl::range<2>(1, kThreads)),
+      esimd_lsc::nd_range_2d(static_cast<size_t>(m), kThreads, 1u, kThreads),
       [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int row = static_cast<int>(item.get_group(0));
@@ -525,33 +524,33 @@ sycl::event launch_dflash2_rmsnorm_f32_to_f16_fast(sycl::queue& q, const float* 
       x_f32, weight, out_f16, hidden, hidden / 64, 1.0f / static_cast<float>(hidden), eps,
   };
 
-  return q.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), kThreadsPerRow),
-                                          sycl::range<2>(1, kThreadsPerRow)),
-                        [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-                          esimd::slm_init<kSlmBytes>();
-                          const int row = static_cast<int>(item.get_group(0));
-                          const int lid = static_cast<int>(item.get_local_id(1));
-                          const float* x_row = p.x_f32 + static_cast<size_t>(row) * p.hidden;
-                          sycl::half* o_row = static_cast<sycl::half*>(p.out_f16) +
-                                              static_cast<size_t>(row) * p.hidden;
-                          constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached32;
-                          esimd::simd<float, 64> xf0 = 0.0f, wf0 = 0.0f, xf1 = 0.0f, wf1 = 0.0f;
-                          const bool has0 = (lid < p.chunks);
-                          const bool has1 = (kMaxChunks == 2) && (lid + kThreadsPerRow < p.chunks);
-                          if (has0) {
-                            xf0 = esimd::block_load<float, 64>(x_row + lid * 64, kLoadProps);
-                            wf0 = esimd::block_load<float, 64>(p.weight + lid * 64, kLoadProps);
-                          }
-                          if constexpr (kMaxChunks == 2) {
-                            if (has1) {
-                              const int c1 = lid + kThreadsPerRow;
-                              xf1 = esimd::block_load<float, 64>(x_row + c1 * 64, kLoadProps);
-                              wf1 = esimd::block_load<float, 64>(p.weight + c1 * 64, kLoadProps);
-                            }
-                          }
-                          dflash2_rmsnorm_slm_store<kThreadsPerRow, kMaxChunks>(
-                              xf0, wf0, xf1, wf1, has0, has1, lid, p.inv_hidden, p.eps, o_row);
-                        });
+  return q.parallel_for(
+      esimd_lsc::nd_range_2d(static_cast<size_t>(m), kThreadsPerRow, 1u, kThreadsPerRow),
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int row = static_cast<int>(item.get_group(0));
+        const int lid = static_cast<int>(item.get_local_id(1));
+        const float* x_row = p.x_f32 + static_cast<size_t>(row) * p.hidden;
+        sycl::half* o_row =
+            static_cast<sycl::half*>(p.out_f16) + static_cast<size_t>(row) * p.hidden;
+        constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached32;
+        esimd::simd<float, 64> xf0 = 0.0f, wf0 = 0.0f, xf1 = 0.0f, wf1 = 0.0f;
+        const bool has0 = (lid < p.chunks);
+        const bool has1 = (kMaxChunks == 2) && (lid + kThreadsPerRow < p.chunks);
+        if (has0) {
+          xf0 = esimd::block_load<float, 64>(x_row + lid * 64, kLoadProps);
+          wf0 = esimd::block_load<float, 64>(p.weight + lid * 64, kLoadProps);
+        }
+        if constexpr (kMaxChunks == 2) {
+          if (has1) {
+            const int c1 = lid + kThreadsPerRow;
+            xf1 = esimd::block_load<float, 64>(x_row + c1 * 64, kLoadProps);
+            wf1 = esimd::block_load<float, 64>(p.weight + c1 * 64, kLoadProps);
+          }
+        }
+        dflash2_rmsnorm_slm_store<kThreadsPerRow, kMaxChunks>(xf0, wf0, xf1, wf1, has0, has1, lid,
+                                                              p.inv_hidden, p.eps, o_row);
+      });
 }
 
 // Unified device body for `fused_rmsnorm_conv_prep` (kInlineRms=true) and
@@ -564,7 +563,8 @@ ESIMD_INLINE void dflash2_conv_prep_body(sycl::nd_item<1> item, int ng_tiles, in
                                          const sycl::half* conv_proj_s, int num_groups,
                                          sycl::half* out_delta_kernels, const sycl::half* conv_base,
                                          bool write_norm, sycl::half* out_norm_f16,
-                                         sycl::half* out_conv_f16) {
+                                         sycl::half* out_conv_f16, int block_size) {
+  const int active_m = (M_TILE == 1) ? 1 : block_size;
   constexpr int kG = kDFlash2ConvGroupSize;
   constexpr int kTileN = W4A16G128Spec::kTileN;
   constexpr int kGroup = W4A16G128Spec::kGroupSize;
@@ -598,14 +598,15 @@ ESIMD_INLINE void dflash2_conv_prep_body(sycl::nd_item<1> item, int ng_tiles, in
     for (int ch = lid; ch < 64; ch += kLocal) {
 #pragma unroll
       for (int r = 0; r < M_TILE; ++r) {
+        const int rr = (r < active_m) ? r : 0;
         float sq = 0.0f;
         if (ch < chunks64) {
           auto rf = esimd::block_load<float, 64>(
-              residual_f32 + static_cast<size_t>(r) * h_sz + ch * 64, kActProps);
+              residual_f32 + static_cast<size_t>(rr) * h_sz + ch * 64, kActProps);
           esimd::simd<float, 64> sq_vec = rf * rf;
           for (int extra = ch + 64; extra < chunks64; extra += 64) {
             const auto rf2 = esimd::block_load<float, 64>(
-                residual_f32 + static_cast<size_t>(r) * h_sz + extra * 64, kActProps);
+                residual_f32 + static_cast<size_t>(rr) * h_sz + extra * 64, kActProps);
             sq_vec += rf2 * rf2;
           }
           sq = esimd::reduce<float>(sq_vec, std::plus<>{});
@@ -689,14 +690,15 @@ ESIMD_INLINE void dflash2_conv_prep_body(sycl::nd_item<1> item, int ng_tiles, in
           esimd::simd<sycl::half, M_TILE * 16> A0, A1;
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
+            const int rr = (r < active_m) ? r : 0;
             esimd::simd<sycl::half, 32> xh;
             if constexpr (kInlineRms) {
               const auto rf = esimd::block_load<float, 32>(
-                  residual_f32 + static_cast<size_t>(r) * h_sz + k_off, kActProps);
+                  residual_f32 + static_cast<size_t>(rr) * h_sz + k_off, kActProps);
               xh = (rf * inv_r[r]) * nw;
             } else {
-              xh = esimd::block_load<sycl::half, 32>(norm_x + static_cast<size_t>(r) * h_sz + k_off,
-                                                     kActProps);
+              xh = esimd::block_load<sycl::half, 32>(
+                  norm_x + static_cast<size_t>(rr) * h_sz + k_off, kActProps);
             }
             A0.template select<16, 1>(r * 16) = xh.template select<16, 1>(0);
             A1.template select<16, 1>(r * 16) = xh.template select<16, 1>(16);
@@ -711,13 +713,7 @@ ESIMD_INLINE void dflash2_conv_prep_body(sycl::nd_item<1> item, int ng_tiles, in
         }
         auto sh = esimd::block_load<sycl::half, 16>(
             conv_proj_s + tile_s_base + static_cast<size_t>(kg) * kTileN, kActProps);
-        const esimd::simd<float, 8> s0 = sh.select<8, 1>(0);
-        const esimd::simd<float, 8> s1 = sh.select<8, 1>(8);
-#pragma unroll
-        for (int r = 0; r < M_TILE; ++r) {
-          acc0.template select<8, 1>(r * 8) += grp0.template select<8, 1>(r * 8) * s0;
-          acc1.template select<8, 1>(r * 8) += grp1.template select<8, 1>(r * 8) * s1;
-        }
+        esimd_quant::dpas_scale_accum<M_TILE>(acc0, acc1, grp0, grp1, sh);
       }
     }
 #pragma unroll
@@ -730,7 +726,7 @@ ESIMD_INLINE void dflash2_conv_prep_body(sycl::nd_item<1> item, int ng_tiles, in
   }
   esimd::barrier();
 
-  if (active_split && s < M_TILE) {
+  if (active_split && s < active_m) {
     const int r = s;
     const uint32_t tap_slm_base = static_cast<uint32_t>(local_tap * kSplitK) * kThreadSlmBytes +
                                   static_cast<uint32_t>(r) * kRowBytes;
@@ -762,7 +758,7 @@ ESIMD_INLINE void dflash2_conv_prep_body(sycl::nd_item<1> item, int ng_tiles, in
   if constexpr (kInlineRms) nw = esimd::block_load<float, kG>(norm_w + c, kActProps);
 
   esimd::simd<float, kG> x_prev = 0.0f;
-  for (int t = 0; t < M_TILE; ++t) {
+  for (int t = 0; t < active_m; ++t) {
     const size_t row_off = static_cast<size_t>(t) * h_sz + c;
     esimd::simd<float, kG> x_cur;
     if constexpr (kInlineRms) {
@@ -789,8 +785,8 @@ template <int M_TILE>
 sycl::event launch_dflash2_fused_rmsnorm_conv_prep_impl(
     sycl::queue& q, const float* residual_f32, const float* norm_w, const sycl::half* conv_base,
     const uint32_t* conv_proj_w, const sycl::half* conv_proj_s, sycl::half* out_delta_kernels,
-    sycl::half* out_conv_f16, int hidden, float eps, sycl::half* out_norm_f16) {
-  static_assert(M_TILE >= 1 && M_TILE <= 8);
+    sycl::half* out_conv_f16, int hidden, float eps, sycl::half* out_norm_f16, int block_size) {
+  static_assert(M_TILE == 1 || M_TILE == 4 || M_TILE == 8);
   constexpr int kLocal = 32;
   const int num_groups = hidden / kDFlash2ConvGroupSize;
   const int ng_tiles = num_groups / W4A16G128Spec::kTileN;
@@ -812,6 +808,8 @@ sycl::event launch_dflash2_fused_rmsnorm_conv_prep_impl(
       (out_norm_f16 != nullptr) ? 1u : 0u,
       1.0f / static_cast<float>(hidden),
       eps,
+      block_size,
+      0u,
   };
 
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
@@ -824,18 +822,16 @@ sycl::event launch_dflash2_fused_rmsnorm_conv_prep_impl(
                               static_cast<sycl::half*>(p.out_delta_kernels),
                               static_cast<const sycl::half*>(p.conv_base), p.write_norm != 0u,
                               static_cast<sycl::half*>(p.out_norm_f16),
-                              static_cast<sycl::half*>(p.out_conv_f16));
+                              static_cast<sycl::half*>(p.out_conv_f16), p.block_size);
                         });
 }
 
 template <int M_TILE>
-sycl::event launch_dflash2_fused_conv_proj_prep_impl(sycl::queue& q, const sycl::half* norm_x,
-                                                     const sycl::half* conv_base,
-                                                     const uint32_t* conv_proj_w,
-                                                     const sycl::half* conv_proj_s,
-                                                     sycl::half* out_delta_kernels,
-                                                     sycl::half* out_conv_f16, int hidden) {
-  static_assert(M_TILE >= 1 && M_TILE <= 8);
+sycl::event launch_dflash2_fused_conv_proj_prep_impl(
+    sycl::queue& q, const sycl::half* norm_x, const sycl::half* conv_base,
+    const uint32_t* conv_proj_w, const sycl::half* conv_proj_s, sycl::half* out_delta_kernels,
+    sycl::half* out_conv_f16, int hidden, int block_size) {
+  static_assert(M_TILE == 1 || M_TILE == 4 || M_TILE == 8);
   constexpr int kLocal = 32;
   const int num_groups = hidden / kDFlash2ConvGroupSize;
   const int ng_tiles = num_groups / W4A16G128Spec::kTileN;
@@ -845,22 +841,10 @@ sycl::event launch_dflash2_fused_conv_proj_prep_impl(sycl::queue& q, const sycl:
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
                                           sycl::range<1>(kLocal)),
                         [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-                          const int ngt = ng_tiles;
-                          const int hid = hidden;
-                          const int nkg = num_k_groups;
-                          const sycl::half* nx = nullptr;
-                          const uint32_t* cw = nullptr;
-                          if constexpr (M_TILE == 1) {
-                            nx = norm_x;
-                            cw = conv_proj_w;
-                          } else {
-                            cw = conv_proj_w;
-                            nx = norm_x;
-                          }
                           dflash2_conv_prep_body<M_TILE, false>(
-                              item, ngt, hid, 0, nullptr, 0.0f, 0.0f, nkg, nx, cw, nullptr,
-                              conv_proj_s, num_groups, out_delta_kernels, conv_base, false, nullptr,
-                              out_conv_f16);
+                              item, ng_tiles, hidden, 0, nullptr, 0.0f, 0.0f, num_k_groups, norm_x,
+                              conv_proj_w, nullptr, conv_proj_s, num_groups, out_delta_kernels,
+                              conv_base, false, nullptr, out_conv_f16, block_size);
                         });
 }
 
@@ -874,7 +858,6 @@ ESIMD_INLINE esimd::simd<float, 64> load_delta_broadcast64(const sycl::half* del
   return d_vec;
 }
 
-template <bool HAS_CONV>
 ESIMD_INLINE esimd::simd<float, 64> finish_conv_chunk64(const sycl::half* x_in,
                                                         const sycl::half* base_kernel_finish,
                                                         const sycl::half* delta_kernels,
@@ -886,7 +869,7 @@ ESIMD_INLINE esimd::simd<float, 64> finish_conv_chunk64(const sycl::half* x_in,
   const esimd::simd<float, 64> x_cur =
       esimd::block_load<sycl::half, 64>(x_in + row_off, kLoadProps);
   esimd::simd<float, 64> y = x_cur;
-  if constexpr (HAS_CONV) {
+  if (base_kernel_finish != nullptr && delta_kernels != nullptr) {
     const esimd::simd<float, 64> b0 =
         esimd::block_load<sycl::half, 64>(base_kernel_finish + c, kLoadProps);
     const size_t d_row = static_cast<size_t>(t) * (4u * ng_sz) + static_cast<size_t>(ch * 4);
@@ -905,7 +888,7 @@ ESIMD_INLINE esimd::simd<float, 64> finish_conv_chunk64(const sycl::half* x_in,
   return r_new;
 }
 
-template <int kThreadsPerRow, int kMaxChunks, bool HAS_CONV>
+template <int kThreadsPerRow, int kMaxChunks>
 sycl::event launch_dflash2_fused_conv_finish_rmsnorm_fast(
     sycl::queue& q, ::xedeek::Dflash2FusedConvFinishRmsnormParams p) {
   static_assert(kMaxChunks == 1 || kMaxChunks == 2);
@@ -930,15 +913,13 @@ sycl::event launch_dflash2_fused_conv_finish_rmsnorm_fast(
         const bool has1 = (kMaxChunks == 2) && (lid + kThreadsPerRow < p.chunks64);
         esimd::simd<float, 64> rf0 = 0.0f, wf0 = 0.0f, rf1 = 0.0f, wf1 = 0.0f;
         if (has0) {
-          rf0 = finish_conv_chunk64<HAS_CONV>(x_p, base_p, delta_p, p.residual_f32, t, lid, h_sz,
-                                              ng_sz);
+          rf0 = finish_conv_chunk64(x_p, base_p, delta_p, p.residual_f32, t, lid, h_sz, ng_sz);
           if (do_norm) wf0 = esimd::block_load<float, 64>(p.norm_w + lid * 64, kLoadProps);
         }
         if constexpr (kMaxChunks == 2) {
           if (has1) {
             const int c1 = lid + kThreadsPerRow;
-            rf1 = finish_conv_chunk64<HAS_CONV>(x_p, base_p, delta_p, p.residual_f32, t, c1, h_sz,
-                                                ng_sz);
+            rf1 = finish_conv_chunk64(x_p, base_p, delta_p, p.residual_f32, t, c1, h_sz, ng_sz);
             if (do_norm) wf1 = esimd::block_load<float, 64>(p.norm_w + c1 * 64, kLoadProps);
           }
         }
@@ -950,30 +931,21 @@ sycl::event launch_dflash2_fused_conv_finish_rmsnorm_fast(
       });
 }
 
-template <int... Bs>
-void anchor_dflash2_prep(void (**&out)()) {
-  ((*out++ = reinterpret_cast<void (*)()>(&launch_dflash2_fused_rmsnorm_conv_prep_impl<Bs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_dflash2_fused_conv_proj_prep_impl<Bs>)),
-   ...);
-}
-
-template <int T, int C>
-void anchor_dflash2_norm_combo(void (**&out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&launch_dflash2_rmsnorm_f32_to_f16_fast<T, C>);
-  *out++ =
-      reinterpret_cast<void (*)()>(&launch_dflash2_fused_conv_finish_rmsnorm_fast<T, C, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_dflash2_fused_conv_finish_rmsnorm_fast<T, C, true>);
-}
-
 }  // namespace
 
 void anchor_dflash2_kernels(void (**out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&launch_gpu_topk64_logits_impl<sycl::half>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_gpu_topk64_logits_impl<float>);
-  anchor_dflash2_prep<1, 2, 3, 4, 5, 6, 7, 8>(out);
-  anchor_dflash2_norm_combo<32, 1>(out);
-  anchor_dflash2_norm_combo<64, 1>(out);
-  anchor_dflash2_norm_combo<64, 2>(out);
+  anchor_fns(
+      out, &launch_gpu_topk64_logits_impl<sycl::half>, &launch_gpu_topk64_logits_impl<float>,
+      &launch_dflash2_fused_rmsnorm_conv_prep_impl<1>,
+      &launch_dflash2_fused_rmsnorm_conv_prep_impl<4>,
+      &launch_dflash2_fused_rmsnorm_conv_prep_impl<8>, &launch_dflash2_fused_conv_proj_prep_impl<1>,
+      &launch_dflash2_fused_conv_proj_prep_impl<4>, &launch_dflash2_fused_conv_proj_prep_impl<8>,
+      &launch_dflash2_rmsnorm_f32_to_f16_fast<32, 1>,
+      &launch_dflash2_rmsnorm_f32_to_f16_fast<64, 1>,
+      &launch_dflash2_rmsnorm_f32_to_f16_fast<64, 2>,
+      &launch_dflash2_fused_conv_finish_rmsnorm_fast<32, 1>,
+      &launch_dflash2_fused_conv_finish_rmsnorm_fast<64, 1>,
+      &launch_dflash2_fused_conv_finish_rmsnorm_fast<64, 2>);
 }
 
 sycl::event launch_dflash2_topk_candidates(sycl::queue& q, const float* logits, float* out_vals,

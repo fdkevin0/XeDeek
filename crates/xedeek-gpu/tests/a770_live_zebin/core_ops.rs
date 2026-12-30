@@ -506,13 +506,11 @@ fn check_fused_qknorm_rope_kvwrite_case(
         pos_start_dev = if use_dev_pos { d_pos } else { 0 }, total_heads = total_heads,
         pos_start_imm = if use_dev_pos { 0 } else { POS_START as i32 }, qkv_dim = QKV_DIM as i32,
         n_heads = NH as i32, q_dim = Q_DIM as i32, n_kv_heads = NKV as i32, kv_dim = KV_DIM as i32,
-        eps = if has_qk_norm { EPS } else { 0.0 });
+        eps = if has_qk_norm { EPS } else { 0.0 },
+        flags = kv_quant.index() as u32, pad = 0);
     let kernel = g
         .catalog
-        .hot_kernel(HotKernel::FusedQknormRopeKvwrite {
-            has_qk_norm,
-            kv_idx: kv_quant.index(),
-        })
+        .hot_kernel(HotKernel::FusedQknormRopeKvwrite)
         .unwrap();
     let args = LaunchArgs::new().pod_bytes(&params.to_le_bytes());
     g.rt.compute()

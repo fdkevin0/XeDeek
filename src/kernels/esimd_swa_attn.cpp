@@ -45,12 +45,11 @@ ESIMD_INLINE esimd::simd<float, kN> clamp_vec(esimd::simd<float, kN> x, float cl
   return esimd::min(esimd::max(x, -clip), clip);
 }
 
-template <bool kProjectedRel>
 SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float eval_rel_bias(
-    int dist, int head, int d_rel, int swa_window, int num_buckets, float rel_scale, float rel_clip,
-    const sycl::half* r_in, const sycl::half* rel_logits_proj) {
+    bool projected_rel, int dist, int head, int d_rel, int swa_window, int num_buckets,
+    float rel_scale, float rel_clip, const sycl::half* r_in, const sycl::half* rel_logits_proj) {
   if (rel_logits_proj == nullptr) return 0.0f;
-  if constexpr (kProjectedRel) {
+  if (projected_rel) {
     if (dist < 0 || dist >= swa_window) return 0.0f;
     const sycl::half* r_row = r_in + static_cast<size_t>(head) * d_rel;
     float acc = 0.0f;
@@ -59,15 +58,14 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float eval_rel_bias(
              static_cast<float>(rel_logits_proj[static_cast<size_t>(k) * swa_window + dist]);
     }
     return clamp_scalar(acc * rel_scale, rel_clip);
-  } else {
-    if (num_buckets <= 0) return 0.0f;
-    int b = dist;
-    if (b < 0) b = 0;
-    if (b >= num_buckets) b = num_buckets - 1;
-    const float raw =
-        static_cast<float>(rel_logits_proj[static_cast<size_t>(head) * num_buckets + b]);
-    return clamp_scalar(raw * rel_scale, rel_clip);
   }
+  if (num_buckets <= 0) return 0.0f;
+  int b = dist;
+  if (b < 0) b = 0;
+  if (b >= num_buckets) b = num_buckets - 1;
+  const float raw =
+      static_cast<float>(rel_logits_proj[static_cast<size_t>(head) * num_buckets + b]);
+  return clamp_scalar(raw * rel_scale, rel_clip);
 }
 
 SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float compute_log_attn_scale(
@@ -80,19 +78,17 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float compute_log_attn
   return inv_sqrt_d * log_mult;
 }
 
-template <int SPLIT_KV, bool kProjectedRel, bool kIsQ8, typename KvT>
+template <int SPLIT_KV, bool kIsQ8, typename KvT>
 SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core(
     int head, int s, int kvh, int pos, int win_len, int start_t, float attn_scale, bool is_local,
     const sycl::half* q_tok, const sycl::half* q_clip_scale, float qk_clip,
     const sycl::half* rel_clip_scale, const sycl::half* rel_logits_proj, int d_rel,
-    const sycl::half* r_tok_p, int max_kv_slots, int rel_ext, float rel_clip_p, int num_buckets_p,
-    int num_buckets_np, float rel_clip_np, const sycl::half* r_tok_np, size_t slot_stride,
-    size_t scale_slot_stride, const KvT* k_cache, const KvT* v_cache, const float* k_scales,
-    const float* v_scales, sycl::half* dst, const sycl::half* sinks_tok,
+    const sycl::half* r_tok, int max_kv_slots, int rel_ext, float rel_clip, int num_buckets,
+    size_t slot_stride, size_t scale_slot_stride, const KvT* k_cache, const KvT* v_cache,
+    const float* k_scales, const float* v_scales, sycl::half* dst, const sycl::half* sinks_tok,
     const sycl::half* gate_tok) {
-  const sycl::half* r_tok = kProjectedRel ? r_tok_p : r_tok_np;
-  const float rel_clip = kProjectedRel ? rel_clip_p : rel_clip_np;
-  const int num_buckets = kProjectedRel ? num_buckets_p : num_buckets_np;
+  const bool projected_rel =
+      (r_tok != nullptr && rel_logits_proj != nullptr && d_rel > 0 && rel_ext > 0);
   constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
   constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream32;
 
@@ -120,17 +116,14 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core
       (rel_clip_scale != nullptr) ? static_cast<float>(rel_clip_scale[head]) : 1.0f;
 
   esimd::simd<float, 16> r_scaled = 0.0f;
-  const bool fast_proj16 =
-      kProjectedRel && (rel_logits_proj != nullptr) && (d_rel > 0) && (d_rel <= 16);
-  if constexpr (kProjectedRel) {
-    if (fast_proj16) {
-      const sycl::half* r_row = r_tok + static_cast<size_t>(head) * d_rel;
-      if (d_rel == 16) {
-        r_scaled = esimd::simd<float, 16>(esimd::block_load<sycl::half, 16>(r_row)) * rel_scale;
-      } else {
-        for (int k = 0; k < d_rel; ++k) {
-          r_scaled[k] = static_cast<float>(r_row[k]) * rel_scale;
-        }
+  const bool fast_proj16 = projected_rel && (d_rel <= 16);
+  if (fast_proj16) {
+    const sycl::half* r_row = r_tok + static_cast<size_t>(head) * d_rel;
+    if (d_rel == 16) {
+      r_scaled = esimd::simd<float, 16>(esimd::block_load<sycl::half, 16>(r_row)) * rel_scale;
+    } else {
+      for (int k = 0; k < d_rel; ++k) {
+        r_scaled[k] = static_cast<float>(r_row[k]) * rel_scale;
       }
     }
   }
@@ -157,51 +150,49 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core
     int rb_blk_dist = -1;
 
     auto get_rel_bias = [&](int cur_t) SYCL_ESIMD_FUNCTION -> float {
-      if constexpr (kProjectedRel) {
-        if (fast_proj16) {
-          const int dist = pos - cur_t;
-          if (dist < 0 || dist >= rel_ext) return 0.0f;
-          const int dist_blk = dist & ~15;
-          if (dist_blk + 16 <= rel_ext && (rel_ext & 15) == 0) {
-            if (dist_blk != rb_blk_dist) {
-              esimd::simd<float, 16> acc = 0.0f;
-              if (d_rel == 16) {
+      if (fast_proj16) {
+        const int dist = pos - cur_t;
+        if (dist < 0 || dist >= rel_ext) return 0.0f;
+        const int dist_blk = dist & ~15;
+        if (dist_blk + 16 <= rel_ext && (rel_ext & 15) == 0) {
+          if (dist_blk != rb_blk_dist) {
+            esimd::simd<float, 16> acc = 0.0f;
+            if (d_rel == 16) {
 #pragma unroll
-                for (int k = 0; k < 16; k += 4) {
-                  esimd::simd<sycl::half, 16> pv[4];
+              for (int k = 0; k < 16; k += 4) {
+                esimd::simd<sycl::half, 16> pv[4];
 #pragma unroll
-                  for (int j = 0; j < 4; ++j) {
-                    pv[j] = esimd::block_load<sycl::half, 16>(
-                        rel_logits_proj + static_cast<size_t>(k + j) * rel_ext + dist_blk,
-                        kRelLoadProps);
-                  }
-#pragma unroll
-                  for (int j = 0; j < 4; ++j) {
-                    acc += static_cast<float>(r_scaled[k + j]) * esimd::simd<float, 16>(pv[j]);
-                  }
+                for (int j = 0; j < 4; ++j) {
+                  pv[j] = esimd::block_load<sycl::half, 16>(
+                      rel_logits_proj + static_cast<size_t>(k + j) * rel_ext + dist_blk,
+                      kRelLoadProps);
                 }
-              } else {
-                for (int k = 0; k < d_rel; ++k) {
-                  const esimd::simd<float, 16> pv = esimd::block_load<sycl::half, 16>(
-                      rel_logits_proj + static_cast<size_t>(k) * rel_ext + dist_blk, kRelLoadProps);
-                  acc += static_cast<float>(r_scaled[k]) * pv;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                  acc += static_cast<float>(r_scaled[k + j]) * esimd::simd<float, 16>(pv[j]);
                 }
               }
-              rb_blk = clamp_vec(acc, rel_clip);
-              rb_blk_dist = dist_blk;
+            } else {
+              for (int k = 0; k < d_rel; ++k) {
+                const esimd::simd<float, 16> pv = esimd::block_load<sycl::half, 16>(
+                    rel_logits_proj + static_cast<size_t>(k) * rel_ext + dist_blk, kRelLoadProps);
+                acc += static_cast<float>(r_scaled[k]) * pv;
+              }
             }
-            return rb_blk[dist & 15];
+            rb_blk = clamp_vec(acc, rel_clip);
+            rb_blk_dist = dist_blk;
           }
-          float acc = 0.0f;
-          for (int k = 0; k < d_rel; ++k) {
-            acc += static_cast<float>(r_scaled[k]) *
-                   static_cast<float>(rel_logits_proj[static_cast<size_t>(k) * rel_ext + dist]);
-          }
-          return clamp_scalar(acc, rel_clip);
+          return rb_blk[dist & 15];
         }
+        float acc = 0.0f;
+        for (int k = 0; k < d_rel; ++k) {
+          acc += static_cast<float>(r_scaled[k]) *
+                 static_cast<float>(rel_logits_proj[static_cast<size_t>(k) * rel_ext + dist]);
+        }
+        return clamp_scalar(acc, rel_clip);
       }
-      return eval_rel_bias<kProjectedRel>(pos - cur_t, head, d_rel, rel_ext, num_buckets, rel_scale,
-                                          rel_clip, r_tok, rel_logits_proj);
+      return eval_rel_bias(projected_rel, pos - cur_t, head, d_rel, rel_ext, num_buckets, rel_scale,
+                           rel_clip, r_tok, rel_logits_proj);
     };
 
     auto dot_qk = [&](auto& kv, float ks) SYCL_ESIMD_FUNCTION -> float {
@@ -365,37 +356,26 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core
   }
 }
 
-#define XEDEEK_INKLING_ATTN_CALL(IS_Q8, Q_T, R_T, S_ST, K_SC, V_SC, DST, SNK, GT)                  \
-  using KvT = std::conditional_t<IS_Q8, int8_t, sycl::half>;                                       \
-  if constexpr (kProjectedRel) {                                                                   \
-    inkling_attn_core<SPLIT_KV, true, IS_Q8>(                                                      \
-        head, s, kvh, pos, win_len, start_t, attn_scale, is_local, Q_T,                            \
-        static_cast<const sycl::half*>(kp.q_clip_scale), kp.qk_clip,                               \
-        static_cast<const sycl::half*>(kp.rel_clip_scale),                                         \
-        static_cast<const sycl::half*>(kp.rel_logits_proj), kp.d_rel, R_T, kp.max_kv_slots,        \
-        kp.rel_ext, kp.rel_clip, kp.num_buckets, 0, 0.0f, nullptr, kp.slot_stride, S_ST,           \
-        static_cast<const KvT*>(kp.k_cache), static_cast<const KvT*>(kp.v_cache), K_SC, V_SC, DST, \
-        SNK, GT);                                                                                  \
-  } else {                                                                                         \
-    inkling_attn_core<SPLIT_KV, false, IS_Q8>(                                                     \
-        head, s, kvh, pos, win_len, start_t, attn_scale, is_local, Q_T,                            \
-        static_cast<const sycl::half*>(kp.q_clip_scale), kp.qk_clip,                               \
-        static_cast<const sycl::half*>(kp.rel_clip_scale),                                         \
-        static_cast<const sycl::half*>(kp.rel_logits_proj), kp.d_rel, nullptr, kp.max_kv_slots,    \
-        kp.rel_ext, 0.0f, 0, kp.num_buckets, kp.rel_clip, R_T, kp.slot_stride, S_ST,               \
-        static_cast<const KvT*>(kp.k_cache), static_cast<const KvT*>(kp.v_cache), K_SC, V_SC, DST, \
-        SNK, GT);                                                                                  \
-  }
+#define XEDEEK_INKLING_ATTN_CALL(IS_Q8, Q_T, R_T, S_ST, K_SC, V_SC, DST, SNK, GT)                \
+  using KvT = std::conditional_t<IS_Q8, int8_t, sycl::half>;                                     \
+  inkling_attn_core<SPLIT_KV, IS_Q8>(                                                            \
+      head, s, kvh, pos, win_len, start_t, attn_scale, is_local, Q_T,                            \
+      static_cast<const sycl::half*>(kp.q_clip_scale), kp.qk_clip,                               \
+      static_cast<const sycl::half*>(kp.rel_clip_scale),                                         \
+      static_cast<const sycl::half*>(kp.rel_logits_proj), kp.d_rel, R_T, kp.max_kv_slots,        \
+      kp.rel_ext, kp.rel_clip, kp.num_buckets, kp.slot_stride, S_ST,                             \
+      static_cast<const KvT*>(kp.k_cache), static_cast<const KvT*>(kp.v_cache), K_SC, V_SC, DST, \
+      SNK, GT);
 
 #define XEDEEK_INKLING_DECODE_IMPL(FN_NAME, IS_Q8, KV_ARGS, S_ST_EXPR, K_SC_EXPR, V_SC_EXPR) \
-  template <int SPLIT_KV, bool kProjectedRel>                                                \
+  template <int SPLIT_KV>                                                                    \
   sycl::event FN_NAME(sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in,        \
                       const sycl::half* gate_in, KV_ARGS, const sycl::half* q_clip_scale,    \
                       const sycl::half* rel_logits_proj, const sycl::half* rel_clip_scale,   \
                       const sycl::half* sinks, sycl::half* out, const InklingAttnParams& p,  \
                       int win_len_imm, int start_t_imm, float attn_scale_imm,                \
                       const int32_t* pos_dev, float inv_sqrt_d, float inv_log_floor) {       \
-    static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16);        \
+    static_assert(SPLIT_KV == 1 || SPLIT_KV == 16);                                          \
     constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;        \
     const int gqa_ratio = p.num_heads / p.num_kv_heads;                                      \
     const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : p.swa_window;                    \
@@ -465,14 +445,14 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core
   }
 
 #define XEDEEK_INKLING_VERIFY_IMPL(FN_NAME, IS_Q8, KV_ARGS, S_ST_EXPR, K_SC_EXPR, V_SC_EXPR)       \
-  template <int SPLIT_KV, bool kProjectedRel>                                                      \
+  template <int SPLIT_KV>                                                                          \
   sycl::event FN_NAME(sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in,              \
                       const sycl::half* gate_in, KV_ARGS, const sycl::half* q_clip_scale,          \
                       const sycl::half* rel_logits_proj, const sycl::half* rel_clip_scale,         \
                       const sycl::half* sinks, sycl::half* out, const InklingAttnParams& p, int m, \
                       int q_stride, int r_stride, int gate_stride, int sinks_stride,               \
                       float inv_sqrt_d, float inv_log_floor) {                                     \
-    static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16);              \
+    static_assert(SPLIT_KV == 1 || SPLIT_KV == 16);                                                \
     constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;              \
     const int gqa_ratio = p.num_heads / p.num_kv_heads;                                            \
     const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : p.swa_window;                          \
@@ -574,21 +554,13 @@ XEDEEK_INKLING_VERIFY_IMPL(launch_inkling_attn_verify_q8_impl, true, XEDEEK_KV_Q
 #undef XEDEEK_INKLING_DECODE_IMPL
 #undef XEDEEK_INKLING_ATTN_CALL
 
-template <int SK, bool PROJ>
-void anchor_swa_combo(void (**&out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_decode_impl<SK, PROJ>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_verify_impl<SK, PROJ>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_decode_q8_impl<SK, PROJ>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_verify_q8_impl<SK, PROJ>);
-}
-
-template <int... SKs>
-void anchor_swa_all(void (**&out)()) {
-  ((anchor_swa_combo<SKs, false>(out), anchor_swa_combo<SKs, true>(out)), ...);
-}
-
 }  // namespace
 
-void anchor_swa_attn_kernels(void (**out)()) { anchor_swa_all<1, 4, 8, 16>(out); }
+void anchor_swa_attn_kernels(void (**out)()) {
+  anchor_fns(out, &launch_inkling_attn_decode_impl<1>, &launch_inkling_attn_verify_impl<1>,
+             &launch_inkling_attn_decode_q8_impl<1>, &launch_inkling_attn_verify_q8_impl<1>,
+             &launch_inkling_attn_decode_impl<16>, &launch_inkling_attn_verify_impl<16>,
+             &launch_inkling_attn_decode_q8_impl<16>, &launch_inkling_attn_verify_q8_impl<16>);
+}
 
 }  // namespace xedeek

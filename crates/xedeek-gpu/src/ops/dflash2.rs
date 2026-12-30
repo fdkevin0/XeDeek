@@ -139,11 +139,12 @@ impl Dflash2Kernels<'_> {
         let act = bytes_2d_i32(p.block_size, p.hidden, 2);
         dispatch_kernel!(
             self.0, sink,
-            hot: HotKernel::Dflash2FusedConvProjPrep { b_idx: (p.block_size - 1) as usize },
+            hot: HotKernel::Dflash2FusedConvProjPrep { m_tier: HotKernel::m_tier_148(p.block_size) },
             1d(32, 3 * ng_tiles),
             [i32: ng_tiles, i32: p.hidden, i32: p.hidden / 128, r_ptr: p.conv_proj_w,
              r_ptr: (p.norm_x, act), r_ptr: p.conv_proj_s, i32: num_groups,
-             w_ptr: p.out_delta_kernels, r_ptr: p.conv_base, w_ptr: (p.out_conv_f16, act)]
+             w_ptr: p.out_delta_kernels, r_ptr: p.conv_base, w_ptr: (p.out_conv_f16, act),
+             i32: p.block_size]
         )
     }
 
@@ -205,8 +206,10 @@ impl Dflash2Kernels<'_> {
         params.num_groups = num_groups;
         params.write_norm = u32::from(p.out_norm_f16 != 0);
         params.inv_hidden = 1.0 / (p.hidden as f32);
+        params.block_size = block_size;
+        params.pad = 0;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::Dflash2FusedRmsnormConvPrep { b_idx: (block_size - 1) as usize },
+            self.0, sink, hot: HotKernel::Dflash2FusedRmsnormConvPrep { m_tier: HotKernel::m_tier_148(block_size) },
             1d(32, 3 * ng_tiles), &params
         )
     }
@@ -281,7 +284,7 @@ impl Dflash2Kernels<'_> {
         params.norm_rows = eff_norm_rows;
         params.inv_hidden = 1.0 / (p.hidden as f32);
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::Dflash2FusedConvFinishRmsnorm { idx, has_conv },
+            self.0, sink, hot: HotKernel::Dflash2FusedConvFinishRmsnorm { idx },
             2d((threads, 1), (1, p.block_size as u32)), &params
         )
     }

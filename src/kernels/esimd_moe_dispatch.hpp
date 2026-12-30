@@ -11,7 +11,7 @@ namespace xedeek::kernels::moe_detail {
 // Unified MoE Device Kernel Bodies (shared across W4A16, W3A16, NVFP4, MXFP4)
 // ---------------------------------------------------------------------------
 
-template <typename Trait, int SPLIT_K, bool SOFTCAP,
+template <typename Trait, int SPLIT_K,
           int kWgTiles = (SPLIT_K <= 2) ? (32 / SPLIT_K) : (16 / SPLIT_K)>
 XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_kernel(
     sycl::nd_item<1> item, int num_tiles, int total_tiles, const int32_t* active_expert_ids,
@@ -80,7 +80,7 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_kernel(
       gate_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 0u];
       up_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 1u];
     }
-    const auto act = Trait::template eval_act<SOFTCAP>(gate_acc, up_acc, p0, p1);
+    const auto act = Trait::eval_act(gate_acc, up_acc, p0, p1);
     sycl::half* dst = out_mid + static_cast<size_t>(expert_idx) * inter + nt * 16;
     if constexpr (Trait::kUseStoreProps) {
       esimd::block_store<sycl::half, 16>(dst, act, kStoreProps);
@@ -206,7 +206,7 @@ XEDEEK_ESIMD_INLINE void moe_down_accum_kernel(
   }
 }
 
-template <typename Trait, bool SOFTCAP>
+template <typename Trait>
 XEDEEK_ESIMD_INLINE void run_moe_gate_up_xmx_bundle(
     const sycl::half* x, const uint32_t* slot_qw, const sycl::half* slot_sc,
     const int32_t* group_tok_ids, const int32_t* group_pair_ids, sycl::half* out_mid,
@@ -233,9 +233,8 @@ XEDEEK_ESIMD_INLINE void run_moe_gate_up_xmx_bundle(
     const int32_t pair_id =
         group_pair_ids[static_cast<size_t>(bundle_g[gk]) * static_cast<size_t>(group_stride) +
                        static_cast<size_t>(base_in_g + (pos - bundle_pref[gk]))];
-    esimd::block_store<sycl::half, 16>(
-        out_mid + static_cast<size_t>(pair_id) * inter + my_nt * 16,
-        Trait::template eval_act<SOFTCAP>(g_sum, u_sum, gate_cap, up_cap));
+    esimd::block_store<sycl::half, 16>(out_mid + static_cast<size_t>(pair_id) * inter + my_nt * 16,
+                                       Trait::eval_act(g_sum, u_sum, gate_cap, up_cap));
   };
 
   esimd::simd<float, 64> g0_0 = 0.0f, g0_1 = 0.0f, g1_0 = 0.0f, g1_1 = 0.0f;
@@ -410,7 +409,7 @@ XEDEEK_ESIMD_INLINE void run_moe_gate_up_xmx_bundle(
   }
 }
 
-template <typename Trait, int SPLIT_K, bool SOFTCAP>
+template <typename Trait, int SPLIT_K>
 XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
     sycl::nd_item<1> item, int wgs_per_group, const int32_t* group_slots,
     const int32_t* group_tok_cnt, int num_groups, const sycl::half* x, const uint32_t* experts_qw,
@@ -445,11 +444,11 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
       return;
     }
     if (n_grp >= 2) {
-      run_moe_gate_up_xmx_bundle<Trait, SOFTCAP>(
-          x, expert_plane(experts_qw, slot, expert_qw_stride),
-          expert_plane(experts_sc, slot, expert_sc_stride), group_tok_ids, group_pair_ids, out_mid,
-          bundle_g, bundle_pref, n_grp, total_toks, 0, 8, lid, wg_in_g, num_tiles, num_k_groups,
-          inter, hidden, gate_cap, up_cap);
+      run_moe_gate_up_xmx_bundle<Trait>(x, expert_plane(experts_qw, slot, expert_qw_stride),
+                                        expert_plane(experts_sc, slot, expert_sc_stride),
+                                        group_tok_ids, group_pair_ids, out_mid, bundle_g,
+                                        bundle_pref, n_grp, total_toks, 0, 8, lid, wg_in_g,
+                                        num_tiles, num_k_groups, inter, hidden, gate_cap, up_cap);
       return;
     }
   } else {
@@ -475,7 +474,7 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
                           int base) XEDEEK_ESIMD_LAMBDA {
     esimd::block_store<sycl::half, 16>(
         out_mid + static_cast<size_t>(g_pairs[base + r]) * inter + nt * 16,
-        Trait::template eval_act<SOFTCAP>(g_sum, u_sum, gate_cap, up_cap));
+        Trait::eval_act(g_sum, u_sum, gate_cap, up_cap));
   };
 
   for (int base = 0; base < cnt; base += 4) {
@@ -509,7 +508,7 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
   }
 }
 
-template <typename Trait, bool SOFTCAP>
+template <typename Trait>
 XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_xmx_kernel(
     sycl::nd_item<1> item, int wgs_per_bundle, int m_chunks, const int32_t* group_slots,
     const int32_t* group_tok_cnt, int k_merge, int num_groups, const sycl::half* x,
@@ -527,11 +526,11 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_xmx_kernel(
                            base_in_g, bundle_g, bundle_pref, n_grp, total_toks)) {
     return;
   }
-  run_moe_gate_up_xmx_bundle<Trait, SOFTCAP>(
-      x, expert_plane(experts_qw, slot, expert_qw_stride),
-      expert_plane(experts_sc, slot, expert_sc_stride), group_tok_ids, group_pair_ids, out_mid,
-      bundle_g, bundle_pref, n_grp, total_toks, base_in_g, group_stride, lid, wg_in_b, num_tiles,
-      num_k_groups, inter, hidden, gate_cap, up_cap);
+  run_moe_gate_up_xmx_bundle<Trait>(x, expert_plane(experts_qw, slot, expert_qw_stride),
+                                    expert_plane(experts_sc, slot, expert_sc_stride), group_tok_ids,
+                                    group_pair_ids, out_mid, bundle_g, bundle_pref, n_grp,
+                                    total_toks, base_in_g, group_stride, lid, wg_in_b, num_tiles,
+                                    num_k_groups, inter, hidden, gate_cap, up_cap);
 }
 
 template <typename Trait, int SPLIT_K>
@@ -795,7 +794,7 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_folded_shared_dn_hc_epilogue(
     const esimd::simd<float, 16> (&acc)[M_TILE], const sycl::half* shared_mid,
     const uint32_t* shared_dn_qw, const sycl::half* shared_dn_sc, const float* sh_post,
     const float* mlp_post, int mlp_post_stride, const sycl::half* shared_out, int sh_post_stride,
-    int hidden, sycl::half* x_hc) {
+    int hidden, sycl::half* x_hc, int active_m = M_TILE) {
   constexpr int kThreadsPerTile = 8 * SPLIT_K;
   constexpr int kWgTiles = (SPLIT_K == 1) ? 2 : 1;
   constexpr int kLocal = kWgTiles * kThreadsPerTile;
@@ -824,9 +823,10 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_folded_shared_dn_hc_epilogue(
                                         shared_dn_sc + tile_s_base + static_cast<size_t>(kg) * 16u);
       } else {
         esimd::simd<float, M_TILE * 16> sh_tmp;
-        W4A16MoeTrait::down_range_ntok<M_TILE>(shared_mid, inter, 0, 1, (M_TILE > 2) ? 2 : 0,
-                                               (M_TILE > 3) ? 3 : 0, shared_dn_qw, shared_dn_sc,
-                                               tile_w_base, tile_s_base, kg, kg + 1, sh_tmp);
+        W4A16MoeTrait::down_range_ntok<M_TILE>(shared_mid, inter, 0, (active_m > 1) ? 1 : 0,
+                                               (active_m > 2) ? 2 : 0, (active_m > 3) ? 3 : 0,
+                                               shared_dn_qw, shared_dn_sc, tile_w_base, tile_s_base,
+                                               kg, kg + 1, sh_tmp);
         sh_acc += sh_tmp;
       }
     }
@@ -840,7 +840,7 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_folded_shared_dn_hc_epilogue(
   }
   esimd::barrier();
 
-  if (rem < M_TILE && nt < num_n_tiles) {
+  if (rem < active_m && nt < num_n_tiles) {
     const int r = rem;
     const uint32_t r_off = static_cast<uint32_t>(r) * kRowBytes;
     const uint32_t base_off =
@@ -884,7 +884,7 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
     const sycl::half* x_mid, int inter, const sycl::half* shared_mid, const uint32_t* shared_dn_qw,
     const sycl::half* shared_dn_sc, const float* sh_post, const float* mlp_post,
     int mlp_post_stride, const sycl::half* shared_out, int sh_post_stride, int hidden,
-    sycl::half* x_hc) {
+    sycl::half* x_hc, int active_m = M_TILE) {
   constexpr int kThreadsPerTile = 8 * SPLIT_K;
   constexpr int kWgTiles = (SPLIT_K == 1) ? 2 : 1;
   constexpr int kLocal = kWgTiles * kThreadsPerTile;
@@ -961,7 +961,7 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
 #pragma unroll
   for (int r = 0; r < M_TILE; ++r) {
     acc[r] = 0.0f;
-    const int count = tok_hot_cnt[r];
+    const int count = (r < active_m) ? tok_hot_cnt[r] : 0;
     for (int e = e_tid; e < count && nt < num_n_tiles; e += 8) {
       const int pid = first + e;
       acc[r] += esimd::slm_block_load<float, 16>(partial_base + pid * SPLIT_K * 64u) *
@@ -972,7 +972,8 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
 
   moe_w4a16_folded_shared_dn_hc_epilogue<M_TILE, SPLIT_K>(
       lid, local_nt, rem, nt, num_n_tiles, num_k_groups, inter, acc, shared_mid, shared_dn_qw,
-      shared_dn_sc, sh_post, mlp_post, mlp_post_stride, shared_out, sh_post_stride, hidden, x_hc);
+      shared_dn_sc, sh_post, mlp_post, mlp_post_stride, shared_out, sh_post_stride, hidden, x_hc,
+      active_m);
 }
 
 [[nodiscard]] constexpr int moe_xmx_k_merge(int group_stride) noexcept {
@@ -985,7 +986,7 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
 }  // namespace xedeek::kernels::moe_detail
 
 #define XEDEEK_DEFINE_MOE_M1_LAUNCHERS(TRAIT, GU_FN, DN_FN)                                        \
-  template <int SPLIT_K, bool SOFTCAP>                                                             \
+  template <int SPLIT_K>                                                                           \
   inline sycl::event GU_FN(sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw,        \
                            const sycl::half* experts_sc, const int32_t* active_expert_ids,         \
                            sycl::half* out_mid, int num_active, int inter, int hidden,             \
@@ -1012,20 +1013,20 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
         hidden / kGroup,                                                                           \
         0,                                                                                         \
         inter,                                                                                     \
-        SOFTCAP ? gate_cap : 0.0f,                                                                 \
-        SOFTCAP ? up_cap : 0.0f,                                                                   \
+        gate_cap,                                                                                  \
+        up_cap,                                                                                    \
         0u,                                                                                        \
     };                                                                                             \
-    return q.parallel_for(                                                                         \
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                   \
-                          sycl::range<1>(kLocal)),                                                 \
-        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
-          moe_gate_up_swiglu_kernel<TRAIT, SPLIT_K, SOFTCAP>(                                      \
-              item, p.num_tiles, p.total_tiles, p.active_expert_ids, p.num_k_groups, p.experts_qw, \
-              p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc),                    \
-              p.expert_sc_stride, static_cast<const sycl::half*>(p.x), SOFTCAP ? p.act_p0 : 0.0f,  \
-              SOFTCAP ? p.act_p1 : 0.0f, static_cast<sycl::half*>(p.out_mid), p.inter);            \
-        });                                                                                        \
+    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal), \
+                                            sycl::range<1>(kLocal)),                               \
+                          [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                           \
+                            moe_gate_up_swiglu_kernel<TRAIT, SPLIT_K>(                             \
+                                item, p.num_tiles, p.total_tiles, p.active_expert_ids,             \
+                                p.num_k_groups, p.experts_qw, p.expert_qw_stride,                  \
+                                static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,  \
+                                static_cast<const sycl::half*>(p.x), p.act_p0, p.act_p1,           \
+                                static_cast<sycl::half*>(p.out_mid), p.inter);                     \
+                          });                                                                      \
   }                                                                                                \
   template <int SPLIT_K>                                                                           \
   inline sycl::event DN_FN(sycl::queue& q, const sycl::half* x_mid, const uint32_t* experts_qw,    \
@@ -1069,9 +1070,8 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
         });                                                                                        \
   }
 
-#define XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(TRAIT, GU_GRP_FN, XMX_GU_FN, DN_S1_FN, XMX_DN_FN,      \
-                                            RED_S2_FN)                                             \
-  template <int SPLIT_K, bool SOFTCAP>                                                             \
+#define XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(TRAIT, GU_GRP_FN, XMX_GU_FN, DN_S1_FN, XMX_DN_FN)      \
+  template <int SPLIT_K>                                                                           \
   inline sycl::event GU_GRP_FN(sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw,    \
                                const sycl::half* experts_sc, const int32_t* group_slots,           \
                                const int32_t* group_tok_cnt, const int32_t* group_tok_ids,         \
@@ -1108,22 +1108,21 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
         0,                                                                                         \
         inter,                                                                                     \
         hidden,                                                                                    \
-        SOFTCAP ? gate_cap : 0.0f,                                                                 \
-        SOFTCAP ? up_cap : 0.0f,                                                                   \
+        gate_cap,                                                                                  \
+        up_cap,                                                                                    \
     };                                                                                             \
-    return q.parallel_for(                                                                         \
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                   \
-                          sycl::range<1>(kLocal)),                                                 \
-        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
-          moe_gate_up_swiglu_grouped_kernel<TRAIT, SPLIT_K, SOFTCAP>(                              \
-              item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_groups,                 \
-              static_cast<const sycl::half*>(p.x), p.experts_qw, p.expert_qw_stride,               \
-              static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride, p.group_tok_ids,   \
-              p.group_pair_ids, static_cast<sycl::half*>(p.out_mid), p.num_tiles, p.num_k_groups,  \
-              p.inter, p.hidden, SOFTCAP ? p.act_p0 : 0.0f, SOFTCAP ? p.act_p1 : 0.0f);            \
-        });                                                                                        \
+    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal), \
+                                            sycl::range<1>(kLocal)),                               \
+                          [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                           \
+                            moe_gate_up_swiglu_grouped_kernel<TRAIT, SPLIT_K>(                     \
+                                item, p.wgs_per_group, p.group_slots, p.group_tok_cnt,             \
+                                p.num_groups, static_cast<const sycl::half*>(p.x), p.experts_qw,   \
+                                p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc),  \
+                                p.expert_sc_stride, p.group_tok_ids, p.group_pair_ids,             \
+                                static_cast<sycl::half*>(p.out_mid), p.num_tiles, p.num_k_groups,  \
+                                p.inter, p.hidden, p.act_p0, p.act_p1);                            \
+                          });                                                                      \
   }                                                                                                \
-  template <bool SOFTCAP>                                                                          \
   inline sycl::event XMX_GU_FN(                                                                    \
       sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw,                             \
       const sycl::half* experts_sc, const int32_t* group_slots, const int32_t* group_tok_cnt,      \
@@ -1159,20 +1158,19 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
         0,                                                                                         \
         inter,                                                                                     \
         hidden,                                                                                    \
-        SOFTCAP ? gate_cap : 0.0f,                                                                 \
-        SOFTCAP ? up_cap : 0.0f,                                                                   \
+        gate_cap,                                                                                  \
+        up_cap,                                                                                    \
     };                                                                                             \
     return q.parallel_for(                                                                         \
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                   \
                           sycl::range<1>(kLocal)),                                                 \
         [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
-          moe_gate_up_swiglu_xmx_kernel<TRAIT, SOFTCAP>(                                           \
+          moe_gate_up_swiglu_xmx_kernel<TRAIT>(                                                    \
               item, p.wgs_per_group, p.m_chunks, p.group_slots, p.group_tok_cnt, p.k_merge,        \
               p.num_groups, static_cast<const sycl::half*>(p.x), p.experts_qw, p.expert_qw_stride, \
               static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride, p.group_tok_ids,   \
               p.group_pair_ids, static_cast<sycl::half*>(p.out_mid), p.group_stride, p.num_tiles,  \
-              p.num_k_groups, p.inter, p.hidden, SOFTCAP ? p.act_p0 : 0.0f,                        \
-              SOFTCAP ? p.act_p1 : 0.0f);                                                          \
+              p.num_k_groups, p.inter, p.hidden, p.act_p0, p.act_p1);                              \
         });                                                                                        \
   }                                                                                                \
   template <int SPLIT_K>                                                                           \
@@ -1269,35 +1267,37 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
                          p.num_k_groups, static_cast<const sycl::half*>(p.x_mid), p.group_tok_wts, \
                          static_cast<sycl::half*>(p.pair_out_half), p.hidden);                     \
                    });                                                                             \
-  }                                                                                                \
-  inline sycl::event RED_S2_FN(sycl::queue& q, const sycl::half* pair_out_half,                    \
-                               const int32_t* tok_hot_cnt, const int32_t* tok_hot_pair_ids,        \
-                               sycl::half* y, int m, int top_k, int hidden,                        \
-                               const sycl::half* residual_add) {                                   \
-    if ((hidden % 64) == 0) {                                                                      \
-      constexpr int kRedVec = 64, kRedWg = 8;                                                      \
-      const int num_vec_tiles = hidden / kRedVec;                                                  \
-      const int red_wgs = (num_vec_tiles + kRedWg - 1) / kRedWg;                                   \
-      return q.parallel_for(                                                                       \
-          sycl::nd_range<2>(                                                                       \
-              sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(red_wgs) * kRedWg),       \
-              sycl::range<2>(1, kRedWg)),                                                          \
-          [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {                                           \
-            moe_down_reduce_stage2_residual_kernel<kRedVec, true, true>(                           \
-                item, num_vec_tiles, tok_hot_cnt, tok_hot_pair_ids, top_k, pair_out_half, hidden,  \
-                residual_add, y);                                                                  \
-          });                                                                                      \
-    }                                                                                              \
-    constexpr int kTileN = TRAIT::kTileN, kWgTiles = 16;                                           \
-    const int num_n_tiles = hidden / kTileN;                                                       \
-    const int red_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;                                   \
-    return q.parallel_for(                                                                         \
-        sycl::nd_range<2>(                                                                         \
-            sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(red_wgs) * kWgTiles),       \
-            sycl::range<2>(1, kWgTiles)),                                                          \
-        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {                                             \
-          moe_down_reduce_stage2_residual_kernel<kTileN, false, false>(                            \
-              item, num_n_tiles, tok_hot_cnt, tok_hot_pair_ids, top_k, pair_out_half, hidden,      \
-              residual_add, y);                                                                    \
-        });                                                                                        \
+  }
+
+#define XEDEEK_DEFINE_MOE_DOWN_REDUCE_STAGE2(TRAIT, RED_S2_FN)                                    \
+  inline sycl::event RED_S2_FN(sycl::queue& q, const sycl::half* pair_out_half,                   \
+                               const int32_t* tok_hot_cnt, const int32_t* tok_hot_pair_ids,       \
+                               sycl::half* y, int m, int top_k, int hidden,                       \
+                               const sycl::half* residual_add) {                                  \
+    if ((hidden % 64) == 0) {                                                                     \
+      constexpr int kRedVec = 64, kRedWg = 8;                                                     \
+      const int num_vec_tiles = hidden / kRedVec;                                                 \
+      const int red_wgs = (num_vec_tiles + kRedWg - 1) / kRedWg;                                  \
+      return q.parallel_for(                                                                      \
+          sycl::nd_range<2>(                                                                      \
+              sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(red_wgs) * kRedWg),      \
+              sycl::range<2>(1, kRedWg)),                                                         \
+          [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {                                          \
+            moe_down_reduce_stage2_residual_kernel<kRedVec, true, true>(                          \
+                item, num_vec_tiles, tok_hot_cnt, tok_hot_pair_ids, top_k, pair_out_half, hidden, \
+                residual_add, y);                                                                 \
+          });                                                                                     \
+    }                                                                                             \
+    constexpr int kTileN = TRAIT::kTileN, kWgTiles = 16;                                          \
+    const int num_n_tiles = hidden / kTileN;                                                      \
+    const int red_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;                                  \
+    return q.parallel_for(                                                                        \
+        sycl::nd_range<2>(                                                                        \
+            sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(red_wgs) * kWgTiles),      \
+            sycl::range<2>(1, kWgTiles)),                                                         \
+        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {                                            \
+          moe_down_reduce_stage2_residual_kernel<kTileN, false, false>(                           \
+              item, num_n_tiles, tok_hot_cnt, tok_hot_pair_ids, top_k, pair_out_half, hidden,     \
+              residual_add, y);                                                                   \
+        });                                                                                       \
   }

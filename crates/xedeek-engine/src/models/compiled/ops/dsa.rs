@@ -11,9 +11,9 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig};
 use xedeek_gpu::{
     AttnKernels, ComputeSink, DeviceArena, DeviceBuffer, DsaIndexerScoresArgs, EventPool,
-    Gqa256Params, GqaSparseDecode256Params, GqaUsmSparseDecode256Params, ImmediateList,
-    KernelCatalog, L0Context, L0Runtime, LayerNormF16Args, NemoChonkKernels, PagedKvBufs,
-    PinnedHostBuffer, QknormPropeKvwriteParams,
+    FusedQknormRopeKvwriteParams, Gqa256Params, GqaSparseDecode256Params,
+    GqaUsmSparseDecode256Params, ImmediateList, KernelCatalog, L0Context, L0Runtime,
+    LayerNormF16Args, NemoChonkKernels, PagedKvBufs, PinnedHostBuffer,
 };
 
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
@@ -297,7 +297,7 @@ fn dispatch_dsa_kvwrite_q8<S: ComputeSink + ?Sized>(
 ) -> Result<(), EngineError> {
     let base_page = (pos_start as usize) / KV_PAGE_TOKENS;
     let pos_rem = (pos_start as usize) % KV_PAGE_TOKENS;
-    let p = QknormPropeKvwriteParams {
+    let p = FusedQknormRopeKvwriteParams {
         qkv: env.ws.d_qkv.addr(),
         q_norm: 0,
         k_norm: 0,

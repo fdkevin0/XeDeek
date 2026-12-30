@@ -54,30 +54,21 @@ XEDEEK_ESIMD_INLINE esimd::simd<float, 16> esimd_softcap16(esimd::simd<float, 16
 }
 
 // Inkling bounds the two linear factors only. The sigmoid always sees the original gate.
-template <bool SOFTCAP>
 XEDEEK_ESIMD_INLINE esimd::simd<float, 16> inkling_swiglu16(esimd::simd<float, 16> g_raw,
                                                             esimd::simd<float, 16> u,
                                                             float gate_cap, float up_cap) {
   esimd::simd<float, 16> g = g_raw;
-  if constexpr (SOFTCAP) {
-    if (gate_cap > 0.0f) g = esimd_softcap16(g_raw, gate_cap);
-    if (up_cap > 0.0f) u = esimd_softcap16(u, up_cap);
-  }
+  if (gate_cap > 0.0f) g = esimd_softcap16(g_raw, gate_cap);
+  if (up_cap > 0.0f) u = esimd_softcap16(u, up_cap);
   const auto g_clamped = esimd::min(esimd::max(g_raw, -60.0f), 60.0f);
   return (g / (1.0f + esimd::exp(-g_clamped))) * u;
 }
 
-template <bool SOFTCAP>
 XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, 16> eval_swiglu16(esimd::simd<float, 16> g_sum,
                                                               esimd::simd<float, 16> u_sum,
                                                               float gate_cap, float up_cap) {
-  if constexpr (SOFTCAP) {
-    if (gate_cap > 0.0f) g_sum = esimd_softcap16(g_sum, gate_cap);
-    if (up_cap > 0.0f) u_sum = esimd_softcap16(u_sum, up_cap);
-  } else {
-    (void)gate_cap;
-    (void)up_cap;
-  }
+  if (gate_cap > 0.0f) g_sum = esimd_softcap16(g_sum, gate_cap);
+  if (up_cap > 0.0f) u_sum = esimd_softcap16(u_sum, up_cap);
   return esimd::simd<sycl::half, 16>((g_sum / (1.0f + esimd::exp(-g_sum))) * u_sum);
 }
 
@@ -120,6 +111,29 @@ XEDEEK_ESIMD_INLINE void hc4_inject_tile16(sycl::half* x_hc, const float* hc_pos
   hc4_dual_inject_vec<16>(
       x_hc + static_cast<size_t>(row) * 4u * h_stride + static_cast<size_t>(nt) * 16u, h_stride, hp,
       sum, false, esimd::simd<float, 4>(0.0f), esimd::simd<float, 16>(0.0f));
+}
+
+template <bool STREAM_STORE = false>
+XEDEEK_ESIMD_INLINE void emit_linear_tile16_runtime(const PlanarSplit3& split,
+                                                    const sycl::half* res_arg, int row, int nt,
+                                                    esimd::simd<float, 16> sum) {
+  sycl::half* dst = nullptr;
+  if (split.n1 == 0 && split.n2 == 0) {
+    const size_t out_off = static_cast<size_t>(row) * static_cast<size_t>(split.n0) + nt * 16;
+    if (res_arg != nullptr) {
+      sum +=
+          esimd::simd<float, 16>(esimd::block_load<sycl::half, 16>(res_arg + out_off, kActProps));
+    }
+    dst = static_cast<sycl::half*>(split.y0) + out_off;
+  } else {
+    dst = planar_split3_dst_ptr(split, row, nt);
+  }
+  const esimd::simd<sycl::half, 16> out_h = sum;
+  if constexpr (STREAM_STORE) {
+    esimd::block_store<sycl::half, 16>(dst, out_h, kStoreStreamingProps);
+  } else {
+    esimd::block_store<sycl::half, 16>(dst, out_h);
+  }
 }
 
 template <bool SPLIT_OUT, bool STREAM_STORE = false, typename OutArg, typename ResArg>
@@ -186,6 +200,26 @@ XEDEEK_ESIMD_INLINE esimd::simd<float, 16> join_dpas_row16(esimd::simd<float, N>
   return out;
 }
 
+template <typename EmitRowFn>
+XEDEEK_ESIMD_INLINE void emit_dpas8_rows(esimd::simd<float, 64>& c0, esimd::simd<float, 64>& c1,
+                                         int m, int m_base, EmitRowFn&& emit_row) {
+  const int valid_m = ((m - m_base) < 8) ? (m - m_base) : 8;
+  for (int r = 0; r < valid_m; ++r) {
+    emit_row(m_base + r, join_dpas_row16(c0, c1, r));
+  }
+}
+
+template <int MB, int SPLIT_K, typename EmitRowFn>
+XEDEEK_ESIMD_INLINE void slm_reduce_dpas_rows(int lid, int local_nt, int s, bool valid_nt,
+                                              int active_m, esimd::simd<float, MB * 8>& c0,
+                                              esimd::simd<float, MB * 8>& c1,
+                                              EmitRowFn&& emit_row) {
+  slm_reduce_rows_splitk<MB, SPLIT_K>(
+      lid, local_nt, s, valid_nt, active_m, false,
+      [&](int r) XEDEEK_ESIMD_LAMBDA { return join_dpas_row16(c0, c1, r); },
+      [&](int r, esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA { emit_row(r, sum); });
+}
+
 XEDEEK_ESIMD_INLINE void pack_4x32_to_slm_ks01(uint32_t off_ks0, uint32_t off_ks1,
                                                esimd::simd<sycl::half, 32>& xr0,
                                                esimd::simd<sycl::half, 32>& xr1,
@@ -245,6 +279,14 @@ XEDEEK_ESIMD_INLINE void splitk_tile_bounds(sycl::nd_item<1> item, int num_k_gro
   kg_end = ((s + 1) * num_k_groups) / SPLIT_K;
 }
 
+template <int SPLIT_K, int kWgTiles, uint32_t kSlmBytes>
+XEDEEK_ESIMD_INLINE void splitk_init_bounds(sycl::nd_item<1> item, int num_k_groups, int& lid,
+                                            int& local_nt, int& s, int& nt, int& kg_begin,
+                                            int& kg_end) {
+  if constexpr (SPLIT_K > 1 && kSlmBytes > 0u) esimd::slm_init<kSlmBytes>();
+  splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_nt, s, nt, kg_begin, kg_end);
+}
+
 template <int SPLIT_K>
 XEDEEK_ESIMD_INLINE esimd::simd<float, 16> slm_reduce_splitk_vec16(uint32_t base_off,
                                                                    uint32_t stride_bytes) {
@@ -270,13 +312,14 @@ XEDEEK_ESIMD_INLINE void dpas_w32_tile(esimd::simd<uint32_t, 32> w32,
 
 template <int M_TILE>
 XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, M_TILE * 16> dpas_load_a_1ks(const sycl::half* x,
-                                                                         int stride_k,
-                                                                         size_t k_off) {
+                                                                         int stride_k, size_t k_off,
+                                                                         int active_m = M_TILE) {
   esimd::simd<sycl::half, M_TILE * 16> A;
 #pragma unroll
   for (int r = 0; r < M_TILE; ++r) {
-    A.template select<16, 1>(r * 16) =
-        esimd::block_load<sycl::half, 16>(x + static_cast<size_t>(r) * stride_k + k_off, kActProps);
+    const int rc = (r < active_m) ? r : 0;
+    A.template select<16, 1>(r * 16) = esimd::block_load<sycl::half, 16>(
+        x + static_cast<size_t>(rc) * stride_k + k_off, kActProps);
   }
   return A;
 }
@@ -284,12 +327,14 @@ XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, M_TILE * 16> dpas_load_a_1ks(const s
 template <int M_TILE>
 XEDEEK_ESIMD_INLINE void dpas_load_a_2ks(const sycl::half* x, int stride_k, size_t k_off,
                                          esimd::simd<sycl::half, M_TILE * 16>& A0,
-                                         esimd::simd<sycl::half, M_TILE * 16>& A1) {
+                                         esimd::simd<sycl::half, M_TILE * 16>& A1,
+                                         int active_m = M_TILE) {
   esimd::simd<sycl::half, 32> x_rows[M_TILE];
 #pragma unroll
   for (int r = 0; r < M_TILE; ++r) {
-    x_rows[r] =
-        esimd::block_load<sycl::half, 32>(x + static_cast<size_t>(r) * stride_k + k_off, kActProps);
+    const int rc = (r < active_m) ? r : 0;
+    x_rows[r] = esimd::block_load<sycl::half, 32>(x + static_cast<size_t>(rc) * stride_k + k_off,
+                                                  kActProps);
   }
 #pragma unroll
   for (int r = 0; r < M_TILE; ++r) {
@@ -304,13 +349,28 @@ XEDEEK_ESIMD_INLINE void dpas_scale_accum(esimd::simd<float, M_TILE * 8>& acc0,
                                           esimd::simd<float, M_TILE * 8>& grp0,
                                           esimd::simd<float, M_TILE * 8>& grp1,
                                           esimd::simd<sycl::half, 16>& sh) {
-  const esimd::simd<float, 8> s0 = sh.select<8, 1>(0);
-  const esimd::simd<float, 8> s1 = sh.select<8, 1>(8);
-#pragma unroll
-  for (int r = 0; r < M_TILE; ++r) {
-    acc0.template select<8, 1>(r * 8) += grp0.template select<8, 1>(r * 8) * s0;
-    acc1.template select<8, 1>(r * 8) += grp1.template select<8, 1>(r * 8) * s1;
-  }
+  esimd_quant::dpas_scale_accum<M_TILE>(acc0, acc1, grp0, grp1, sh);
+}
+
+// Common grouped-XMX MoE WG header: resolves group `g`, expert `slot`, token count `cnt`,
+// and per-lane output tile `(lid, nt, valid_nt, safe_nt)`. Returns false if inactive.
+template <int kLocal = 16>
+XEDEEK_ESIMD_INLINE bool grouped_xmx_header(sycl::nd_item<1> item, int wgs_per_group,
+                                            const int32_t* group_slots,
+                                            const int32_t* group_tok_cnt, int num_tiles, int& g,
+                                            int32_t& slot, int& cnt, int& lid, int& nt,
+                                            bool& valid_nt, int& safe_nt) {
+  const int wg_id = static_cast<int>(item.get_group(0));
+  g = wg_id / wgs_per_group;
+  const int wg_in_g = wg_id - g * wgs_per_group;
+  slot = group_slots[g];
+  cnt = group_tok_cnt[g];
+  if (slot < 0 || cnt <= 0) return false;
+  lid = static_cast<int>(item.get_local_id(0));
+  nt = wg_in_g * kLocal + lid;
+  valid_nt = (nt < num_tiles);
+  safe_nt = valid_nt ? nt : 0;
+  return true;
 }
 
 XEDEEK_ESIMD_INLINE bool coalesce_slot_bundle(const int32_t* group_slots,
@@ -576,14 +636,13 @@ struct W4A16MoeTrait {
   static constexpr bool kHasGlobalScales = false;
   static constexpr bool kUseStoreProps = false;
 
-  template <bool SOFTCAP>
   static XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, 16> eval_act(esimd::simd<float, 16> g,
                                                                   esimd::simd<float, 16> u,
                                                                   float p0, float p1) {
-    if constexpr (SOFTCAP) {
-      return esimd::simd<sycl::half, 16>(inkling_swiglu16<true>(g, u, p0, p1));
+    if (p0 > 0.0f || p1 > 0.0f) {
+      return esimd::simd<sycl::half, 16>(inkling_swiglu16(g, u, p0, p1));
     }
-    return eval_swiglu16<false>(g, u, p0, p1);
+    return eval_swiglu16(g, u, 0.0f, 0.0f);
   }
 
   [[nodiscard]] static constexpr size_t qweight_u32_count(int n, int k) noexcept {
@@ -772,11 +831,10 @@ struct W3A16MoeTrait {
   static constexpr bool kHasGlobalScales = false;
   static constexpr bool kUseStoreProps = false;
 
-  template <bool SOFTCAP>
   static XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, 16> eval_act(esimd::simd<float, 16> g,
                                                                   esimd::simd<float, 16> u,
                                                                   float p0, float p1) {
-    return eval_swiglu16<SOFTCAP>(g, u, p0, p1);
+    return eval_swiglu16(g, u, p0, p1);
   }
 
   [[nodiscard]] static constexpr size_t qweight_u32_count(int n, int k) noexcept {

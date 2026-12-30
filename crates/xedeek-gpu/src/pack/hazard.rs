@@ -9,22 +9,21 @@ use crate::pack::pod_abi::{
     Dflash2FusedRmsnormConvPrepParams, Dflash2KvAppendParams, Dflash2RmsnormF32ToF16Params,
     Dhc4NormDownSiluParams, DsaMqa256FwdParams, Eagle3DualRmsnormConcatParams,
     FusedGateUpSiluPrefillSlmParams, FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams,
-    GdnChunkedPrefillParams, GdnRecurrentBatchedParams, GdnReplayLayerPtrs,
-    GdnRestoreReplay36lParams, GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkParams,
-    GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
-    GqaXmxPrefill128Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
-    InklingDepthNormParams, InklingMoeRouterTopkParams, InklingOProjSconvResParams,
-    InklingQrgsKvW4a16Params, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams,
-    MlaRouterNoAuxTcParams, MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams,
-    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
-    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512PrefillParams,
-    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
-    MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams, NemoChonkGdpStepParams,
-    NemoChonkRouterParams, Nvfp4DpasPrefillParams, PlanarSplit3, Q8G128LinearParams,
-    Q8GateUpSiluParams, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
-    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
-    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams, W4a16DpasPrefillSlmParams,
-    W4a16G32AsymLinearParams, DEVICE_HOT_BATCH_META_BYTES,
+    GdnRecurrentBatchedParams, GdnReplayLayerPtrs, GdnRestoreReplay36lParams,
+    GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkParams, GqaFlashDecodeParams,
+    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params,
+    InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
+    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
+    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams,
+    MoeW4a16DownMbHcInjectParams, NemoChonkGdpStepParams, NemoChonkRouterParams,
+    Nvfp4DpasPrefillParams, PlanarSplit3, Q8G128LinearParams, Q8GateUpSiluParams,
+    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
+    QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams,
+    SwaAttnVerifyParams, W4a16DpasPrefillSlmParams, W4a16G32AsymLinearParams,
+    DEVICE_HOT_BATCH_META_BYTES,
 };
 
 /// Memory access mode for a device pointer interval touched by a GPU command.
@@ -428,15 +427,6 @@ impl_pod_access! {
         );
         push_pod_fields!(p, o, AccessMode::Write; out => p.out_tok_stride.saturating_mul(2).max(1));
     }
-    QknormPropeKvwriteParams => |p, o| {
-        push_pod_fields!(p, o, AccessMode::Read;
-            qkv => bytes_i32(p.qkv_dim, 2), q_norm => 1024, k_norm => 1024,
-            rope_cos => 1, rope_sin => 1, page_table => 1, pos_start_dev => 4,
-        );
-        push_pod_fields!(p, o, AccessMode::Write;
-            q_out => bytes_i32(p.q_dim, 2), k_pages => 1, k_scales => 1, v_pages => 1, v_scales => 1,
-        );
-    }
     QknormPropeKvwriteWithIdxParams => |p, o| {
         push_pod_fields!(p, o, AccessMode::Read;
             qkv => bytes_2d_i32(p.m, p.qkv_dim, 2), q_norm => 1024, k_norm => 1024,
@@ -459,23 +449,16 @@ impl_pod_access! {
         push_pod_fields!(p, o, AccessMode::Write; out => q_bytes);
     }
     MoeRouter512Stage2Params => |p, o| {
+        let m = p.m.max(1);
         push_pod_fields!(p, o, AccessMode::Read;
-            x => bytes_i32(p.hidden, 2), logits_scratch => bytes_i32(p.num_experts, 4),
+            x => bytes_2d_i32(m, p.hidden, 2), logits_scratch => bytes_2d_i32(m, p.num_experts, 4),
             shared_gate_w => bytes_i32(p.hidden, 2), mlp_hc_post => 16, slot_table_layer => bytes_i32(p.num_experts, 2),
         );
         push_pod_fields!(p, o, AccessMode::Write;
-            out_ids => bytes_i32(p.top_k, 4), out_wts => bytes_i32(p.top_k, 4), out_k_eff => 4,
-            out_shared_hc_post => 16, out_hot_slots => bytes_i32(p.top_k, 4), out_hot_wts => bytes_i32(p.top_k, 4),
-        );
-    }
-    MoeRouter512Stage2MetaParams => |p, o| {
-        push_pod_fields!(p, o, AccessMode::Read;
-            x => bytes_i32(p.hidden, 2), logits_scratch => bytes_i32(p.num_experts, 4),
-            shared_gate_w => bytes_i32(p.hidden, 2), mlp_hc_post => 16, slot_table_layer => bytes_i32(p.num_experts, 2),
-        );
-        push_pod_fields!(p, o, AccessMode::Write;
-            out_ids => bytes_i32(p.top_k, 4), out_wts => bytes_i32(p.top_k, 4), out_k_eff => 4,
-            out_shared_hc_post => 16, out_batch_meta => DEVICE_HOT_BATCH_META_BYTES as u64,
+            out_ids => bytes_2d_i32(m, p.top_k, 4), out_wts => bytes_2d_i32(m, p.top_k, 4),
+            out_k_eff => bytes_i32(m, 4), out_shared_hc_post => bytes_i32(m, 16),
+            out_hot_slots => bytes_i32(p.top_k, 4), out_hot_wts => bytes_i32(p.top_k, 4),
+            out_batch_meta => DEVICE_HOT_BATCH_META_BYTES as u64,
         );
     }
     MoeW4a16DownMbHcInjectParams => |p, o| {
@@ -616,16 +599,6 @@ impl_pod_access! {
         push_pod_fields!(p, o, AccessMode::ReadWrite; state_o => 1, state_m => 1, state_l => 1);
         push_pod_fields!(p, o, AccessMode::Write; out => 1);
     }
-    MoeRouter512PrefillParams => |p, o| {
-        push_pod_fields!(p, o, AccessMode::Read;
-            x => bytes_2d_i32(p.m, p.hidden, 2), logits_scratch => bytes_2d_i32(p.m, p.num_experts, 4),
-            shared_gate_w => bytes_i32(p.hidden, 2), mlp_hc_post => 1,
-        );
-        push_pod_fields!(p, o, AccessMode::Write;
-            out_ids => bytes_2d_i32(p.m, p.top_k, 4), out_wts => bytes_2d_i32(p.m, p.top_k, 4),
-            out_k_eff => bytes_i32(p.m, 4), out_shared_hc_post => bytes_i32(p.m, 16),
-        );
-    }
     MoeBuildPrefillHotMetaParams => |p, o| {
         push_pod_fields!(p, o, AccessMode::Read;
             d_routed_ids => bytes_2d_i32(p.m, p.top_k, 4), d_routed_wts => bytes_2d_i32(p.m, p.top_k, 4),
@@ -658,16 +631,6 @@ impl_pod_access! {
         push_pod_fields!(p, o, AccessMode::Write;
             out_a => bytes_i32(p.num_v_heads, 2), out_b => bytes_i32(p.num_v_heads, 2), qkv_out => bytes_i32(p.channels, 2),
         );
-    }
-    GdnChunkedPrefillParams => |p, o| {
-        let v_bytes = (p.m.max(1) as u64).saturating_mul(p.v_dim.max(1)).saturating_mul(2);
-        let qkv_bytes = (p.m.max(1) as u64).saturating_mul(p.qkv_stride.max(1)).saturating_mul(2);
-        push_pod_fields!(p, o, AccessMode::Read;
-            qkv_conv => qkv_bytes, z => v_bytes,
-            a => bytes_2d_i32(p.m, p.num_v_heads, 2), b => bytes_2d_i32(p.m, p.num_v_heads, 2),
-            a_log => bytes_i32(p.num_v_heads, 4), dt_bias => bytes_i32(p.num_v_heads, 4), norm_w => 512,
-        );
-        push_pod_fields!(p, o, AccessMode::ReadWrite; rec_state => bytes_i32(p.num_v_heads, 128 * 128 * 4), out => v_bytes);
     }
     GqaFlashDecodeParams => |p, o| {
         let qb = bytes_2d_i32(p.m, p.q_dim, 2);

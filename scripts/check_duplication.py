@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Offline anti-regression guard for cross-file Rust duplication.
+"""Offline anti-regression guard for cross-file Rust and ESIMD C++ duplication.
 
-Supports two scopes:
+Supports three scopes:
 - `prod` (`rust-cpd`): PMD CPD (zero cross-file Type-2 clones at >=100 tokens,
   ignoring identifiers and literals) and jscpd (<=1.0% duplication) across
   staged production Rust sources (test files, `@generated` files, and inline
@@ -10,6 +10,9 @@ Supports two scopes:
   ignoring identifiers and literals) across all Rust test files plus extracted
   inline `#[cfg(test)]` blocks (preserving 1-based line numbers, skipping
   `@generated` files).
+- `kernels` (`kernels-cpd`): PMD CPD (zero cross-file Type-2 clones at >=100
+  tokens, ignoring identifiers and literals) across C++ ESIMD kernel sources
+  under `src/kernels/` (`*.cpp`, `*.hpp`), skipping `@generated` files.
 """
 
 from __future__ import annotations
@@ -225,17 +228,39 @@ def stage_test_rust(repo_root: Path, stage_root: Path) -> int:
     return staged
 
 
-def _scope_config(scope: str) -> tuple[str, int, str]:
+def stage_kernels_cpp(repo_root: Path, stage_root: Path) -> int:
+    kernels_dir = repo_root / "src" / "kernels"
+    if not kernels_dir.is_dir():
+        return 0
+    staged = 0
+    sources = sorted(
+        p for p in kernels_dir.iterdir() if p.is_file() and p.suffix in (".cpp", ".hpp")
+    )
+    for src in sources:
+        rel = src.relative_to(repo_root)
+        text = src.read_text(encoding="utf-8")
+        if is_generated_file(text.splitlines()[:10]):
+            continue
+        dst = stage_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(text, encoding="utf-8")
+        staged += 1
+    return staged
+
+
+def _scope_config(scope: str) -> tuple[str, int, str, str, str, str]:
     if scope == "tests":
-        return ("test-cpd", TEST_MIN_TOKENS, "test")
-    return ("rust-cpd", MIN_TOKENS, "prod")
+        return ("test-cpd", TEST_MIN_TOKENS, "test", "rust", "Rust", "crates")
+    if scope == "kernels":
+        return ("kernels-cpd", MIN_TOKENS, "kernel", "cpp", "C++", "src/kernels")
+    return ("rust-cpd", MIN_TOKENS, "prod", "rust", "Rust", "crates")
 
 
 def run_pmd_cpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int:
-    label, min_tokens, kind = _scope_config(scope)
+    label, min_tokens, kind, lang_arg, lang_name, subdir = _scope_config(scope)
     if staged_count == 0:
         print(
-            f"OK [{label}]: 0 cross-file Rust Type-2 clones "
+            f"OK [{label}]: 0 cross-file {lang_name} Type-2 clones "
             f"(pmd cpd, min-tokens={min_tokens}, 0 {kind} files)."
         )
         return 0
@@ -243,7 +268,7 @@ def run_pmd_cpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int
         "pmd",
         "cpd",
         "--language",
-        "rust",
+        lang_arg,
         "--minimum-tokens",
         str(min_tokens),
         "--ignore-identifiers",
@@ -251,7 +276,7 @@ def run_pmd_cpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int
         "--no-fail-on-error",
         "--no-fail-on-violation",
         "--dir",
-        str(stage_root / "crates"),
+        str(stage_root / subdir),
         "--format",
         "xml",
     ]
@@ -276,7 +301,7 @@ def run_pmd_cpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int
 
     if cross_clones:
         sys.stderr.write(
-            f"FAIL [{label}]: found {len(cross_clones)} cross-file Rust Type-2 clone(s) "
+            f"FAIL [{label}]: found {len(cross_clones)} cross-file {lang_name} Type-2 clone(s) "
             f"(min-tokens={min_tokens}):\n"
         )
         for lines_cnt, tokens_cnt, occs in cross_clones:
@@ -285,14 +310,14 @@ def run_pmd_cpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int
         return 1
 
     print(
-        f"OK [{label}]: 0 cross-file Rust Type-2 clones "
+        f"OK [{label}]: 0 cross-file {lang_name} Type-2 clones "
         f"(pmd cpd, min-tokens={min_tokens}, {staged_count} {kind} files)."
     )
     return 0
 
 
 def run_jscpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int:
-    label, min_tokens, kind = _scope_config(scope)
+    label, min_tokens, kind, lang_arg, lang_name, subdir = _scope_config(scope)
     if staged_count == 0:
         print(
             f"OK [{label}]: jscpd duplication 0.00% "
@@ -300,11 +325,11 @@ def run_jscpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int:
         )
         return 0
     report_dir = stage_root / ".jscpd-report"
-    threshold = "100" if scope == "tests" else str(JSCPD_MAX_PCT)
+    threshold = "100" if scope in ("tests", "kernels") else str(JSCPD_MAX_PCT)
     cmd = [
         "jscpd",
         "--format",
-        "rust",
+        lang_arg,
         "--min-tokens",
         str(min_tokens),
         "--threshold",
@@ -314,7 +339,7 @@ def run_jscpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int:
         "json",
         "--output",
         str(report_dir),
-        str(stage_root / "crates"),
+        str(stage_root / subdir),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     report_path = report_dir / "jscpd-report.json"
@@ -327,15 +352,15 @@ def run_jscpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int:
     pct = float(data["statistics"]["total"]["percentage"])
     dups = data.get("duplicates", [])
     cross_dups = [d for d in dups if d["firstFile"]["name"] != d["secondFile"]["name"]]
-    if scope == "tests":
+    if scope in ("tests", "kernels"):
         if cross_dups:
             sys.stderr.write(
-                f"FAIL [{label}]: found {len(cross_dups)} cross-file Rust test clone(s) "
+                f"FAIL [{label}]: found {len(cross_dups)} cross-file {lang_name} {kind} clone(s) "
                 f"(min-tokens={min_tokens}).\n"
             )
             return 1
         print(
-            f"OK [{label}]: 0 cross-file Rust test clones "
+            f"OK [{label}]: 0 cross-file {lang_name} {kind} clones "
             f"(jscpd, min-tokens={min_tokens}, {staged_count} {kind} files)."
         )
         return 0
@@ -353,9 +378,9 @@ def run_jscpd(stage_root: Path, staged_count: int, scope: str = "prod") -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Check Rust files for code duplication.")
+    ap = argparse.ArgumentParser(description="Check Rust and ESIMD C++ files for code duplication.")
     ap.add_argument("--tool", choices=("auto", "pmd", "jscpd"), default="auto")
-    ap.add_argument("--scope", choices=("prod", "tests"), default="prod")
+    ap.add_argument("--scope", choices=("prod", "tests", "kernels"), default="prod")
     args = ap.parse_args()
 
     tool = args.tool
@@ -371,11 +396,12 @@ def main() -> int:
     repo_root = Path.cwd().resolve()
     with tempfile.TemporaryDirectory(prefix="xedeek-cpd-") as tmp:
         stage_root = Path(tmp)
-        staged_count = (
-            stage_test_rust(repo_root, stage_root)
-            if args.scope == "tests"
-            else stage_prod_rust(repo_root, stage_root)
-        )
+        if args.scope == "tests":
+            staged_count = stage_test_rust(repo_root, stage_root)
+        elif args.scope == "kernels":
+            staged_count = stage_kernels_cpp(repo_root, stage_root)
+        else:
+            staged_count = stage_prod_rust(repo_root, stage_root)
         if tool == "pmd":
             return run_pmd_cpd(stage_root, staged_count, scope=args.scope)
         return run_jscpd(stage_root, staged_count, scope=args.scope)

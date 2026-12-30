@@ -144,7 +144,6 @@ ESIMD_INLINE void quantize_store_kv_i8_head128(const esimd::simd<float, 64>& r0,
                                    xedeek::esimd_lsc::kStoreStream64);
 }
 
-template <bool kHasQkNorm>
 ESIMD_INLINE void load_qknorm_rope_head128(const sycl::half* src, const float* norm_w,
                                            const float* rope_cos, const float* rope_sin, int pos,
                                            float eps, esimd::simd<float, 64>& r0,
@@ -152,7 +151,7 @@ ESIMD_INLINE void load_qknorm_rope_head128(const sycl::half* src, const float* n
   constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
   auto vh = esimd::block_load<sycl::half, 128>(src, kLoadProps);
   esimd::simd<float, 64> v0 = vh.select<64, 1>(0), v1 = vh.select<64, 1>(64);
-  if constexpr (kHasQkNorm) {
+  if (norm_w != nullptr) {
     apply_qknorm_head128(v0, v1, esimd::block_load<float, 64>(norm_w, kLoadProps),
                          esimd::block_load<float, 64>(norm_w + 64, kLoadProps), eps);
   }
@@ -163,16 +162,15 @@ ESIMD_INLINE void load_qknorm_rope_head128(const sycl::half* src, const float* n
   apply_rope_head128(v0, v1, c, s, r0, r1);
 }
 
-template <bool kIsQ4>
 ESIMD_INLINE void quantize_store_paged_kv_head128(const esimd::simd<float, 64>& r0,
                                                   const esimd::simd<float, 64>& r1,
                                                   const int32_t* page_table, int phys_pos, int kvh,
-                                                  int n_kv_heads, int8_t* pages,
-                                                  sycl::half* scales) {
+                                                  int n_kv_heads, int8_t* pages, sycl::half* scales,
+                                                  bool is_q4) {
   const int page_id = page_table[phys_pos / 64];
   const size_t scale_off =
       (static_cast<size_t>(page_id) * n_kv_heads + kvh) * 64u + (phys_pos % 64);
-  if constexpr (kIsQ4) {
+  if (is_q4) {
     quantize_store_kv_q4_head128(r0, r1, pages, scales, scale_off);
   } else {
     quantize_store_kv_i8_head128(r0, r1, scales, pages, scale_off);
@@ -198,15 +196,14 @@ inline sycl::event launch_rmsnorm_fast(sycl::queue& q, const sycl::half* x, cons
       });
 }
 
-template <bool kHasQkNorm, KvQuantMode kKvQuant>
 ESIMD_INLINE void fused_qknorm_rope_kvwrite_head(
     sycl::nd_item<2> item, int total_heads, const int32_t* pos_start_dev, int pos_start_imm,
     const sycl::half* qkv, int qkv_dim, int n_heads, const float* q_norm, const float* rope_cos,
     const float* rope_sin, float eps, sycl::half* q_out, int q_dim, int n_kv_heads,
     const float* k_norm, const int32_t* page_table, int8_t* k_pages, sycl::half* k_scales,
-    int kv_dim, int8_t* v_pages, sycl::half* v_scales) {
-  constexpr bool kKIsQ4 = (kKvQuant == KvQuantMode::kQ4_0);
-  constexpr bool kVIsQ4 = (kKvQuant != KvQuantMode::kQ8_0);
+    int kv_dim, int8_t* v_pages, sycl::half* v_scales, uint32_t kv_flags) {
+  const bool k_is_q4 = (kv_flags == static_cast<uint32_t>(KvQuantMode::kQ4_0));
+  const bool v_is_q4 = (kv_flags != static_cast<uint32_t>(KvQuantMode::kQ8_0));
   const int h = static_cast<int>(item.get_global_id(1));
   if (h >= total_heads) return;
   const int tok = static_cast<int>(item.get_group(0));
@@ -215,21 +212,10 @@ ESIMD_INLINE void fused_qknorm_rope_kvwrite_head(
   constexpr int kHeadDim = 128, kHalfDim = 64;
   constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
   constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream64;
-  if constexpr (!kHasQkNorm) {
-    (void)q_norm;
-    (void)k_norm;
-    (void)eps;
-  }
 
   if (h < n_heads) {
     esimd::simd<float, kHalfDim> r0, r1;
-    if constexpr (kHasQkNorm) {
-      load_qknorm_rope_head128<true>(qkv_row + h * kHeadDim, q_norm, rope_cos, rope_sin, pos, eps,
-                                     r0, r1);
-    } else {
-      load_qknorm_rope_head128<false>(qkv_row + h * kHeadDim, nullptr, rope_cos, rope_sin, pos,
-                                      0.0f, r0, r1);
-    }
+    load_qknorm_rope_head128(qkv_row + h * kHeadDim, q_norm, rope_cos, rope_sin, pos, eps, r0, r1);
     esimd::simd<sycl::half, kHeadDim> out_h;
     out_h.select<kHalfDim, 1>(0) = esimd::simd<sycl::half, kHalfDim>(r0);
     out_h.select<kHalfDim, 1>(kHalfDim) = esimd::simd<sycl::half, kHalfDim>(r1);
@@ -238,73 +224,32 @@ ESIMD_INLINE void fused_qknorm_rope_kvwrite_head(
   } else if (h < n_heads + n_kv_heads) {
     const int kvh = h - n_heads;
     esimd::simd<float, kHalfDim> r0, r1;
-    if constexpr (kHasQkNorm) {
-      load_qknorm_rope_head128<true>(qkv_row + q_dim + kvh * kHeadDim, k_norm, rope_cos, rope_sin,
-                                     pos, eps, r0, r1);
-    } else {
-      load_qknorm_rope_head128<false>(qkv_row + q_dim + kvh * kHeadDim, nullptr, rope_cos, rope_sin,
-                                      pos, 0.0f, r0, r1);
-    }
-    quantize_store_paged_kv_head128<kKIsQ4>(r0, r1, page_table, pos, kvh, n_kv_heads, k_pages,
-                                            k_scales);
+    load_qknorm_rope_head128(qkv_row + q_dim + kvh * kHeadDim, k_norm, rope_cos, rope_sin, pos, eps,
+                             r0, r1);
+    quantize_store_paged_kv_head128(r0, r1, page_table, pos, kvh, n_kv_heads, k_pages, k_scales,
+                                    k_is_q4);
   } else {
     const int kvh = h - n_heads - n_kv_heads;
     auto vh = esimd::block_load<sycl::half, kHeadDim>(qkv_row + q_dim + kv_dim + kvh * kHeadDim,
                                                       kLoadProps);
-    quantize_store_paged_kv_head128<kVIsQ4>(vh.select<kHalfDim, 1>(0),
-                                            vh.select<kHalfDim, 1>(kHalfDim), page_table, pos, kvh,
-                                            n_kv_heads, v_pages, v_scales);
+    quantize_store_paged_kv_head128(vh.select<kHalfDim, 1>(0), vh.select<kHalfDim, 1>(kHalfDim),
+                                    page_table, pos, kvh, n_kv_heads, v_pages, v_scales, v_is_q4);
   }
 }
 
-template <bool kHasKvWindow, bool kHasQkNorm = true, KvQuantMode kKvQuant = KvQuantMode::kQ8_0>
 inline sycl::event launch_fused_qknorm_rope_kvwrite_impl(
-    sycl::queue& q, const sycl::half* qkv, const float* q_norm, const float* k_norm,
-    const float* rope_cos, const float* rope_sin, sycl::half* q_out, int8_t* k_pages,
-    sycl::half* k_scales, int8_t* v_pages, sycl::half* v_scales, const int32_t* page_table, int m,
-    int pos_start_imm, const int32_t* pos_start_dev, int n_heads, int n_kv_heads, float eps,
-    int kv_sink, int kv_window) {
-  static_assert(!kHasKvWindow, "SWA KV-window path uses dedicated esimd_swa_attn kernels");
-  (void)kv_sink;
-  (void)kv_window;
-  constexpr int kHeadDim = 128;
-  const int total_heads = n_heads + 2 * n_kv_heads;
-  const int q_dim = n_heads * kHeadDim, kv_dim = n_kv_heads * kHeadDim;
-  const int qkv_dim = q_dim + 2 * kv_dim;
+    sycl::queue& q, const ::xedeek::FusedQknormRopeKvwriteParams& p, int m) {
   constexpr size_t kLocal = 8u;
-  const size_t global_h = ((static_cast<size_t>(total_heads) + kLocal - 1u) / kLocal) * kLocal;
-  const sycl::nd_range<2> grid(sycl::range<2>(static_cast<size_t>(m), global_h),
-                               sycl::range<2>(1u, kLocal));
-
-  const ::xedeek::FusedQknormRopeKvwriteParams p{
-      qkv,
-      kHasQkNorm ? q_norm : nullptr,
-      kHasQkNorm ? k_norm : nullptr,
-      rope_cos,
-      rope_sin,
-      q_out,
-      page_table,
-      k_pages,
-      k_scales,
-      v_pages,
-      v_scales,
-      pos_start_dev,
-      total_heads,
-      pos_start_imm,
-      qkv_dim,
-      n_heads,
-      q_dim,
-      n_kv_heads,
-      kv_dim,
-      kHasQkNorm ? eps : 0.0f,
-  };
+  const size_t global_h = ((static_cast<size_t>(p.total_heads) + kLocal - 1u) / kLocal) * kLocal;
+  const sycl::nd_range<2> grid =
+      esimd_lsc::nd_range_2d(static_cast<size_t>(m), global_h, 1u, kLocal);
   return q.parallel_for(grid, [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-    fused_qknorm_rope_kvwrite_head<kHasQkNorm, kKvQuant>(
+    fused_qknorm_rope_kvwrite_head(
         item, p.total_heads, p.pos_start_dev, p.pos_start_imm,
         static_cast<const sycl::half*>(p.qkv), p.qkv_dim, p.n_heads, p.q_norm, p.rope_cos,
         p.rope_sin, p.eps, static_cast<sycl::half*>(p.q_out), p.q_dim, p.n_kv_heads, p.k_norm,
         p.page_table, p.k_pages, static_cast<sycl::half*>(p.k_scales), p.kv_dim, p.v_pages,
-        static_cast<sycl::half*>(p.v_scales));
+        static_cast<sycl::half*>(p.v_scales), p.flags);
   });
 }
 
@@ -392,16 +337,7 @@ sycl::event launch_rmsnorm(sycl::queue& q, const sycl::half* x, const float* wei
 }
 
 void anchor_norms_rope_kernels(void (**out)()) {
-  auto anchor_kv = [&](auto kv_tag) {
-    constexpr KvQuantMode kKv = decltype(kv_tag)::value;
-    *out++ = reinterpret_cast<void (*)()>(
-        &detail::launch_fused_qknorm_rope_kvwrite_impl<false, false, kKv>);
-    *out++ = reinterpret_cast<void (*)()>(
-        &detail::launch_fused_qknorm_rope_kvwrite_impl<false, true, kKv>);
-  };
-  anchor_kv(std::integral_constant<KvQuantMode, KvQuantMode::kQ8_0>{});
-  anchor_kv(std::integral_constant<KvQuantMode, KvQuantMode::kQ4_0>{});
-  anchor_kv(std::integral_constant<KvQuantMode, KvQuantMode::kK8V4>{});
+  anchor_fns(out, &detail::launch_fused_qknorm_rope_kvwrite_impl);
 }
 
 sycl::event launch_capture_aux_slice(sycl::queue& q, const sycl::half* residual,

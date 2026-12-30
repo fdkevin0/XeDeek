@@ -12,9 +12,8 @@ use crate::ops_common::{
 };
 use crate::pack::pod_abi::{
     FusedQknormRopeKvwriteParams, Gqa256Params, GqaFlashDecodeParams, GqaSparseDecode256Params,
-    GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, QknormPropeKvwriteParams,
-    QknormPropeKvwriteWithIdxParams, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams,
-    QsaStepBuffer,
+    GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, QknormPropeKvwriteWithIdxParams,
+    QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
@@ -73,7 +72,7 @@ impl AttnKernels<'_> {
     pub fn qknorm_prope_kvwrite<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &QknormPropeKvwriteParams,
+        p: &FusedQknormRopeKvwriteParams,
         m: i32,
         kv_quant: KvQuantMode,
         signal: Option<&Event>,
@@ -102,8 +101,10 @@ impl AttnKernels<'_> {
         params.qkv_dim = q_dim + 2 * kv_dim;
         params.q_dim = q_dim;
         params.kv_dim = kv_dim;
+        params.flags = kv_quant.index() as u32;
+        params.pad = 0;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::PropeKvwrite { has_qk_norm, kv_idx: kv_quant.index() },
+            self.0, sink, hot: HotKernel::PropeKvwrite,
             2d((8, 1), (ceil_div(total_heads, 8) as u32, m as u32)), &params, signal, wait
         )
     }
@@ -143,9 +144,9 @@ impl AttnKernels<'_> {
         params.head_wgs = head_wgs;
         params.qkv_wgs = qkv_wgs;
         params.inv_compress = 1.0f32 / (p.idx_compress as f32);
-        params.pad = 0;
+        params.flags = kv_quant.index() as u32;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::PropeKvwriteWithIdx { has_qk_norm, kv_idx: kv_quant.index() },
+            self.0, sink, hot: HotKernel::PropeKvwriteWithIdx,
             1d(8, (qkv_wgs + 1) as u32), &params, signal, wait
         )
     }
@@ -161,7 +162,7 @@ impl AttnKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         check_gqa_dims("gqa_decode_256", p.m, p.n_heads, p.n_kv_heads)?;
-        let (has_gate, gate_idx) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
+        let (has_gate, gate_flags) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
         let mut params = *p;
         if !has_gate {
             params.attn_gate = 0;
@@ -169,9 +170,9 @@ impl AttnKernels<'_> {
         params.gqa_ratio = p.n_heads / p.n_kv_heads;
         params.q_dim = p.n_heads * 256;
         params.q_wg_tiles = 0;
-        params.pad = 0;
+        params.flags = gate_flags;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::Gqa256Decode { gate_idx, kv_idx: kv_quant.index() },
+            self.0, sink, hot: HotKernel::Gqa256Decode { kv_idx: kv_quant.index() },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32), &params, signal, wait
         )
     }
@@ -192,7 +193,7 @@ impl AttnKernels<'_> {
         m: i32,
         n_heads: i32,
         n_kv_heads: i32,
-        s1_keys: (HotKernel, HotKernel),
+        hot_s1: HotKernel,
         args_s1: &LaunchArgs,
         split_scratch: u64,
         attn_gate: Option<u64>,
@@ -203,11 +204,7 @@ impl AttnKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         let gqa_ratio = n_heads / n_kv_heads;
-        let (sub_splits, hot_s1) = if gqa_ratio <= 8 {
-            (8u32, s1_keys.0)
-        } else {
-            (4u32, s1_keys.1)
-        };
+        let sub_splits = if gqa_ratio <= 8 { 8u32 } else { 4u32 };
         let k_s1 = self.0.hot_kernel(hot_s1)?;
         sink.launch_1d(
             k_s1,
@@ -218,16 +215,17 @@ impl AttnKernels<'_> {
             wait,
         )?;
         sink.append_barrier()?;
-        let (has_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
+        let (has_gate, gate_flags) = resolve_gate(attn_gate, gate_type);
         let q_bytes = bytes_2d_i32(m, n_heads * 256, 2);
         let sc_bytes =
             Self::gqa_decode_256_split_scratch_bytes(m as usize, n_heads as usize) as u64;
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::Gqa256DecodeSplitS2 { gate_idx },
+            self.0, sink, hot: HotKernel::Gqa256DecodeSplitS2,
             1d(8, (m * n_heads * 4) as u32),
             [
                 i32: n_heads, i32: m, r_ptr: (split_scratch, sc_bytes), i32: n_heads * 256,
-                if has_gate => { r_opt: (attn_gate, q_bytes) }, w_ptr: (attn_out, q_bytes),
+                i32: gate_flags as i32, r_opt: (if has_gate { attn_gate } else { None }, q_bytes),
+                w_ptr: (attn_out, q_bytes),
             ],
             signal, &[]
         )
@@ -254,24 +252,23 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
+        let sub_splits = if gqa_ratio <= 8 { 8u32 } else { 4u32 };
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
         params_s1.out = split_scratch;
         params_s1.gqa_ratio = gqa_ratio;
         params_s1.q_dim = p.n_heads * 256;
         params_s1.q_wg_tiles = 0;
-        params_s1.pad = 0;
+        params_s1.flags = sub_splits;
         let args_s1 = launch_args![pod_struct: &params_s1];
-        let kv_idx = kv_quant.index();
         self.launch_split_s1_s2(
             sink,
             p.m,
             p.n_heads,
             p.n_kv_heads,
-            (
-                HotKernel::Gqa256DecodeSplitS1 { kv_idx },
-                HotKernel::Gqa256DecodeSplitS1Sub4 { kv_idx },
-            ),
+            HotKernel::Gqa256DecodeSplitS1 {
+                kv_idx: kv_quant.index(),
+            },
             &args_s1,
             split_scratch,
             opt_ptr(p.attn_gate),
@@ -308,22 +305,23 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_sparse_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
+        let sub_splits = if gqa_ratio <= 8 { 8u32 } else { 4u32 };
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
         params_s1.out = split_scratch;
         params_s1.gqa_ratio = gqa_ratio;
         params_s1.q_dim = p.n_heads * 256;
+        params_s1.flags = sub_splits;
+        params_s1.pad = 0;
         let args_s1 = launch_args![pod_struct: &params_s1];
-        let kv_idx = kv_quant.index();
         self.launch_split_s1_s2(
             sink,
             p.m,
             p.n_heads,
             p.n_kv_heads,
-            (
-                HotKernel::Gqa256SparseDecodeSplitS1 { kv_idx },
-                HotKernel::Gqa256SparseDecodeSplitS1Sub4 { kv_idx },
-            ),
+            HotKernel::Gqa256SparseDecodeSplitS1 {
+                kv_idx: kv_quant.index(),
+            },
             &args_s1,
             split_scratch,
             opt_ptr(p.attn_gate),
@@ -366,23 +364,22 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_usm_sparse_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
+        let sub_splits = if gqa_ratio <= 8 { 8u32 } else { 4u32 };
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
         params_s1.out = split_scratch;
         params_s1.gqa_ratio = gqa_ratio;
         params_s1.q_dim = p.n_heads * 256;
-        params_s1.pad = 0;
+        params_s1.flags = sub_splits;
         let args_s1 = launch_args![pod_struct: &params_s1];
-        let kv_idx = kv_quant.index();
         self.launch_split_s1_s2(
             sink,
             p.m,
             p.n_heads,
             p.n_kv_heads,
-            (
-                HotKernel::Gqa256UsmSparseDecodeSplitS1 { kv_idx },
-                HotKernel::Gqa256UsmSparseDecodeSplitS1Sub4 { kv_idx },
-            ),
+            HotKernel::Gqa256UsmSparseDecodeSplitS1 {
+                kv_idx: kv_quant.index(),
+            },
             &args_s1,
             split_scratch,
             opt_ptr(p.attn_gate),
@@ -410,15 +407,17 @@ impl AttnKernels<'_> {
             "gqa_sparse_decode_256 invalid stride={}",
             p.row_slot_stride
         );
-        let (has_gate, gate_idx) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
+        let (has_gate, gate_flags) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
         let mut params = *p;
         if !has_gate {
             params.attn_gate = 0;
         }
         params.gqa_ratio = p.n_heads / p.n_kv_heads;
         params.q_dim = p.n_heads * 256;
+        params.flags = gate_flags;
+        params.pad = 0;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::Gqa256SparseDecode { gate_idx, kv_idx: kv_quant.index() },
+            self.0, sink, hot: HotKernel::Gqa256SparseDecode { kv_idx: kv_quant.index() },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32), &params, signal, wait
         )
     }
@@ -440,16 +439,16 @@ impl AttnKernels<'_> {
             p.row_slot_stride,
             p.vram_cap_tokens
         );
-        let (has_gate, gate_idx) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
+        let (has_gate, gate_flags) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
         let mut params = *p;
         if !has_gate {
             params.attn_gate = 0;
         }
         params.gqa_ratio = p.n_heads / p.n_kv_heads;
         params.q_dim = p.n_heads * 256;
-        params.pad = 0;
+        params.flags = gate_flags;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { gate_idx, kv_idx: kv_quant.index() },
+            self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { kv_idx: kv_quant.index() },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32), &params, signal, wait
         )
     }
@@ -475,13 +474,15 @@ impl AttnKernels<'_> {
         };
         let use_group =
             !use_split1 && p.m > 1 && p.m * p.n_kv_heads >= 32 && matches!(gqa_ratio, 2 | 4 | 5);
-        let split_kv = if p.m == 1 { 16 } else { 8 };
         let total_items = (p.m as u64) * (p.n_heads as u64);
         let kv_idx = kv_quant.index();
 
         let (key, local, groups) = if use_split1 {
             (
-                HotKernel::GqaFlashDecodingSlm { sk_idx: 0, kv_idx },
+                HotKernel::GqaFlashDecodingSlm {
+                    sk16: false,
+                    kv_idx,
+                },
                 16u32,
                 check_grid_u32("gqa_flash_decoding", total_items.div_ceil(16))?,
             )
@@ -498,11 +499,8 @@ impl AttnKernels<'_> {
             )
         } else {
             (
-                HotKernel::GqaFlashDecodingSlm {
-                    sk_idx: if split_kv == 8 { 1 } else { 2 },
-                    kv_idx,
-                },
-                split_kv as u32,
+                HotKernel::GqaFlashDecodingSlm { sk16: true, kv_idx },
+                16u32,
                 (p.m * p.n_heads) as u32,
             )
         };
@@ -545,7 +543,7 @@ impl AttnKernels<'_> {
         kv_quant: KvQuantMode,
     ) -> L0Result<()> {
         check_gqa_dims("gqa_prefill_256", p.m, p.n_heads, p.n_kv_heads)?;
-        let (has_gate, gate_idx) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
+        let (has_gate, gate_flags) = resolve_gate(opt_ptr(p.attn_gate), gate_type);
         let q_wg_tiles = ceil_div(p.m, 32);
         let mut params = *p;
         if !has_gate {
@@ -555,9 +553,9 @@ impl AttnKernels<'_> {
         params.gqa_ratio = p.n_heads / p.n_kv_heads;
         params.q_dim = p.n_heads * 256;
         params.q_wg_tiles = q_wg_tiles;
-        params.pad = 0;
+        params.flags = gate_flags;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::Gqa256Prefill { gate_idx, kv_idx: kv_quant.index() },
+            self.0, sink, hot: HotKernel::Gqa256Prefill { kv_idx: kv_quant.index() },
             1d(16, p.n_heads * q_wg_tiles), &params
         )
     }
@@ -588,8 +586,10 @@ impl AttnKernels<'_> {
         params.qkv_dim = q_dim + 2 * kv_dim;
         params.q_dim = q_dim;
         params.kv_dim = kv_dim;
+        params.flags = kv_quant.index() as u32;
+        params.pad = 0;
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::FusedQknormRopeKvwrite { has_qk_norm, kv_idx: kv_quant.index() },
+            self.0, sink, hot: HotKernel::FusedQknormRopeKvwrite,
             2d((8, 1), (ceil_div(total_heads, 8) as u32, m as u32)), &params
         )
     }

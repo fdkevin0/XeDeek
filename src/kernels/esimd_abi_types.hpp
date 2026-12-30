@@ -141,6 +141,18 @@ struct W4A16G32AsymSpec {
   }
 };
 
+// Anchor one or more kernel launcher functions without repeating cast boilerplate.
+template <typename... Fns>
+inline void anchor_fns(void (**&out)(), Fns... fns) noexcept {
+  ((*out++ = reinterpret_cast<void (*)()>(fns)), ...);
+}
+
+// Invoke `f(std::integral_constant<int, V>{})` for each compile-time integer constant `V`.
+template <int... Vs, typename F>
+inline void for_each_c(F&& f) {
+  (f(std::integral_constant<int, Vs>{}), ...);
+}
+
 }  // namespace xedeek
 
 #include "kernels/esimd_pod_abi_gen.hpp"

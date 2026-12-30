@@ -2,9 +2,9 @@ use std::rc::Rc;
 
 use half::f16;
 use xedeek_gpu::{
-    AttnGateType, AttnKernels, DhcWeightFormat, GdnAbConv1dSiluParams, GdnConv1dArgs, GdnKernels,
-    GdnRestoreReplay36lParams, Gqa256Params, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
-    KvQuantMode, MiscKernels, PagedKvBufs, QknormPropeKvwriteParams,
+    AttnGateType, AttnKernels, DhcWeightFormat, FusedQknormRopeKvwriteParams,
+    GdnAbConv1dSiluParams, GdnConv1dArgs, GdnKernels, GdnRestoreReplay36lParams, Gqa256Params,
+    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, KvQuantMode, MiscKernels, PagedKvBufs,
     QknormPropeKvwriteWithIdxParams, QsaIndexerPrepQkParams,
 };
 
@@ -21,8 +21,8 @@ fn qknorm_prope_params(
     q_out: u64,
     kv: PagedKvBufs,
     d: (i32, usize, usize),
-) -> QknormPropeKvwriteParams {
-    pod!(QknormPropeKvwriteParams;
+) -> FusedQknormRopeKvwriteParams {
+    pod!(FusedQknormRopeKvwriteParams;
         qkv = qkv, q_norm = norms.0, k_norm = norms.1, rope_cos = rope.0, rope_sin = rope.1,
         q_out = q_out, k_pages = kv.k_pages, k_scales = kv.k_scales, v_pages = kv.v_pages,
         v_scales = kv.v_scales, page_table = kv.page_table, pos_start_imm = d.0,

@@ -18,22 +18,10 @@ namespace {
 ESIMD_INLINE void dpas8_w4_g32_asym_uncached(const uint32_t* w64_ptr, const sycl::half* sm32_ptr,
                                              esimd::simd<float, 64>& C0,
                                              esimd::simd<float, 64>& C1) {
-  esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(sm32_ptr, kScaleProps);
-  const esimd::simd<sycl::half, 16> d_h = sm32.select<16, 1>(0);
-  const esimd::simd<sycl::half, 16> m_h = sm32.select<16, 1>(16);
-
-#pragma nounroll
-  for (int ks = 0; ks < 2; ++ks) {
-    const auto A = esimd::slm_block_load<sycl::half, 128>(static_cast<uint32_t>(ks) * 256u);
-    const auto w32 = esimd::block_load<uint32_t, 32>(w64_ptr + ks * 32, kWeightUncachedProps);
-    esimd::simd<sycl::half, 128> B0, B1;
-    unpack_w4_g32_asym_k16_to_vnni(w32, d_h, m_h, B0, B1);
-    C0 = xmx::dpas<8, 8, float>(C0, B0, A);
-    C1 = xmx::dpas<8, 8, float>(C1, B1, A);
-  }
+  esimd_quant::dpas8_w4_g32_asym_slm_a_impl(w64_ptr, sm32_ptr, kWeightUncachedProps, C0, C1);
 }
 
-template <bool kIsGateUp, bool kSoftcap>
+template <bool kIsGateUp>
 ESIMD_INLINE void moe_w4_g32_asym_grouped_xmx_body(
     sycl::nd_item<1> item, int wgs_per_group, const int32_t* group_slots,
     const int32_t* group_tok_cnt, int num_tiles, const uint32_t* experts_qw,
@@ -45,17 +33,14 @@ ESIMD_INLINE void moe_w4_g32_asym_grouped_xmx_body(
   constexpr int kLocal = 16;
   esimd::slm_init<512u>();
 
-  const int wg_id = static_cast<int>(item.get_group(0));
-  const int g = wg_id / wgs_per_group;
-  const int wg_in_g = wg_id - g * wgs_per_group;
-  const int32_t slot = group_slots[g];
-  const int cnt = group_tok_cnt[g];
-  if (slot < 0 || cnt <= 0) return;
-
-  const int lid = static_cast<int>(item.get_local_id(0));
-  const int nt = wg_in_g * kLocal + lid;
-  const bool valid_nt = (nt < num_tiles);
-  const int safe_nt = valid_nt ? nt : 0;
+  int g = 0, cnt = 0, lid = 0, nt = 0, safe_nt = 0;
+  int32_t slot = -1;
+  bool valid_nt = false;
+  if (!moe_detail::grouped_xmx_header<kLocal>(item, wgs_per_group, group_slots, group_tok_cnt,
+                                              num_tiles, g, slot, cnt, lid, nt, valid_nt,
+                                              safe_nt)) {
+    return;
+  }
 
   const uint32_t* slot_qw = moe_detail::expert_plane(experts_qw, slot, expert_qw_stride);
   const sycl::half* slot_sm = moe_detail::expert_plane(experts_sm, slot, expert_sm_stride);
@@ -123,9 +108,7 @@ ESIMD_INLINE void moe_w4_g32_asym_grouped_xmx_body(
           const auto g_row = moe_detail::join_dpas_row16(c0_0, c0_1, r);
           const auto u_row = moe_detail::join_dpas_row16(c1_0, c1_1, r);
           const esimd::simd<sycl::half, kTileN> h_out =
-              kSoftcap ? esimd::simd<sycl::half, kTileN>(
-                             moe_detail::inkling_swiglu16<true>(g_row, u_row, gate_cap, up_cap))
-                       : moe_detail::eval_swiglu16<false>(g_row, u_row, 0.0f, 0.0f);
+              moe_detail::eval_swiglu16(g_row, u_row, gate_cap, up_cap);
           esimd::block_store<sycl::half, kTileN>(out_mat + dst_off, h_out, kStoreProps);
         } else {
           const auto y_row = moe_detail::join_dpas_row16(c0_0, c0_1, r) * g_wts[tok_base + r];
@@ -142,7 +125,7 @@ ESIMD_INLINE void moe_w4_g32_asym_grouped_xmx_body(
 // ---------------------------------------------------------------------------
 // 1. M = 1 Active-Expert Fused Gate + Up + (Softcapped) SwiGLU
 // ---------------------------------------------------------------------------
-template <int SPLIT_K, bool SOFTCAP>
+template <int SPLIT_K>
 inline sycl::event launch_moe_w4a16_g32_asym_gate_up_swiglu_impl(
     sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw, const sycl::half* experts_sm,
     const int32_t* active_expert_ids, sycl::half* out_mid, int num_active, int inter, int hidden,
@@ -173,8 +156,8 @@ inline sycl::event launch_moe_w4a16_g32_asym_gate_up_swiglu_impl(
       hidden / kGroup,
       static_cast<int>(W4A16G32AsymSpec::padded_k_groups(hidden)),
       inter,
-      SOFTCAP ? gate_cap : 0.0f,
-      SOFTCAP ? up_cap : 0.0f,
+      gate_cap,
+      up_cap,
       0u,
   };
 
@@ -200,25 +183,9 @@ inline sycl::event launch_moe_w4a16_g32_asym_gate_up_swiglu_impl(
           const sycl::half* slot_sm = moe_detail::expert_plane(
               static_cast<const sycl::half*>(p.experts_sc), slot, p.expert_sc_stride);
           const sycl::half* x_ptr = static_cast<const sycl::half*>(p.x);
-          const size_t p_kg = static_cast<size_t>(p.padded_k_groups);
-#pragma nounroll
-          for (int branch = 0; branch < 2; ++branch) {
-            const size_t tile_idx = static_cast<size_t>(2 * nt + branch);
-            const size_t w_base = tile_idx * p_kg * 64u;
-            const size_t s_base = tile_idx * p_kg * 32u;
-            esimd::simd<float, kTileN> acc = 0.0f;
-            for (int kg = kg_begin; kg < kg_end; ++kg) {
-              acc += w4_g32_asym_kgroup_dot16(x_ptr + static_cast<size_t>(kg) * kGroup,
-                                              slot_qw + w_base + static_cast<size_t>(kg) * 64u,
-                                              slot_sm + s_base + static_cast<size_t>(kg) * 32u,
-                                              kWeightUncachedProps, kScaleProps);
-            }
-            if (branch == 0) {
-              gate_acc = acc;
-            } else {
-              up_acc = acc;
-            }
-          }
+          esimd_quant::w4_g32_asym_gate_up_m1_accum(
+              x_ptr, slot_qw, slot_sm, nt, static_cast<size_t>(p.padded_k_groups), kg_begin, kg_end,
+              kWeightUncachedProps, gate_acc, up_acc);
         }
         if constexpr (SPLIT_K > 1) {
           const uint32_t my_off = static_cast<uint32_t>(lid) * kPairBytes;
@@ -232,9 +199,7 @@ inline sycl::event launch_moe_w4a16_g32_asym_gate_up_swiglu_impl(
         }
         if (valid_tile) {
           const esimd::simd<sycl::half, kTileN> h_out =
-              SOFTCAP ? esimd::simd<sycl::half, kTileN>(moe_detail::inkling_swiglu16<true>(
-                            gate_acc, up_acc, p.act_p0, p.act_p1))
-                      : moe_detail::eval_swiglu16<false>(gate_acc, up_acc, 0.0f, 0.0f);
+              moe_detail::eval_swiglu16(gate_acc, up_acc, p.act_p0, p.act_p1);
           esimd::block_store<sycl::half, kTileN>(
               static_cast<sycl::half*>(p.out_mid) +
                   static_cast<size_t>(expert_idx) * static_cast<size_t>(p.inter) +
@@ -343,7 +308,6 @@ inline sycl::event launch_moe_w4a16_g32_asym_down_accum_impl(
 // ---------------------------------------------------------------------------
 // 3. Grouped Multi-Token XMX DPAS Gate+Up+SwiGLU & Down Stage 1
 // ---------------------------------------------------------------------------
-template <bool SOFTCAP>
 inline sycl::event launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmx(
     sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw, const sycl::half* experts_sm,
     const int32_t* group_slots, const int32_t* group_tok_cnt, const int32_t* group_tok_ids,
@@ -377,20 +341,20 @@ inline sycl::event launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmx(
       static_cast<int>(W4A16G32AsymSpec::padded_k_groups(hidden)),
       inter,
       hidden,
-      SOFTCAP ? gate_cap : 0.0f,
-      SOFTCAP ? up_cap : 0.0f,
+      gate_cap,
+      up_cap,
   };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
       [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        moe_w4_g32_asym_grouped_xmx_body<true, SOFTCAP>(
+        moe_w4_g32_asym_grouped_xmx_body<true>(
             item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_tiles, p.experts_qw,
             p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
             p.num_k_groups, p.padded_k_groups, p.group_tok_ids, p.group_stride, p.group_pair_ids,
-            nullptr, p.hidden, static_cast<const sycl::half*>(p.x), SOFTCAP ? p.act_p0 : 0.0f,
-            SOFTCAP ? p.act_p1 : 0.0f, static_cast<sycl::half*>(p.out_mid), p.inter);
+            nullptr, p.hidden, static_cast<const sycl::half*>(p.x), p.act_p0, p.act_p1,
+            static_cast<sycl::half*>(p.out_mid), p.inter);
       });
 }
 
@@ -432,7 +396,7 @@ inline sycl::event launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
       [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        moe_w4_g32_asym_grouped_xmx_body<false, false>(
+        moe_w4_g32_asym_grouped_xmx_body<false>(
             item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_n_tiles, p.experts_qw,
             p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
             p.num_k_groups, p.padded_k_groups, p.group_pair_ids, p.group_stride, p.group_pair_ids,
@@ -442,20 +406,12 @@ inline sycl::event launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1(
 }
 
 void anchor_moe_w4a16_g32_asym_kernels(void (**out)()) {
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_gate_up_swiglu_impl<1, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_gate_up_swiglu_impl<4, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_gate_up_swiglu_impl<8, false>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_gate_up_swiglu_impl<1, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_gate_up_swiglu_impl<4, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_gate_up_swiglu_impl<8, true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_down_accum_impl<1>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_down_accum_impl<2>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_down_accum_impl<4>);
-  *out++ =
-      reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmx<false>);
-  *out++ =
-      reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmx<true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1);
+  for_each_c<1, 8>(
+      [&](auto sk) { anchor_fns(out, &launch_moe_w4a16_g32_asym_gate_up_swiglu_impl<sk>); });
+  for_each_c<1, 2>(
+      [&](auto sk) { anchor_fns(out, &launch_moe_w4a16_g32_asym_down_accum_impl<sk>); });
+  anchor_fns(out, &launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmx,
+             &launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1);
 }
 
 }  // namespace xedeek::kernels::moe_slots_v1_abi

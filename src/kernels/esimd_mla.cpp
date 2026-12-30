@@ -1523,9 +1523,8 @@ sycl::event launch_mla_silu_mul_f16(sycl::queue& q, const sycl::half* gate, cons
   const int num_chunks = inter / kChunk;
   const int num_wgs = (num_chunks + kLocal - 1) / kLocal;
   return q.parallel_for(
-      sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(num_wgs) * kLocal),
-          sycl::range<2>(1u, static_cast<size_t>(kLocal))),
+      esimd_lsc::nd_range_2d(static_cast<size_t>(m), static_cast<size_t>(num_wgs) * kLocal, 1u,
+                             kLocal),
       [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         const int tok = static_cast<int>(item.get_group(0));
         const int cid = static_cast<int>(item.get_global_id(1));

@@ -618,7 +618,7 @@ fn compiled_qwen3_dense_modes_and_strict_boundaries() {
     check_run!(
         h.env,
         h.sgl(4, 12, MoePass::Verify),
-        "gqa_flash_decoding fused_gate_up_silu_verify",
+        "gqa_flash_decoding w4a16_dpas_verify fused_gate_up_silu",
         ""
     );
     h.kv_quant = KvQuantMode::K8V4;
@@ -867,8 +867,8 @@ fn compiled_dc_box_sparse_decode_gqa256_strict() {
         s3,
         (
             "qknorm_prope_kvwrite",
-            core::mem::offset_of!(xedeek_gpu::QknormPropeKvwriteParams, page_table),
-            core::mem::offset_of!(xedeek_gpu::QknormPropeKvwriteParams, pos_start_imm),
+            core::mem::offset_of!(xedeek_gpu::FusedQknormRopeKvwriteParams, page_table),
+            core::mem::offset_of!(xedeek_gpu::FusedQknormRopeKvwriteParams, pos_start_imm),
         ),
         (
             "gqa_decode_256",
@@ -961,8 +961,8 @@ fn compiled_multimodal_1stream_and_per_slot_mrope_strict() {
         &h256.env,
         s1,
         "qknorm_prope_kvwrite",
-        core::mem::offset_of!(xedeek_gpu::QknormPropeKvwriteParams, rope_cos),
-        core::mem::offset_of!(xedeek_gpu::QknormPropeKvwriteParams, rope_sin),
+        core::mem::offset_of!(xedeek_gpu::FusedQknormRopeKvwriteParams, rope_cos),
+        core::mem::offset_of!(xedeek_gpu::FusedQknormRopeKvwriteParams, rope_sin),
     );
     assert_eq!(got256, vec![mm_rope256, base_rope256]);
 }

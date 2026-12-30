@@ -68,11 +68,12 @@ ESIMD_INLINE void dhc4_store_silu_quarter(sycl::half* dst, const esimd::simd<flo
                                      kStoreProps);
 }
 
-template <int M_TILE, int kLocal>
-ESIMD_INLINE void dhc4_down_slm_reduce_store(int lid, int nt, int up_k_pad, uint32_t kRowBytes,
-                                             uint32_t kThreadSlmBytes, sycl::half* out_mid_pad) {
+template <int kLocal>
+ESIMD_INLINE void dhc4_down_slm_reduce_store(int lid, int active_m, int nt, int up_k_pad,
+                                             uint32_t kRowBytes, uint32_t kThreadSlmBytes,
+                                             sycl::half* out_mid_pad) {
   esimd::barrier();
-  if (lid < M_TILE) {
+  if (lid < active_m) {
     esimd::simd<float, 16> sum =
         esimd::slm_block_load<float, 16>(static_cast<uint32_t>(lid) * kRowBytes);
 #pragma unroll
@@ -144,9 +145,10 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
     bool has_prev, const float* prev_h_post, const sycl::half* prev_block_out, bool write_prev,
     bool do_inject, sycl::half* x_hc_injected_out, float inv_h, float eps, int hc_h,
     const sycl::half* inject_w_f16, float* out_post, int num_k_groups, const uint32_t* down_w,
-    const sycl::half* down_s) {
-  static_assert(M_TILE >= 1 && M_TILE <= 8, "M_TILE must be in [1, 8]");
+    const sycl::half* down_s, int m_in) {
+  static_assert(M_TILE == 1 || M_TILE == 4 || M_TILE == 8, "M_TILE must be 1, 4, or 8");
   static_assert(STREAM_THREADS == 8 || STREAM_THREADS == 10, "STREAM_THREADS must be 8 or 10");
+  const int active_m = (M_TILE == 1) ? 1 : m_in;
   constexpr int kLocal = 4 * STREAM_THREADS;  // 32 or 40 threads/WG
   static_assert(Q8G128Spec::kTileN == W4A16G128Spec::kTileN, "W4 and Q8 must share kTileN");
   static_assert(Q8G128Spec::kGroupSize == W4A16G128Spec::kGroupSize,
@@ -175,7 +177,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
   if (wg >= num_down_tiles) {
     const int role2_idx = wg - num_down_tiles;
     const int tok = (M_TILE == 1) ? 0 : role2_idx;
-    if (up_k_pad > lowrank && role2_idx < M_TILE) {
+    if (up_k_pad > lowrank && role2_idx < active_m) {
       const int pad_tiles = (up_k_pad - lowrank) / kTileN;
       const esimd::simd<sycl::half, kTileN> z16 = sycl::half(0.0f);
       for (int pt = lid; pt < pad_tiles; pt += kLocal) {
@@ -344,8 +346,10 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
           for (int c = s_lane * 128; c < hidden; c += STREAM_THREADS * 128) {
 #pragma unroll
             for (int r = 0; r < M_TILE; ++r) {
-              const size_t off = (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_grp)) * h_sz +
-                                 static_cast<size_t>(c);
+              const int rr = (r < active_m) ? r : 0;
+              const size_t off =
+                  (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s_grp)) * h_sz +
+                  static_cast<size_t>(c);
               esimd::simd<sycl::half, 128> xh =
                   esimd::block_load<sycl::half, 128>(x_hc + off, kActProps);
               const esimd::simd<float, 32> x0 = xh.select<32, 1>(0);
@@ -358,7 +362,8 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
         } else if (M_TILE <= 4 && hidden == STREAM_THREADS * 256) {
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
-            const size_t base = (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_grp)) * h_sz +
+            const int rr = (r < active_m) ? r : 0;
+            const size_t base = (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s_grp)) * h_sz +
                                 static_cast<size_t>(s_lane * 256);
             esimd::simd<sycl::half, 64> h0 =
                 esimd::block_load<sycl::half, 64>(x_hc + base + 0, kActProps);
@@ -379,8 +384,10 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
           for (int c = s_lane * 32; c < hidden; c += 4 * kStep) {
 #pragma unroll
             for (int r = 0; r < M_TILE; ++r) {
-              const size_t off = (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_grp)) * h_sz +
-                                 static_cast<size_t>(c);
+              const int rr = (r < active_m) ? r : 0;
+              const size_t off =
+                  (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s_grp)) * h_sz +
+                  static_cast<size_t>(c);
 #pragma unroll
               for (int k = 0; k < 4; ++k) {
                 const esimd::simd<float, 32> xk =
@@ -394,11 +401,12 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
         for (int c = s_lane * 32; c < hidden; c += kStep) {
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
-            const size_t off = (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_grp)) * h_sz +
+            const int rr = (r < active_m) ? r : 0;
+            const size_t off = (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s_grp)) * h_sz +
                                static_cast<size_t>(c);
             const esimd::simd<float, 32> xv = dhc4_apply_prev_inject32(
                 esimd::block_load<sycl::half, 32>(x_hc + off, kActProps), prev_block_out,
-                prev_h_post, r, s_grp, h_sz, static_cast<size_t>(c), true);
+                prev_h_post, rr, s_grp, h_sz, static_cast<size_t>(c), true);
             ss_acc[r] += xv * xv;
           }
         }
@@ -419,11 +427,12 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
       for (int c = s_lane * 32; c < hidden; c += kStep) {
 #pragma unroll
         for (int r = 0; r < M_TILE; ++r) {
-          const size_t off = (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_grp)) * h_sz +
+          const int rr = (r < active_m) ? r : 0;
+          const size_t off = (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s_grp)) * h_sz +
                              static_cast<size_t>(c);
           const esimd::simd<float, 32> xv = dhc4_apply_prev_inject32(
               esimd::block_load<sycl::half, 32>(x_hc + off, kActProps), prev_block_out, prev_h_post,
-              r, s_grp, h_sz, static_cast<size_t>(c), has_prev);
+              rr, s_grp, h_sz, static_cast<size_t>(c), has_prev);
           ss_acc[r] += xv * xv;
         }
       }
@@ -479,13 +488,14 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
           esimd::simd<float, 32> xf[M_TILE];
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
+            const int rr = (r < active_m) ? r : 0;
             const float inv =
                 fast_stream_aligned ? inv_r[r] : static_cast<float>(inv_all[r * 4 + s_cur]);
             const size_t x_off =
-                (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_cur)) * h_sz + h_off;
+                (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s_cur)) * h_sz + h_off;
             const esimd::simd<float, 32> xv = dhc4_apply_prev_inject32(
                 esimd::block_load<sycl::half, 32>(x_hc + x_off, kActProps), prev_block_out,
-                prev_h_post, r, s_cur, h_sz, h_off, has_prev);
+                prev_h_post, rr, s_cur, h_sz, h_off, has_prev);
             xf[r] = esimd::simd<sycl::half, 32>(xv * inv * nw);
           }
           {
@@ -548,13 +558,14 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
           esimd::simd<sycl::half, 32> xh[M_TILE];
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
+            const int rr = (r < active_m) ? r : 0;
             const float inv =
                 fast_stream_aligned ? inv_r[r] : static_cast<float>(inv_all[r * 4 + s_cur]);
             const size_t x_off =
-                (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_cur)) * h_sz + h_off;
+                (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s_cur)) * h_sz + h_off;
             const esimd::simd<float, 32> xv = dhc4_apply_prev_inject32(
                 esimd::block_load<sycl::half, 32>(x_hc + x_off, kActProps), prev_block_out,
-                prev_h_post, r, s_cur, h_sz, h_off, has_prev);
+                prev_h_post, rr, s_cur, h_sz, h_off, has_prev);
             xh[r] = esimd::simd<sycl::half, 32>(xv * inv * nw);
           }
           esimd::simd<uint32_t, 64> w64 =
@@ -573,8 +584,8 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
       esimd::slm_block_store<float, kTileN>(my_base + static_cast<uint32_t>(r) * kRowBytes,
                                             total_acc[r]);
     }
-    dhc4_down_slm_reduce_store<M_TILE, kLocal>(lid, nt, up_k_pad, kRowBytes, kThreadSlmBytes,
-                                               out_mid_pad);
+    dhc4_down_slm_reduce_store<kLocal>(lid, active_m, nt, up_k_pad, kRowBytes, kThreadSlmBytes,
+                                       out_mid_pad);
   } else {
     esimd::simd<float, 64> acc0 = 0.0f, acc1 = 0.0f;
     for (int kg = kg_begin; kg < kg_end; ++kg) {
@@ -589,19 +600,16 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
             hc_norm_w + static_cast<size_t>(s_cur) * h_sz + h_off, kActProps);
 
         esimd::simd<sycl::half, 128> A0, A1;
-        if constexpr (M_TILE < 8) {
-          A0 = sycl::half(0.0f);
-          A1 = sycl::half(0.0f);
-        }
 #pragma unroll
         for (int r = 0; r < M_TILE; ++r) {
+          const int rr = (r < active_m) ? r : 0;
           const float inv =
               fast_stream_aligned ? inv_r[r] : static_cast<float>(inv_all[r * 4 + s_cur]);
           const size_t x_off =
-              (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_cur)) * h_sz + h_off;
+              (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s_cur)) * h_sz + h_off;
           const esimd::simd<float, 32> xv = dhc4_apply_prev_inject32(
               esimd::block_load<sycl::half, 32>(x_hc + x_off, kActProps), prev_block_out,
-              prev_h_post, r, s_cur, h_sz, h_off, has_prev);
+              prev_h_post, rr, s_cur, h_sz, h_off, has_prev);
           esimd::simd<sycl::half, 32> yh(xv * inv * nw);
           A0.select<16, 1>(r * 16) = yh.select<16, 1>(0);
           A1.select<16, 1>(r * 16) = yh.select<16, 1>(16);
@@ -621,8 +629,8 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
       out_f.select<8, 1>(8) = acc1.select<8, 1>(r * 8);
       esimd::slm_block_store<float, 16>(my_base + static_cast<uint32_t>(r) * kRowBytes, out_f);
     }
-    dhc4_down_slm_reduce_store<M_TILE, kLocal>(lid, nt, up_k_pad, kRowBytes, kThreadSlmBytes,
-                                               out_mid_pad);
+    dhc4_down_slm_reduce_store<kLocal>(lid, active_m, nt, up_k_pad, kRowBytes, kThreadSlmBytes,
+                                       out_mid_pad);
   }
 }
 
@@ -633,7 +641,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
                       const sycl::half* down_s, sycl::half* out_normed, sycl::half* out_mid_pad,   \
                       float* out_post, int hidden, int lowrank, int up_k_pad, float eps,           \
                       const sycl::half* prev_block_out, const float* prev_h_post,                  \
-                      sycl::half* x_hc_injected_out) {                                             \
+                      sycl::half* x_hc_injected_out, int m) {                                      \
     constexpr int kLocal = 4 * STREAM_THREADS;                                                     \
     const int hc_h = 4 * hidden;                                                                   \
     const int num_down_tiles = lowrank / SPEC::kTileN;                                             \
@@ -641,7 +649,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
     const bool do_inject = (inject_w_f16 != nullptr && out_post != nullptr);                       \
     const bool has_prev = (prev_block_out != nullptr && prev_h_post != nullptr);                   \
     const bool write_prev = (has_prev && x_hc_injected_out != nullptr);                            \
-    const int role2_wgs = (M_TILE == 1 && do_inject) ? 4 : M_TILE;                                 \
+    const int role2_wgs = (M_TILE == 1 && do_inject) ? 4 : m;                                      \
     const int total_wgs = num_down_tiles + role2_wgs;                                              \
     const float inv_h = 1.0f / static_cast<float>(hidden);                                         \
     const ::xedeek::Dhc4NormDownSiluParams p{                                                      \
@@ -667,7 +675,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
         do_inject ? 1u : 0u,                                                                       \
         inv_h,                                                                                     \
         eps,                                                                                       \
-        0u,                                                                                        \
+        m,                                                                                         \
     };                                                                                             \
     return q.parallel_for(                                                                         \
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),                 \
@@ -680,7 +688,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
               p.prev_h_post, static_cast<const sycl::half*>(p.prev_block_out), p.write_prev != 0u, \
               p.do_inject != 0u, static_cast<sycl::half*>(p.x_hc_injected_out), p.inv_h, p.eps,    \
               p.hc_h, static_cast<const sycl::half*>(p.inject_w_f16), p.out_post, p.num_k_groups,  \
-              p.down_w, static_cast<const sycl::half*>(p.down_s));                                 \
+              p.down_w, static_cast<const sycl::half*>(p.down_s), p.m);                            \
         });                                                                                        \
   }
 
@@ -692,9 +700,10 @@ template <int M_TILE, int SPLIT_K, bool IS_Q8>
 SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
     sycl::nd_item<1> item, int num_h_tiles, int num_k_groups, int hidden, const sycl::half* mid_pad,
     const uint32_t* up_w, [[maybe_unused]] int up_k_pad, const sycl::half* up_s,
-    const sycl::half* hc_normed, sycl::half* out_mixed) {
-  static_assert(M_TILE >= 1 && M_TILE <= 8, "M_TILE must be in [1, 8]");
+    const sycl::half* hc_normed, sycl::half* out_mixed, int m_in) {
+  static_assert(M_TILE == 1 || M_TILE == 4 || M_TILE == 8, "M_TILE must be 1, 4, or 8");
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 3, "SPLIT_K must be 1, 2, or 3");
+  const int active_m = (M_TILE == 1) ? 1 : m_in;
   static_assert(Q8G128Spec::kTileN == W4A16G128Spec::kTileN, "W4 and Q8 must share kTileN");
   static_assert(Q8G128Spec::kGroupSize == W4A16G128Spec::kGroupSize,
                 "W4 and Q8 must share kGroupSize");
@@ -748,8 +757,9 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
           esimd::simd<float, 32> xf[M_TILE];
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
+            const int rr = (r < active_m) ? r : 0;
             xf[r] = esimd::block_load<sycl::half, 32>(
-                mid_pad + static_cast<size_t>(r) * static_cast<size_t>(up_k_pad) +
+                mid_pad + static_cast<size_t>(rr) * static_cast<size_t>(up_k_pad) +
                     static_cast<size_t>(kg * kGroup + chunk * 32),
                 kActProps);
           }
@@ -764,25 +774,20 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
             q8_accum_m<M_TILE>(w64_1, xf, 16, g0, g1);
           }
         }
-      } else if constexpr (M_TILE <= 2) {
+      } else if constexpr (M_TILE == 1) {
         for (int half_g = 0; half_g < 2; ++half_g) {
           esimd::simd<uint32_t, 64> w64_0 =
               esimd::block_load<uint32_t, 64>(w_ptr + half_g * 128 + 0, kWeightProps);
           esimd::simd<uint32_t, 64> w64_1 =
               esimd::block_load<uint32_t, 64>(w_ptr + half_g * 128 + 64, kWeightProps);
-          esimd::simd<sycl::half, 64> xh[M_TILE];
-          esimd::simd<float, 32> xf0[M_TILE], xf1[M_TILE];
-#pragma unroll
-          for (int r = 0; r < M_TILE; ++r) {
-            xh[r] = esimd::block_load<sycl::half, 64>(
-                mid_pad + static_cast<size_t>(r) * static_cast<size_t>(up_k_pad) +
-                    static_cast<size_t>(kg * kGroup + half_g * 64),
-                kActProps);
-            xf0[r] = xh[r].template select<32, 1>(0);
-            xf1[r] = xh[r].template select<32, 1>(32);
-          }
-          w4_accum_m<M_TILE>(w64_0, xf0, g0, g1);
-          w4_accum_m<M_TILE>(w64_1, xf1, g0, g1);
+          esimd::simd<sycl::half, 64> xh[1];
+          esimd::simd<float, 32> xf0[1], xf1[1];
+          xh[0] = esimd::block_load<sycl::half, 64>(
+              mid_pad + static_cast<size_t>(kg * kGroup + half_g * 64), kActProps);
+          xf0[0] = xh[0].select<32, 1>(0);
+          xf1[0] = xh[0].select<32, 1>(32);
+          w4_accum_m<1>(w64_0, xf0, g0, g1);
+          w4_accum_m<1>(w64_1, xf1, g0, g1);
         }
       } else {
         for (int chunk = 0; chunk < 4; ++chunk) {
@@ -791,8 +796,9 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
           esimd::simd<sycl::half, 32> xh[M_TILE];
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
+            const int rr = (r < active_m) ? r : 0;
             xh[r] = esimd::block_load<sycl::half, 32>(
-                mid_pad + static_cast<size_t>(r) * static_cast<size_t>(up_k_pad) +
+                mid_pad + static_cast<size_t>(rr) * static_cast<size_t>(up_k_pad) +
                     static_cast<size_t>(kg * kGroup + chunk * 32),
                 kActProps);
           }
@@ -819,7 +825,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
           dhc4_up_splitk_reduce_mix<SPLIT_K>(slm_base, hc_normed + r_hc, h_sz, out_mixed + r_hc);
         }
       } else {
-        if (lid < M_TILE) {
+        if (lid < active_m) {
           const size_t r_hc =
               static_cast<size_t>(lid) * 4u * h_sz + static_cast<size_t>(ht * kTileN);
           dhc4_up_splitk_reduce_mix<SPLIT_K>(
@@ -831,15 +837,16 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
       const size_t c_off = static_cast<size_t>(ht * kTileN);
 #pragma unroll
       for (int r = 0; r < M_TILE; ++r) {
+        const int rr = (r < active_m) ? r : 0;
         const esimd::simd<float, kTileN> nv = esimd::block_load<sycl::half, kTileN>(
-            hc_normed + (static_cast<size_t>(r) * 4u + static_cast<size_t>(s)) * h_sz + c_off,
+            hc_normed + (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s)) * h_sz + c_off,
             kActProps);
         esimd::slm_block_store<float, kTileN>(
             static_cast<uint32_t>(r * kLocal + local_ht * 4 + s) * kRowBytes,
             esimd_sigmoid(total_acc[r]) * nv);
       }
       esimd::barrier();
-      if (s < M_TILE) {
+      if (s < active_m) {
         dhc4_up_4stream_avg_store(static_cast<uint32_t>(s * kLocal + local_ht * 4) * kRowBytes,
                                   kRowBytes, out_mixed + static_cast<size_t>(s) * h_sz + c_off);
       }
@@ -852,14 +859,11 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
       for (int chunk = 0; chunk < 4; ++chunk) {
         const size_t k_off = static_cast<size_t>(kg * kGroup + chunk * 32);
         esimd::simd<sycl::half, 128> A0, A1;
-        if constexpr (M_TILE < 8) {
-          A0 = sycl::half(0.0f);
-          A1 = sycl::half(0.0f);
-        }
 #pragma unroll
         for (int r = 0; r < M_TILE; ++r) {
+          const int rr = (r < active_m) ? r : 0;
           esimd::simd<sycl::half, 32> xr = esimd::block_load<sycl::half, 32>(
-              mid_pad + static_cast<size_t>(r) * static_cast<size_t>(up_k_pad) + k_off, kActProps);
+              mid_pad + static_cast<size_t>(rr) * static_cast<size_t>(up_k_pad) + k_off, kActProps);
           A0.select<16, 1>(r * 16) = xr.select<16, 1>(0);
           A1.select<16, 1>(r * 16) = xr.select<16, 1>(16);
         }
@@ -880,7 +884,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
                                           gate_r);
       }
       esimd::barrier();
-      if (lid < M_TILE) {
+      if (lid < active_m) {
         const size_t r_hc = static_cast<size_t>(lid) * 4u * h_sz + static_cast<size_t>(ht * kTileN);
         dhc4_up_splitk_reduce_mix<SPLIT_K>(
             static_cast<uint32_t>(lid * kLocal) * kRowBytes, hc_normed + r_hc, h_sz,
@@ -889,11 +893,12 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
     } else {
 #pragma unroll
       for (int r = 0; r < M_TILE; ++r) {
+        const int rr = (r < active_m) ? r : 0;
         esimd::simd<float, 16> gate_r;
         gate_r.select<8, 1>(0) = acc0.select<8, 1>(r * 8);
         gate_r.select<8, 1>(8) = acc1.select<8, 1>(r * 8);
         const esimd::simd<float, 16> nv = esimd::block_load<sycl::half, 16>(
-            hc_normed + (static_cast<size_t>(r) * 4u + static_cast<size_t>(s)) * h_sz +
+            hc_normed + (static_cast<size_t>(rr) * 4u + static_cast<size_t>(s)) * h_sz +
                 static_cast<size_t>(ht * kTileN),
             kActProps);
         esimd::slm_block_store<float, 16>(
@@ -901,7 +906,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
             esimd_sigmoid(gate_r) * nv);
       }
       esimd::barrier();
-      for (int r = s; r < M_TILE; r += 4) {
+      for (int r = s; r < active_m; r += 4) {
         dhc4_up_4stream_avg_store(
             static_cast<uint32_t>((local_ht * M_TILE + r) * 4) * kRowBytes, kRowBytes,
             out_mixed + static_cast<size_t>(r) * h_sz + static_cast<size_t>(ht * kTileN));
@@ -914,28 +919,25 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
   template <int M_TILE, int SPLIT_K>                                                               \
   sycl::event FN_NAME(sycl::queue& q, const sycl::half* mid_pad, const sycl::half* hc_normed,      \
                       const uint32_t* up_w, const sycl::half* up_s, sycl::half* out_mixed,         \
-                      int hidden, int up_k_pad) {                                                  \
+                      int hidden, int up_k_pad, int m) {                                           \
     constexpr int kWgHTiles = (SPLIT_K == 1 || (M_TILE == 1 && SPLIT_K == 2)) ? 2 : 1;             \
     constexpr int kLocal = kWgHTiles * 4 * SPLIT_K;                                                \
     const int num_h_tiles = hidden / SPEC::kTileN;                                                 \
     const int num_wgs = num_h_tiles / kWgHTiles;                                                   \
     const int num_k_groups = up_k_pad / SPEC::kGroupSize;                                          \
-    return q.parallel_for(                                                                         \
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                   \
-                          sycl::range<1>(kLocal)),                                                 \
-        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
-          if constexpr (M_TILE == 1) {                                                             \
-            dhc4_fused_up_gated_mix_body<1, SPLIT_K, IS_Q8>(item, num_h_tiles, num_k_groups,       \
-                                                            hidden, mid_pad, up_w, 0, up_s,        \
-                                                            hc_normed, out_mixed);                 \
-          } else {                                                                                 \
-            const int h_tiles = num_h_tiles, k_groups = num_k_groups, hid = hidden;                \
-            const uint32_t* w_arg = up_w;                                                          \
-            const sycl::half* m_arg = mid_pad;                                                     \
-            dhc4_fused_up_gated_mix_body<M_TILE, SPLIT_K, IS_Q8>(                                  \
-                item, h_tiles, k_groups, hid, m_arg, w_arg, up_k_pad, up_s, hc_normed, out_mixed); \
-          }                                                                                        \
-        });                                                                                        \
+    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal), \
+                                            sycl::range<1>(kLocal)),                               \
+                          [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                           \
+                            if constexpr (M_TILE == 1) {                                           \
+                              dhc4_fused_up_gated_mix_body<1, SPLIT_K, IS_Q8>(                     \
+                                  item, num_h_tiles, num_k_groups, hidden, mid_pad, up_w, 0, up_s, \
+                                  hc_normed, out_mixed, 1);                                        \
+                            } else {                                                               \
+                              dhc4_fused_up_gated_mix_body<M_TILE, SPLIT_K, IS_Q8>(                \
+                                  item, num_h_tiles, num_k_groups, hidden, mid_pad, up_w,          \
+                                  up_k_pad, up_s, hc_normed, out_mixed, m);                        \
+                            }                                                                      \
+                          });                                                                      \
   }
 
 XEDEEK_DHC4_LAUNCH_UP(launch_dhc4_fused_up_gated_mix_impl, W4A16G128Spec, false)

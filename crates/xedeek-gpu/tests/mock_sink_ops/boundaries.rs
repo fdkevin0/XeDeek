@@ -5,16 +5,14 @@ use xedeek_gpu::{
     AttnGateType, AttnKernels, ComputeSink, DeviceArena, Dflash2FusedConvProjPrepArgs,
     Dflash2Kernels, Dflash2RmsnormF32ToF16Params, Dflash2SelectorGatesArgs, Dhc4NormDownSiluParams,
     DhcUpGatedMixArgs, DhcWeightFormat, F16Epilogue, F16LinearArgs, FusedQknormRopeKvwriteParams,
-    GdnChunkedPrefillParams, GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams,
-    GdnRestoreReplay36lParams, GpuArgmaxTop1ProbParams, Gqa256Params, GqaSparseDecode256Params,
-    GqaUsmSparseDecode256Params, HotKernel, InklingSconvResBatchedArgs, Kernel, KernelCatalog,
-    KernelUnit, KvQuantMode, L0Error, L0Result, LaunchArgs, LoopKernels, MiscKernels,
-    MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
-    MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params, MoeKernels,
-    MoeM1DownAccumParams, MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams,
-    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownMbHcInjectParams,
-    Mxfp4Kernels, NemoChonkKernels, Nvfp4Kernels, QknormPropeKvwriteParams,
-    QknormPropeKvwriteWithIdxParams, RecordingComputeSink, SwaAttnVerifyParams,
+    GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams,
+    GpuArgmaxTop1ProbParams, Gqa256Params, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
+    HotKernel, InklingSconvResBatchedArgs, Kernel, KernelCatalog, KernelUnit, KvQuantMode, L0Error,
+    L0Result, LaunchArgs, LoopKernels, MiscKernels, MlaFlashPrefillParams, MlaKernels,
+    MlaRopeKvWriteParams, MlaRouterNoAuxTcParams, MoeDownReduceArgs, MoeDownReduceHcInjectParams,
+    MoeGroupedDownStage1Params, MoeKernels, MoeM1DownAccumParams, MoeRouter512Stage2Params,
+    MoeRouterStage1SharedGuParams, MoeW4a16DownMbHcInjectParams, Mxfp4Kernels, NemoChonkKernels,
+    Nvfp4Kernels, QknormPropeKvwriteWithIdxParams, RecordingComputeSink, SwaAttnVerifyParams,
     SyntheticDeviceRegion, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
     W4a16G32AsymKernels, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs, ZeArgKind,
     ZeArgSchema, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZebinBlob, ZebinBundle, ZebinPack,
@@ -37,10 +35,7 @@ fn mock_catalog_loads_all_units_and_passes_indirect_moe_check() {
     assert!(catalog.total_kernel_count() > 300);
 
     let k = catalog
-        .hot_kernel(HotKernel::W4a16GemvSlm {
-            sk_idx: 0,
-            split: false,
-        })
+        .hot_kernel(HotKernel::W4a16GemvSlm { sk_idx: 0 })
         .unwrap();
     assert!(k.is_synthetic() && !k.has_arg_schema());
 }
@@ -309,7 +304,7 @@ fn embedded_pod_device_pointers_reject_corrupt_addresses() {
         "k_pages",
     );
 
-    let prope = pod!(QknormPropeKvwriteParams; qkv => a, rope_cos => a, rope_sin => a, q_out => BAD, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, n_heads => 8, n_kv_heads => 2);
+    let prope = pod!(FusedQknormRopeKvwriteParams; qkv => a, rope_cos => a, rope_sin => a, q_out => BAD, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, n_heads => 8, n_kv_heads => 2);
     assert_rejects_with_substr(
         "prope q_out",
         attn.qknorm_prope_kvwrite(&mut fx.sink, &prope, 1, KvQuantMode::Q4_0, None, &[]),
@@ -344,12 +339,12 @@ fn check_null_and_unpaired_pointers(cat: &KernelCatalog, fx: &mut Fixture) {
     let (a, b, kv) = (fx.b[0], fx.b[1], fx.kv);
 
     let fused = pod!(FusedQknormRopeKvwriteParams; qkv => a, rope_cos => a, rope_sin => a, q_out => b, page_table => kv.page_table, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, n_heads => 8, n_kv_heads => 2);
-    let prope = pod!(QknormPropeKvwriteParams; qkv => a, q_norm => a, k_norm => 0, rope_cos => a, rope_sin => a, q_out => b, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, n_heads => 8, n_kv_heads => 2);
+    let prope = pod!(FusedQknormRopeKvwriteParams; qkv => a, q_norm => a, k_norm => 0, rope_cos => a, rope_sin => a, q_out => b, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, n_heads => 8, n_kv_heads => 2);
     let prope_idx = pod!(QknormPropeKvwriteWithIdxParams; qkv => a, rope_cos => a, rope_sin => a, q_out => b, k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, idx_qk_f16 => 0, n_heads => 8, n_kv_heads => 2, m => 1, idx_compress => 4);
     let r_s2 = pod!(MoeRouter512Stage2Params; x => a, logits_scratch => a, out_ids => b, out_wts => b, num_experts => 64, hidden => 256, top_k => 4, moe_min_k => 4, route_scale => 1.0);
     let bad_sh = pod!(MoeRouterStage1SharedGuParams; shared_gu_qw => a, shared_gu_sc => a, shared_mid => 0, sh_inter => 128);
-    let r_meta = pod!(MoeRouter512Stage2MetaParams; x => a, logits_scratch => a, out_ids => b, out_wts => b, slot_table_layer => a, out_batch_meta => 0, num_experts => 64, hidden => 256, top_k => 4, moe_min_k => 4);
-    let r_pf = pod!(MoeRouter512PrefillParams; x => a, logits_scratch => a, out_ids => b, out_wts => 0, m => 16, num_experts => 64, hidden => 256, top_k => 4, moe_min_k => 4);
+    let r_meta = pod!(MoeRouter512Stage2Params; x => a, logits_scratch => a, out_ids => b, out_wts => b, slot_table_layer => a, out_batch_meta => 0, num_experts => 64, hidden => 256, top_k => 4, moe_min_k => 4);
+    let r_pf = pod!(MoeRouter512Stage2Params; x => a, logits_scratch => a, out_ids => b, out_wts => 0, m => 16, num_experts => 64, hidden => 256, top_k => 4, moe_min_k => 4);
     let mla_p = pod!(MlaRopeKvWriteParams; kv_a => a, kv_a_norm_w => a, q_b => b, rope_cos => a, rope_sin => a, c_kv_i8 => 0, c_kv_sc => b, k_pe_f16 => b, n_heads => 8, d_nope => 128);
     let hc_red = pod!(MoeDownReduceHcInjectParams; pair_out_half => a, tok_hot_cnt => a, tok_hot_pair_ids => a, x_hc => b, mlp_post => a, shared_out => b, sh_post => 0, m => 2, top_k => 8, hidden => 2048, mlp_post_stride => 4, sh_post_stride => 4);
 
@@ -431,7 +426,7 @@ fn check_attn_seq_invalid_dims(cat: &KernelCatalog, fx: &mut Fixture) {
     let usm = pod!(GqaUsmSparseDecode256Params; q_rot => a, k_pages_v => kv.k_pages, k_scales_v => kv.k_scales, v_pages_v => kv.v_pages, v_scales_v => kv.v_scales, page_table_v => kv.page_table, k_pages_h => kvh.k_pages, k_scales_h => kvh.k_scales, v_pages_h => kvh.v_pages, v_scales_h => kvh.v_scales, page_table_h => kvh.page_table, row_slots => a, row_counts => a, out => b, m => 1, n_heads => 16, n_kv_heads => 2, row_slot_stride => 64, vram_cap_tokens => -1);
     let gdn_rec = pod!(GdnRecurrentBatchedParams; qkv_conv => a, a => a, b => b, a_log => a, dt_bias => a, norm_w => a, rec_src => a, rec_dst => b, out => b, m => 9, num_v_heads => 32);
     let gdn_rep = pod!(GdnRestoreReplay36lParams; conv_snap => a, rec_snap => a, conv_base => a, rec_base => b, replay_qkv => a, replay_a => a, replay_b => a, d_layer_weights => a, n_valid => 9, replay_max_m => 4, num_v_heads => 32);
-    let gdn_pf = pod!(GdnChunkedPrefillParams; qkv_conv => a, a => a, b => b, a_log => a, dt_bias => a, norm_w => a, rec_state => b, out => b, m => 0, num_v_heads => 8);
+    let gdn_pf = pod!(GdnRecurrentBatchedParams; qkv_conv => a, a => a, b => b, a_log => a, dt_bias => a, norm_w => a, rec_src => b, rec_dst => b, out => b, m => 0, num_v_heads => 8);
     let mla_fp = pod!(MlaFlashPrefillParams; q_b => a, kv_b => a, k_pe_f16 => a, state_o => b, state_m => b, state_l => b, out => b, m => 16, n_heads => 16, d_nope => 128, slab_len => 32);
     let mla_r = pod!(MlaRouterNoAuxTcParams; x => a, gate_w => a, e_bias => a, out_ids => b, out_wts => b, m => 2, hidden => 2048, num_experts => 64, top_k => 4, n_group => 6, topk_group => 2);
     let dhc_nd = pod!(Dhc4NormDownSiluParams; x_hc => a, hc_norm_w => a, down_w => a, down_s => a, out_normed => b, out_mid_pad => b, hidden => 2560, lowrank => 128, up_k_pad => 64);

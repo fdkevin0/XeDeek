@@ -10,16 +10,15 @@ use xedeek_gpu::{
     Dflash2TopkCandidatesArgs, Dhc4NormDownSiluParams, DhcFused2kArgs, DhcUpGatedMixArgs,
     DhcWeightFormat, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams,
     Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams,
-    GdnChunkedPrefillParams, GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams,
-    GdnRestoreReplay36lParams, GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkKernels,
-    Gqa64SinkParams, GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
-    GqaXmxPrefill128Params, GroupCount, GroupSize, InklingAttnPrepStoreQ8Params,
-    InklingControllerV2Params, InklingDepthNormParams, InklingF16SoftcapArgmaxArgs,
-    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
-    InklingSconvResBatchedArgs, KernelCatalog, KvQuantMode, LayerNormF16Args, LoopKernels,
-    MiscKernels, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
-    MlaRouterNoAuxTcParams, MoeDownSconvResParams, MoeM1GateUpParams, NemoChonkGdpStepParams,
-    NemoChonkKernels, NemoChonkRouterParams, QknormPropeKvwriteParams,
+    GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams,
+    GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkKernels, Gqa64SinkParams, GqaFlashDecodeParams,
+    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, GroupCount,
+    GroupSize, InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
+    InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams, InklingOProjSconvResParams,
+    InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, KernelCatalog, KvQuantMode,
+    LayerNormF16Args, LoopKernels, MiscKernels, MlaAbsorbedDecodeParams, MlaFlashPrefillParams,
+    MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams, MoeDownSconvResParams,
+    MoeM1GateUpParams, NemoChonkGdpStepParams, NemoChonkKernels, NemoChonkRouterParams,
     QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
     QsaIndexerScoreTopkParams, RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
     WideResReadRmsNormArgs, WideResWriteArgs, INKLING_HIDDEN,
@@ -46,7 +45,7 @@ fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
     for kv_quant in ALL_KV_MODES {
         for with_norm in [false, true] {
             let (qn, kn) = if with_norm { (b[1], b[2]) } else { (0, 0) };
-            let prope = pod!(QknormPropeKvwriteParams; qkv => b[0], q_norm => qn, k_norm => kn, rope_cos => b[3], rope_sin => b[4], q_out => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, pos_start_imm => 32, n_heads => 16, n_kv_heads => 2, eps => 1e-6);
+            let prope = pod!(FusedQknormRopeKvwriteParams; qkv => b[0], q_norm => qn, k_norm => kn, rope_cos => b[3], rope_sin => b[4], q_out => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, pos_start_imm => 32, n_heads => 16, n_kv_heads => 2, eps => 1e-6);
             dispatched!(
                 fx,
                 attn.qknorm_prope_kvwrite(&mut fx.sink, &prope, 2, kv_quant, None, &[])
@@ -307,7 +306,7 @@ fn run_gdn_and_mla(cat: &KernelCatalog, fx: &mut Fixture) {
             )
         );
     }
-    let ch_pf = pod!(GdnChunkedPrefillParams; qkv_conv => b[0], a => b[2], b => b[3], a_log => b[4], dt_bias => b[5], norm_w => b[6], rec_state => b[7], out => b[8], m => 16, num_v_heads => 8, eps => 1e-6, q_scale => 0.088_388_35);
+    let ch_pf = pod!(GdnRecurrentBatchedParams; qkv_conv => b[0], a => b[2], b => b[3], a_log => b[4], dt_bias => b[5], norm_w => b[6], rec_src => b[7], rec_dst => b[7], out => b[8], m => 16, num_v_heads => 8, eps => 1e-6, q_scale => 0.088_388_35);
     for (z, gate) in [
         (b[1], AttnGateType::Swish),
         (b[1], AttnGateType::Sigmoid),

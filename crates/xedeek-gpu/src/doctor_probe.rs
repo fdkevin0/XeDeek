@@ -743,7 +743,7 @@ impl ProbeRunner<'_> {
         let num_experts = 256i32;
         let router_k = self
             .cat
-            .hot_kernel(HotKernel::MoeRouter512TopkStage1 { m_idx: 0 })?;
+            .hot_kernel(HotKernel::MoeRouter512TopkStage1 { m_tier: 0 })?;
         let (rw_b, rb_b) = (
             (num_experts * hidden) as usize * 2,
             num_experts as usize * 4,
@@ -757,7 +757,7 @@ impl ProbeRunner<'_> {
         )?;
         let (num_kg, num_tiles) = (hidden / 128, inter / 16);
         let shared_k = self.cat.hot_kernel(HotKernel::FusedGateUpSiluM1 {
-            sk_idx: HotKernel::silu_m1_sk_idx(16).unwrap_or(0),
+            sk_idx: HotKernel::w4a16_sk_idx(16).unwrap_or(0),
         })?;
         let p_sh = [(inter * hidden) as usize, 4 * (inter * num_kg) as usize];
         let shared = self.run_cold_probe(
