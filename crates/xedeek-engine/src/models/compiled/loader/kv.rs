@@ -34,11 +34,12 @@ use super::super::{
     TokenMixerWeights, WS_GDN, WS_GQA128_GATE, WS_GQA256_GATE, WS_MLP_UP, WS_MOE, WS_QKV_PLANAR,
     WS_ROUTER512,
 };
-use super::{upload_rope_bufs, BackendParts, LoadCtx, RopeTablePrecision};
+use super::{is_lowbit_expert_quant, upload_rope_bufs, BackendParts, LoadCtx, RopeTablePrecision};
 
 pub(super) struct ProbedMoeLayout {
     pub(super) quants: (ExpertQuant, ExpertQuant),
-    pub(super) lens: ExpertByteLens,
+    pub(super) layer_quants: Vec<(ExpertQuant, ExpertQuant)>,
+    pub(super) layer_lens: Vec<ExpertByteLens>,
     pub(super) projections: usize,
     pub(super) expert_total_bytes: usize,
 }
@@ -224,17 +225,27 @@ pub(super) fn probe_paged_layout(
         }
     }
     let moe = (meta.num_moe_layers > 0).then(|| -> Result<ProbedMoeLayout, EngineError> {
-        let m0 = plan.layers.iter().position(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })).unwrap_or(0);
-        let (gdt, ddt) = src.probe_expert_dtypes(&plan.tensor_map.layer_prefix, m0, mq)?;
-        let quants = (ExpertQuant::from_tensor_dtype(gdt)?, ExpertQuant::from_tensor_dtype(ddt)?);
-        let lens = ExpertByteLens::compute(quants.0, quants.1, cfg.hidden_size as usize, cfg.moe.moe_intermediate_size as usize);
-        let gs = usize::from(quants.0 == ExpertQuant::Nvfp4G16) * 8 + usize::from(quants.1 == ExpertQuant::Nvfp4G16) * 4;
+        let moe_i = cfg.moe.moe_intermediate_size as usize;
+        let mut layer_quants = Vec::with_capacity(meta.num_moe_layers);
+        let mut layer_lens = Vec::with_capacity(meta.num_moe_layers);
+        let mut total_slot_bytes = 0usize;
+        for layer in plan.layers.iter().filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })) {
+            let (gdt, ddt) = src.probe_expert_dtypes(&plan.tensor_map.layer_prefix, layer.layer_idx as usize, mq)?;
+            let lq = (ExpertQuant::from_tensor_dtype(gdt)?, ExpertQuant::from_tensor_dtype(ddt)?);
+            let ll = ExpertByteLens::compute(lq.0, lq.1, h, moe_i);
+            let gs = usize::from(lq.0 == ExpertQuant::Nvfp4G16) * 8 + usize::from(lq.1 == ExpertQuant::Nvfp4G16) * 4;
+            total_slot_bytes += ll.total_bytes() + gs;
+            layer_quants.push(lq);
+            layer_lens.push(ll);
+        }
+        let quants = layer_quants.first().copied().unwrap_or((ExpertQuant::W4A16G128, ExpertQuant::W4A16G128));
+        let avg_slot_bytes = total_slot_bytes.div_ceil(layer_quants.len().max(1));
         let rows = if src.is_gguf() { (cfg.vocab_size as usize).next_multiple_of(64) } else { cfg.vocab_size as usize };
-        Ok(args!(ProbedMoeLayout; quants: quants, lens: lens, projections: projection_bytes(cfg, rows, lm_dt, attn_dts)? + extra_proj_b, expert_total_bytes: lens.total_bytes() + gs))
+        Ok(args!(ProbedMoeLayout; quants: quants, layer_quants: layer_quants, layer_lens: layer_lens, projections: projection_bytes(cfg, rows, lm_dt, attn_dts)? + extra_proj_b, expert_total_bytes: avg_slot_bytes))
     }).transpose()?;
     let has_eq = |eq| {
         moe.as_ref()
-            .is_some_and(|m| m.quants.0 == eq || m.quants.1 == eq)
+            .is_some_and(|m| m.layer_quants.iter().any(|&(g, d)| g == eq || d == eq))
     };
     let has_gqa128_gate =
         cfg.head_dim == 128 && cfg.mixer.attn_gate_type != xedeek_core::AttnGateType::None;
@@ -263,29 +274,9 @@ pub(super) fn probe_paged_layout(
         (has_eq(ExpertQuant::W3A16G64), KernelUnit::MoeW3a16),
         (
             moe.as_ref().is_some_and(|m| {
-                matches!(
-                    m.quants.0,
-                    ExpertQuant::Iq4Xs
-                        | ExpertQuant::Q3K
-                        | ExpertQuant::Iq3Xxs
-                        | ExpertQuant::Iq3S
-                        | ExpertQuant::Q2K
-                        | ExpertQuant::Q2_0
-                        | ExpertQuant::Iq2Xxs
-                        | ExpertQuant::Iq2Xs
-                        | ExpertQuant::Iq2S
-                ) || matches!(
-                    m.quants.1,
-                    ExpertQuant::Iq4Xs
-                        | ExpertQuant::Q3K
-                        | ExpertQuant::Iq3Xxs
-                        | ExpertQuant::Iq3S
-                        | ExpertQuant::Q2K
-                        | ExpertQuant::Q2_0
-                        | ExpertQuant::Iq2Xxs
-                        | ExpertQuant::Iq2Xs
-                        | ExpertQuant::Iq2S
-                )
+                m.layer_quants
+                    .iter()
+                    .any(|&(g, d)| is_lowbit_expert_quant(g) || is_lowbit_expert_quant(d))
             }),
             KernelUnit::MoeLowBit,
         ),
@@ -509,7 +500,11 @@ fn load_paged_layer_pass(
                         down: p.linear_probed(&format!("{sh_pfx}.down_proj"), pfb, h, si)?))
                 })
                 .transpose()?;
-            let spec = RoutedExpertPassSpec::new(ne, h, hot_cap, ml.quants, ml.lens);
+            let lq = ml.layer_quants.get(mi).copied().unwrap_or(ml.quants);
+            let ll = ml.layer_lens.get(mi).copied().unwrap_or_else(|| {
+                ExpertByteLens::compute(lq.0, lq.1, h, lc.cfg.moe.moe_intermediate_size as usize)
+            });
+            let spec = RoutedExpertPassSpec::new(ne, h, hot_cap, lq, ll);
             let seed = if p.is_upload() {
                 ExpertSeedPolicy::Residency {
                     residency: residency
@@ -538,7 +533,7 @@ fn load_paged_layer_pass(
                 host_layers.push(bank.unwrap_or_default());
             }
             ChannelMixerWeights::Moe(
-                args!(MoeLayerWeights; router_w: rw, router_bias: rb, quants: ml.quants, experts: experts, experts_gu_bias: z, experts_dn_bias: z, shared_mlp: shared_mlp),
+                args!(MoeLayerWeights; router_w: rw, router_bias: rb, quants: lq, experts: experts, experts_gu_bias: z, experts_dn_bias: z, shared_mlp: shared_mlp),
             )
         }
         ChannelMixerSpec::None => {
@@ -666,15 +661,10 @@ pub(super) fn load_paged_parts(
                     opts.enable_eplb,
                 )
             };
-            Some(MoeExecutor::new(
-                lc.ctx,
-                list,
-                mc,
-                taken,
-                hl,
-                opts.cpu_threads,
-                h_st,
-            )?)
+            Some(
+                MoeExecutor::new(lc.ctx, list, mc, taken, hl, opts.cpu_threads, h_st)?
+                    .with_layer_quants(m.layer_quants.clone()),
+            )
         }
         _ => None,
     };

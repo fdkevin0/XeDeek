@@ -804,7 +804,8 @@ impl_pod_access! {
     LowBitLinearParams => |p, o| {
         let out_elem = if (p.flags & 1) != 0 { 4 } else { 2 };
         push_pod_fields!(p, o, AccessMode::Read;
-            x => bytes_2d_i32(p.m, p.k, 2), qweight => 1, scales => 1, lut => 1, bias => bytes_i32(p.n, 2),
+            x => bytes_2d_i32(p.m, p.k, 2), qweight => 1, scales => 1,
+            up_qweight => 1, up_scales => 1, lut => 1, bias => bytes_i32(p.n, 2),
         );
         push_res_and_out(o, p.residual_add, p.y, bytes_2d_i32(p.m, p.n, out_elem), "residual_add", "y");
     }

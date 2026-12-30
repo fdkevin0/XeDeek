@@ -38,7 +38,7 @@ fn codec_for(fmt: ExpertQuant) -> LowBitCodec {
             spec: QuantSpec::IQ4_XS,
             blk_bytes: 136,
             f16_offs: &[0],
-            scale_base: 0.0005,
+            scale_base: 0.00012,
             pack: pack_iq4_xs_block_into_tile,
             decode: decode_iq4_xs_tile_blk,
         },
@@ -46,7 +46,7 @@ fn codec_for(fmt: ExpertQuant) -> LowBitCodec {
             spec: QuantSpec::Q3_K,
             blk_bytes: 110,
             f16_offs: &[108],
-            scale_base: 0.0005,
+            scale_base: 0.00025,
             pack: pack_q3_k_block_into_tile,
             decode: decode_q3_k_tile_blk,
         },
@@ -70,7 +70,7 @@ fn codec_for(fmt: ExpertQuant) -> LowBitCodec {
             spec: QuantSpec::Q2_K,
             blk_bytes: 84,
             f16_offs: &[80, 82],
-            scale_base: 0.002,
+            scale_base: 0.0008,
             pack: pack_q2_k_block_into_tile,
             decode: decode_q2_k_tile_blk,
         },
@@ -337,7 +337,7 @@ fn verify_moe_lowbit_format(g: &mut GpuTestCtx, fmt: ExpertQuant, hidden: usize,
         )
     };
 
-    let (x1, res1) = (f16_vec(hidden, 17, 0.3), f16_vec(hidden, 89, 0.2));
+    let (x1, res1) = (f16_vec(hidden, 17, 0.12), f16_vec(hidden, 89, 0.1));
     let (slots, wts) = ([2i32, 0, -1], [0.62f32, 0.38, 0.0]);
     let (d_x1, d_res1, d_slots, d_wts) = (g.up(&x1), g.up(&res1), g.up(&slots), g.up(&wts));
     let (d_mid1, d_y1) = (g.alloc_zeroed(TOP_K * inter * 2), g.alloc(hidden * 2));
@@ -377,8 +377,8 @@ fn verify_moe_lowbit_format(g: &mut GpuTestCtx, fmt: ExpertQuant, hidden: usize,
     }
 
     let (xm, resm) = (
-        f16_vec(BATCH_M * hidden, 311, 0.3),
-        f16_vec(BATCH_M * hidden, 617, 0.2),
+        f16_vec(BATCH_M * hidden, 311, 0.12),
+        f16_vec(BATCH_M * hidden, 617, 0.1),
     );
     let mut routes = Vec::with_capacity(BATCH_M * GRP_K);
     for t in 0..BATCH_M {

@@ -184,6 +184,21 @@ pub(super) struct BackendParts {
     pub(super) vram_cap_bytes: u64,
 }
 
+pub(super) const fn is_lowbit_expert_quant(q: ExpertQuant) -> bool {
+    matches!(
+        q,
+        ExpertQuant::Iq4Xs
+            | ExpertQuant::Q3K
+            | ExpertQuant::Iq3Xxs
+            | ExpertQuant::Iq3S
+            | ExpertQuant::Q2K
+            | ExpertQuant::Q2_0
+            | ExpertQuant::Iq2Xxs
+            | ExpertQuant::Iq2Xs
+            | ExpertQuant::Iq2S
+    )
+}
+
 pub(super) fn init_moe_exec(
     lc: &LoadCtx<'_>,
     list: &mut ImmediateList,
@@ -474,7 +489,7 @@ impl CompiledEngine {
         let units: &[KernelUnit] = paged_probe
             .as_ref()
             .map(|x| x.units.as_slice())
-            .or_else(|| mla_probe.as_ref().map(|x| x.2.as_slice()))
+            .or_else(|| mla_probe.as_ref().map(|x| x.units.as_slice()))
             .unwrap_or(def_units);
         let ctx = L0Context::new()?;
         let mut runtime = L0Runtime::new(ctx.clone());
@@ -548,14 +563,8 @@ impl CompiledEngine {
             dhc::load_dhc_parts(&lc, list, &catalog, m, gdn_b_slot0)?
         } else if let (Some(m), Some(probe)) = (paged_meta, paged_probe.as_ref()) {
             kv::load_paged_parts(&lc, list, &catalog, (m, probe, fp_in))?
-        } else if let Some((q, bb, _)) = mla_probe {
-            weights::load_mla_parts(
-                &lc,
-                list,
-                &catalog,
-                (q, bb, sb_bytes),
-                (fp_str, arena_nvme_fp),
-            )?
+        } else if let Some(mp) = mla_probe {
+            weights::load_mla_parts(&lc, list, &catalog, (mp, sb_bytes), (fp_str, arena_nvme_fp))?
         } else if let Some(bs) = ar_block {
             weights::load_attnres_parts(
                 &lc,

@@ -32,11 +32,16 @@ use super::super::{
     GPT_OSS_SWIGLU_ALPHA, MLA_ROPE_DIM,
 };
 use super::{
-    arena_parts, init_moe_exec, lin_bytes, upload_rope_bufs, BackendParts, LoadCtx,
-    RopeTablePrecision,
+    arena_parts, init_moe_exec, is_lowbit_expert_quant, lin_bytes, upload_rope_bufs, BackendParts,
+    LoadCtx, RopeTablePrecision,
 };
 
-pub(super) type MlaProbe = ((ExpertQuant, ExpertQuant), usize, Vec<KernelUnit>);
+pub(super) struct MlaProbe {
+    pub(super) quants: (ExpertQuant, ExpertQuant),
+    pub(super) layer_quants: Vec<(ExpertQuant, ExpertQuant)>,
+    pub(super) base_bytes: usize,
+    pub(super) units: Vec<KernelUnit>,
+}
 
 fn load_layers_two_pass(
     lc: &LoadCtx<'_>,
@@ -433,13 +438,18 @@ pub(super) fn load_std_parts(
     ))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "two-pass per-layer MLA weight, KV, RoPE, and mixed-format MoE assembly"
+)]
 pub(super) fn load_mla_parts(
     lc: &LoadCtx<'_>,
     list: &mut ImmediateList,
     catalog: &KernelCatalog,
-    (quants, bb, kv_bytes): ((ExpertQuant, ExpertQuant), usize, usize),
+    (mp, kv_bytes): (MlaProbe, usize),
     fps: (String, String),
 ) -> Result<BackendParts, EngineError> {
+    let (quants, layer_quants, bb) = (mp.quants, mp.layer_quants, mp.base_bytes);
     let (cfg, opts) = (lc.cfg, lc.opts);
     let (h, ne, inter) = (
         cfg.hidden_size as usize,
@@ -452,21 +462,29 @@ pub(super) fn load_mla_parts(
         .iter()
         .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
         .count();
-    let lens = ExpertByteLens::compute(quants.0, quants.1, h, inter);
+    let layer_lens: Vec<ExpertByteLens> = layer_quants
+        .iter()
+        .map(|&(g, d)| ExpertByteLens::compute(g, d, h, inter))
+        .collect();
     let mut ws_p = ArenaPlanner::default_arena();
     let _ = ws_p
         .reserve_layout::<CompiledWsSlices>(compiled_ws_spec_full(cfg, 0, lc.chunk_m, 0, false))?;
     let fixed =
         (bb + kv_bytes + ws_p.total_reserved_bytes() + SIZEOF_PREFILL_MOE_META + 64 * 1024 * 1024)
             as u64;
-    let slot_b: usize = [lens.gu_qw, lens.gu_sc, lens.dn_qw, lens.dn_sc]
+    let slot_b_all: usize = layer_lens
         .iter()
-        .map(|v| v.next_multiple_of(DEFAULT_ARENA_ALIGNMENT))
+        .map(|lens| {
+            [lens.gu_qw, lens.gu_sc, lens.dn_qw, lens.dn_sc]
+                .iter()
+                .map(|v| v.next_multiple_of(DEFAULT_ARENA_ALIGNMENT))
+                .sum::<usize>()
+        })
         .sum();
     let (vram_cap, hot_cap) = plan_moe_vram_budget(
         lc.ctx,
         fixed,
-        (moe_ls * slot_b) as u64,
+        slot_b_all as u64,
         ne,
         opts.hot_experts_per_layer,
         opts.vram_cap_bytes,
@@ -485,13 +503,36 @@ pub(super) fn load_mla_parts(
     )?;
     let mut hl = Vec::with_capacity(usize::from(hot_cap < ne) * moe_ls);
     let mla_ctx = (cfg, lc.layer_prefix, lc.fp8_block, lc.moe_quant);
+    let mut moe_idx = 0usize;
     let (arena, nw, ls, need_f16) = load_layers_two_pass(lc, list, lc.fp8_block, |p, l| {
+        if l == 0 {
+            moe_idx = 0;
+        }
+        let is_moe = matches!(
+            lc.plan.layers[l].channel_mixer,
+            ChannelMixerSpec::SparseMoe { .. }
+        );
+        let (lq, ll) = if is_moe {
+            let mi = moe_idx;
+            moe_idx += 1;
+            let q_i = layer_quants.get(mi).copied().unwrap_or(quants);
+            let l_i = layer_lens
+                .get(mi)
+                .copied()
+                .unwrap_or_else(|| ExpertByteLens::compute(q_i.0, q_i.1, h, inter));
+            (q_i, l_i)
+        } else {
+            (
+                quants,
+                ExpertByteLens::compute(quants.0, quants.1, h, inter),
+            )
+        };
         load_mla_layer_pass(
             p,
             lc.src,
             mla_ctx,
             &lc.plan.layers[l],
-            (quants, lens, hot_cap),
+            (lq, ll, hot_cap),
             &mut hl,
         )
     })?;
@@ -513,7 +554,8 @@ pub(super) fn load_mla_parts(
         list,
         (moe_ls, hot_cap, quants, act, dn_sk, opts.enable_eplb),
         hl,
-    )?;
+    )?
+    .with_layer_quants(layer_quants);
     let effective_wp = if lc.src.is_gguf() {
         "native (GGUF MLA)".into()
     } else {
@@ -615,15 +657,29 @@ pub(super) fn probe_mla_units(
     man: &HfDirManifest,
 ) -> Result<MlaProbe, EngineError> {
     let cfg = &man.config;
-    let q = (
-        ExpertQuant::from_tensor_dtype(man.gu_dtype)?,
-        ExpertQuant::from_tensor_dtype(man.dn_dtype)?,
-    );
-    let (h, mpfx) = (
+    let (h, moe_i, mpfx) = (
         cfg.hidden_size as usize,
+        cfg.moe.moe_intermediate_size as usize,
         man.layer_prefix.strip_suffix("layers.").unwrap_or("model."),
     );
-    let lens = ExpertByteLens::compute(q.0, q.1, h, cfg.moe.moe_intermediate_size as usize);
+    let mut layer_quants = Vec::new();
+    for layer in plan
+        .layers
+        .iter()
+        .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
+    {
+        let (gdt, ddt) =
+            src.probe_expert_dtypes(&man.layer_prefix, layer.layer_idx as usize, man.moe_quant)?;
+        layer_quants.push((
+            ExpertQuant::from_tensor_dtype(gdt)?,
+            ExpertQuant::from_tensor_dtype(ddt)?,
+        ));
+    }
+    let q = layer_quants.first().copied().unwrap_or((
+        ExpertQuant::from_tensor_dtype(man.gu_dtype)?,
+        ExpertQuant::from_tensor_dtype(man.dn_dtype)?,
+    ));
+    let lens = ExpertByteLens::compute(q.0, q.1, h, moe_i);
     let is_dq = |dt| {
         matches!(
             dt,
@@ -649,8 +705,16 @@ pub(super) fn probe_mla_units(
         man.moe_quant,
     );
     let layer_b = probe_pass(Some(src), man.fp8_block_size, |p| {
+        let mut mi = 0usize;
         for layer in &plan.layers {
-            let lw = load_mla_layer_pass(p, src, mla_ctx, layer, (q, lens, 0), &mut dummy)?.2;
+            let (lq, ll) = if matches!(layer.channel_mixer, ChannelMixerSpec::SparseMoe { .. }) {
+                let q_i = layer_quants.get(mi).copied().unwrap_or(q);
+                mi += 1;
+                (q_i, ExpertByteLens::compute(q_i.0, q_i.1, h, moe_i))
+            } else {
+                (q, lens)
+            };
+            let lw = load_mla_layer_pass(p, src, mla_ctx, layer, (lq, ll, 0), &mut dummy)?.2;
             w4 |= lw.uses_w4_g32();
             dq |= lw.uses_dense_quant();
             lb |= lw.uses_lowbit_dense();
@@ -679,30 +743,12 @@ pub(super) fn probe_mla_units(
         KernelUnit::EmbedSample,
         KernelUnit::Mla,
     ];
-    let g32_e = q.0 == ExpertQuant::W4A16G32Asym || q.1 == ExpertQuant::W4A16G32Asym;
-    let lb_e = matches!(
-        q.0,
-        ExpertQuant::Iq4Xs
-            | ExpertQuant::Q3K
-            | ExpertQuant::Iq3Xxs
-            | ExpertQuant::Iq3S
-            | ExpertQuant::Q2K
-            | ExpertQuant::Q2_0
-            | ExpertQuant::Iq2Xxs
-            | ExpertQuant::Iq2Xs
-            | ExpertQuant::Iq2S
-    ) || matches!(
-        q.1,
-        ExpertQuant::Iq4Xs
-            | ExpertQuant::Q3K
-            | ExpertQuant::Iq3Xxs
-            | ExpertQuant::Iq3S
-            | ExpertQuant::Q2K
-            | ExpertQuant::Q2_0
-            | ExpertQuant::Iq2Xxs
-            | ExpertQuant::Iq2Xs
-            | ExpertQuant::Iq2S
-    );
+    let g32_e = layer_quants
+        .iter()
+        .any(|&(g, d)| g == ExpertQuant::W4A16G32Asym || d == ExpertQuant::W4A16G32Asym);
+    let lb_e = layer_quants
+        .iter()
+        .any(|&(g, d)| is_lowbit_expert_quant(g) || is_lowbit_expert_quant(d));
     let dflash = matches!(
         man.lm_head_dtype,
         TensorDType::F16
@@ -727,5 +773,10 @@ pub(super) fn probe_mla_units(
         .into_iter()
         .filter_map(|(on, ku)| on.then_some(ku)),
     );
-    Ok((q, bb, u))
+    Ok(MlaProbe {
+        quants: q,
+        layer_quants,
+        base_bytes: bb,
+        units: u,
+    })
 }
