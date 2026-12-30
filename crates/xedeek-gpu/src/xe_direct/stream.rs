@@ -73,8 +73,9 @@ const STAGED_CCS_H2D_IOH_RESERVE: usize = 1024;
 const INLINE_CCS_COPY_MAX_BYTES: usize = 256;
 /// Maximum 4B-aligned D2H transfer routed through `launch_xe_copy_d2h_uc` (L1/L2 uncached
 /// LSC stores directly to coherent PCIe Host SYSMEM, avoiding both serial `MI_COPY_MEM_MEM`
-/// and 16 MiB L3 `flush_llc`). Fits within 1D grid limit (`16 MiB / 2 KiB = 8192 <= 65535`).
-pub(crate) const CCS_D2H_UC_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// and 16 MiB L3 `flush_llc`). Larger D2H transfers (e.g. `2-8 MiB` LBL chunks) stay on
+/// L3 write-combining `CaptureAuxSlice` (~12 GB/s vs ~1 GB/s uncached `st.uc`).
+pub(crate) const CCS_D2H_UC_MAX_BYTES: usize = 16 * 1024;
 /// DWords copied per hardware thread in `launch_xe_copy_d2h_uc` (`64 DW = 256 B`).
 const CCS_D2H_UC_DWORDS_PER_THREAD: usize = 64;
 /// Work-group size (`kLocal = 8`) for `launch_xe_copy_d2h_uc`.
@@ -87,7 +88,7 @@ const CCS_COPY_ROW_CHUNKS: usize = 512;
 const STREAM_SPIN_BUDGET: Duration = Duration::from_millis(2);
 
 /// Compute `(group_size, group_count, n_dwords)` for `launch_xe_copy_d2h_uc`, returning `None`
-/// unless the copy is a 4B-aligned `4 B..=16 MiB` VRAM->System transfer on CCS.
+/// unless the copy is a 4B-aligned `4 B..=16 KiB` VRAM->System transfer on CCS.
 pub(crate) fn plan_ccs_d2h_uc_copy(
     on_ccs: bool,
     src: (u64, XeBufferPlacement),
@@ -1479,14 +1480,6 @@ mod tests {
         assert_eq!(
             plan_ccs_d2h_uc_copy(true, vram, sys, 16384),
             Some(([8, 1, 1], [8, 1, 1], 4096))
-        );
-        assert_eq!(
-            plan_ccs_d2h_uc_copy(true, vram, sys, 2 * 1024 * 1024),
-            Some(([8, 1, 1], [1024, 1, 1], 524_288))
-        );
-        assert_eq!(
-            plan_ccs_d2h_uc_copy(true, vram, sys, CCS_D2H_UC_MAX_BYTES),
-            Some(([8, 1, 1], [8192, 1, 1], 4_194_304))
         );
     }
 
