@@ -172,8 +172,7 @@ struct MxFp8G32Policy {
       tmp1 = xmx::dpas<8, MB, float>(tmp1, B1, A);
     }
     if (s_ptr != nullptr) {
-      const auto sf =
-          fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(s_ptr, kScale16Props));
+      auto sf = fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(s_ptr, kScale16Props));
 #pragma unroll
       for (int r = 0; r < MB; ++r) {
         tmp0.template select<8, 1>(r * 8) *= sf.select<8, 1>(0);

@@ -715,32 +715,44 @@ pub(super) fn load_paged_parts(
         .hot_order_cache_dir
         .as_deref()
         .or(opts.kv_cache_dir.as_deref());
-    let max_retained = lc.mone_retained.map_or(cfg.moe.num_experts as usize, |m| {
-        lc.plan
-            .layers
-            .iter()
-            .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
-            .map(|l| {
-                m.layer(l.layer_idx as usize).map_or(
+    let moe_retained: Vec<usize> = lc
+        .plan
+        .layers
+        .iter()
+        .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
+        .map(|l| {
+            lc.mone_retained
+                .and_then(|m| m.layer(l.layer_idx as usize))
+                .map_or(
                     cfg.moe.num_experts as usize,
                     xedeek_model_io::MoneLayerMap::retained_count,
                 )
-            })
-            .max()
-            .unwrap_or(cfg.moe.num_experts as usize)
-    });
+        })
+        .collect();
+    let max_retained = moe_retained
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(cfg.moe.num_experts as usize);
     let mut moe_init = ml
         .map(|m| -> Result<_, EngineError> {
             let mut b = resolve_vram_budget(cfg, opts, m.projections, m.expert_total_bytes, lc.max_ctx, lc.ctx.device_info().total_vram_bytes)?;
             b.hot_cap = b.hot_cap.min(max_retained);
             let (nl, ne) = (meta.num_moe_layers, cfg.moe.num_experts as usize);
-            let rcfg = pod!(ExpertResidencyConfig; num_layers = meta.num_moe_layers as u32, num_experts = cfg.moe.num_experts, hot_capacity = b.hot_cap as u32, max_swaps_per_rebalance = 1);
+            let layer_hot_caps: Vec<u32> = moe_retained
+                .iter()
+                .map(|&r| b.hot_cap.min(r) as u32)
+                .collect();
+            let mut rcfg = pod!(ExpertResidencyConfig; num_layers = meta.num_moe_layers as u32, num_experts = cfg.moe.num_experts, hot_capacity = b.hot_cap as u32, max_swaps_per_rebalance = 1);
+            if layer_hot_caps.iter().any(|&c| c as usize != b.hot_cap) {
+                rcfg.per_layer_hot_capacity.clone_from(&layer_hot_caps);
+            }
             let (hp, per, res) = init_eplb_residency(hot_dir.filter(|_| b.hot_cap < ne), &base_fp, nl, ne, rcfg)?;
-            Ok((b, hp, per, res))
+            Ok((b, hp, per, res, layer_hot_caps))
         })
         .transpose()?;
     let (hot_cap, persisted, mut res_ref) = match moe_init.as_mut() {
-        Some((b, _, p, r)) => (b.hot_cap, p.take(), Some(r)),
+        Some((b, _, p, r, _)) => (b.hot_cap, p.take(), Some(r)),
         None => (0, None, None),
     };
     let mut hl = Vec::with_capacity(meta.num_moe_layers);
@@ -804,7 +816,7 @@ pub(super) fn load_paged_parts(
         .then(|| DenseNvfp4SeqBuf::allocate(lc.ctx, list, lc.chunk_m.max(MAX_VERIFY_M)))
         .transpose()?;
     let moe_exec = match (moe_init.as_mut(), ml) {
-        (Some((b, _, _, res)), Some(m)) => {
+        (Some((b, _, _, res, layer_hot_caps)), Some(m)) => {
             let h_st = populate_slot_table(res, meta.num_moe_layers, cfg.moe.num_experts as usize)?;
             let taken = std::mem::replace(
                 res,
@@ -830,10 +842,13 @@ pub(super) fn load_paged_parts(
                     opts.enable_eplb,
                 )
             };
-            Some(
-                MoeExecutor::new(lc.ctx, list, mc, taken, hl, opts.cpu_threads, h_st)?
-                    .with_layer_quants(m.layer_quants.clone()),
-            )
+            let exec = MoeExecutor::new(lc.ctx, list, mc, taken, hl, opts.cpu_threads, h_st)?
+                .with_layer_quants(m.layer_quants.clone());
+            Some(if layer_hot_caps.iter().any(|&c| c as usize != b.hot_cap) {
+                exec.with_layer_hot_caps(std::mem::take(layer_hot_caps))
+            } else {
+                exec
+            })
         }
         _ => None,
     };

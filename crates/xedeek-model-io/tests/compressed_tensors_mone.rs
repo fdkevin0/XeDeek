@@ -458,3 +458,83 @@ fn mone_compact_and_original_indexed_experts_novices_and_manifest_fingerprint() 
         &MoneLayerMap::from_retained(4, vec![0, 3]).unwrap()
     );
 }
+
+fn build_original_indexed_nvfp4_safetensors(
+    lp: &str,
+    h: usize,
+    inter: usize,
+    eids: &[usize],
+) -> Vec<u8> {
+    let wgs = f32_bytes(&[2048.0]);
+    let mut owned: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (pos, &eidx) in eids.iter().enumerate() {
+        let (gu_w, gu_s) = synth_nvfp4_raw(inter, h, pos + 1);
+        let (dn_w, dn_s) = synth_nvfp4_raw(h, inter, pos + 11);
+        for (proj, rows, cols, qw, sc) in [
+            ("gate_proj", inter, h, gu_w.clone(), gu_s.clone()),
+            ("up_proj", inter, h, gu_w, gu_s),
+            ("down_proj", h, inter, dn_w, dn_s),
+        ] {
+            let pfx = format!("{lp}0.mlp.experts.{eidx}.{proj}");
+            owned.push((
+                format!("{pfx}.weight_packed"),
+                "U8",
+                vec![rows, cols / 2],
+                qw,
+            ));
+            owned.push((
+                format!("{pfx}.weight_scale"),
+                "F8_E4M3",
+                vec![rows, cols / 16],
+                sc,
+            ));
+            owned.push((
+                format!("{pfx}.weight_global_scale"),
+                "F32",
+                vec![1],
+                wgs.clone(),
+            ));
+        }
+    }
+    let refs: Vec<(&str, &str, &[usize], &[u8])> = owned
+        .iter()
+        .map(|(k, dt, sh, b)| (k.as_str(), *dt, sh.as_slice(), b.as_slice()))
+        .collect();
+    build_safetensors(&refs)
+}
+
+#[test]
+fn mone_original_indexed_does_not_misclassify_when_r_minus_1_retained_and_r_pruned() {
+    // Regression: total=8, retained=[0, 1, 2, 4, 7] (R=5). Original expert 4 (R-1) exists and
+    // expert 5 (R) is pruned, yet expert 3 is pruned and expert 7 exists -> must NOT pick 0..5.
+    let dir = tempfile::tempdir().unwrap();
+    let (h, inter) = (64usize, 64usize);
+    let lp = "model.layers.";
+    fs::write(
+        dir.path().join("model.safetensors"),
+        build_original_indexed_nvfp4_safetensors(lp, h, inter, &[0, 1, 2, 4, 7]),
+    )
+    .unwrap();
+    let loader = SafetensorsLoader::open(dir.path()).unwrap();
+    let map = xedeek_model_io::mone::parse_mone_retained_experts_json(
+        r#"{"model.layers.0.mlp.experts": [0, 1, 2, 4, 7]}"#,
+        lp,
+        1,
+        8,
+    )
+    .unwrap();
+    require_packed_experts_with_mone(&loader, lp, 0, 1, 8, Some(&map)).unwrap();
+    let (gu, dn) = load_moe_experts_layer_with_mone(
+        &loader,
+        lp,
+        0,
+        8,
+        inter,
+        h,
+        MoeQuantMode::W4a16G128,
+        (128, 128),
+        map.layer(0),
+    )
+    .unwrap();
+    assert_eq!((gu.num_experts(), dn.num_experts()), (5, 5));
+}

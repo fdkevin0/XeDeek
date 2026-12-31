@@ -296,11 +296,17 @@ pub(crate) fn resolve_mone_safetensors_expert_indices(
         return (0..num_experts).collect();
     };
     let r = m.retained_count();
-    let has_e = |idx: usize| {
-        let p = format!("{base}.{idx}.gate_proj");
+    let has_proj = |idx: usize, proj: &str| {
+        let p = format!("{base}.{idx}.{proj}");
         loader_has_nvfp4(loader, &p) || loader_has_prequant(loader, &p)
     };
-    if r > 0 && has_e(r - 1) && !has_e(r) {
+    let has_e = |idx: usize| has_proj(idx, "down_proj") || has_proj(idx, "gate_proj");
+    let is_compact = r > 0
+        && (0..r).all(has_e)
+        && m.retained_ids()
+            .iter()
+            .all(|&id| (id as usize) < r || !has_e(id as usize));
+    if is_compact {
         (0..r).collect()
     } else {
         m.retained_ids().iter().map(|&id| id as usize).collect()

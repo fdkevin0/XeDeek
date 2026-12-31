@@ -61,12 +61,6 @@ const HOT_ORDER_CHECKPOINT_ROUTES: u64 = 4096;
 /// Last-token routed `(expert_ids, expert_weights)` diagnostic probe.
 pub(crate) type RouteProbe = (Vec<i32>, Vec<f32>);
 
-impl From<OwnedLayerExperts> for LayerColdBank {
-    fn from(owned: OwnedLayerExperts) -> Self {
-        Self::Hybrid(owned)
-    }
-}
-
 /// Unified hybrid GPU-hot + CPU-cold Sparse MoE residency & execution engine.
 pub(crate) struct MoeExecutor {
     cfg: MoeExecConfig,
@@ -115,19 +109,13 @@ impl Drop for MoeExecutor {
 
 impl MoeExecutor {
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "shared MoeExecutor initializer for Separate and Packed modes"
     )]
     fn init(
-        ctx: &L0Context,
-        list: &mut ImmediateList,
-        cfg: MoeExecConfig,
-        layer_hot_caps: Vec<u32>,
-        residency: ExpertResidencyTracker,
-        cold_layers: Vec<LayerColdBank>,
-        h_slot_table: Vec<i16>,
-        cpu_threads: usize,
+        (ctx, list): (&L0Context, &mut ImmediateList),
+        (cfg, layer_hot_caps, residency): (MoeExecConfig, Vec<u32>, ExpertResidencyTracker),
+        (cold_layers, h_slot_table, cpu_threads): (Vec<LayerColdBank>, Vec<i16>, usize),
         packed: Option<(usize, bool, Option<PathBuf>)>,
     ) -> Result<Self, EngineError> {
         let pin = |b: usize| PinnedHostBuffer::alloc_aligned(ctx, b.max(64));
@@ -277,15 +265,11 @@ impl MoeExecutor {
     where
         I::Item: Into<LayerColdBank>,
     {
+        let cl = cold_layers.into_iter().map(Into::into).collect();
         Self::init(
-            ctx,
-            list,
-            cfg,
-            Vec::new(),
-            residency,
-            cold_layers.into_iter().map(Into::into).collect(),
-            h_slot_table,
-            cpu_threads,
+            (ctx, list),
+            (cfg, Vec::new(), residency),
+            (cl, h_slot_table, cpu_threads),
             None,
         )
     }
@@ -302,19 +286,15 @@ impl MoeExecutor {
         residency: ExpertResidencyTracker,
         cold_layers: Vec<LayerColdBank>,
         h_slot_table: Vec<i16>,
-        (pcie_miss_cap, alloc_batch, cpu_threads): (usize, bool, usize),
-        hot_order_path: Option<PathBuf>,
+        (cap, alloc_batch, cpu_threads): (usize, bool, usize),
+        path: Option<PathBuf>,
     ) -> Result<Self, EngineError> {
+        let pk = Some((cap, alloc_batch, path));
         Self::init(
-            ctx,
-            list,
-            cfg,
-            layer_hot_caps,
-            residency,
-            cold_layers,
-            h_slot_table,
-            cpu_threads,
-            Some((pcie_miss_cap, alloc_batch, hot_order_path)),
+            (ctx, list),
+            (cfg, layer_hot_caps, residency),
+            (cold_layers, h_slot_table, cpu_threads),
+            pk,
         )
     }
 
@@ -345,21 +325,27 @@ impl MoeExecutor {
     /// Attaches per-layer mixed-format expert `(gate_up, down)` quants (e.g. GGUF RCO models),
     /// updating `expert_lens` to the per-plane maximum across layers for safe staging bounds.
     pub(crate) fn with_layer_quants(mut self, quants: Vec<(ExpertQuant, ExpertQuant)>) -> Self {
-        let mut max_l = self.expert_lens;
-        let lens: Vec<ExpertByteLens> = quants
+        let mut m = self.expert_lens;
+        let lens: Vec<_> = quants
             .iter()
             .map(|&(gq, dq)| {
                 let l = self.cfg.lens_for(gq, dq);
-                max_l.gu_qw = max_l.gu_qw.max(l.gu_qw);
-                max_l.gu_sc = max_l.gu_sc.max(l.gu_sc);
-                max_l.dn_qw = max_l.dn_qw.max(l.dn_qw);
-                max_l.dn_sc = max_l.dn_sc.max(l.dn_sc);
+                (m.gu_qw, m.gu_sc, m.dn_qw, m.dn_sc) = (
+                    m.gu_qw.max(l.gu_qw),
+                    m.gu_sc.max(l.gu_sc),
+                    m.dn_qw.max(l.dn_qw),
+                    m.dn_sc.max(l.dn_sc),
+                );
                 l
             })
             .collect();
-        self.expert_lens = max_l;
-        self.layer_quants = quants;
-        self.layer_lens = lens;
+        (self.expert_lens, self.layer_quants, self.layer_lens) = (m, quants, lens);
+        self
+    }
+
+    /// Attaches per-layer hot VRAM slot capacities (e.g. non-uniform MoNE retained counts).
+    pub(crate) fn with_layer_hot_caps(mut self, caps: Vec<u32>) -> Self {
+        self.layer_hot_caps = caps;
         self
     }
 
@@ -465,11 +451,12 @@ impl MoeExecutor {
         hot_for_layer: impl Fn(usize) -> HotExpertSlices,
     ) -> Result<(), EngineError> {
         let is_packed = self.packed.is_some();
-        if !is_packed && self.cfg.hot_cap >= self.cfg.num_experts {
+        if !is_packed && self.all_layers_resident() {
             self.verify_routes.clear_pending();
             return Ok(());
         }
-        let enable_eplb = self.cfg.enable_eplb && (is_packed || self.cfg.hot_cap > 0);
+        let any_hot = (0..self.cfg.num_moe_layers).any(|l| self.layer_hot_cap(l) > 0);
+        let enable_eplb = self.cfg.enable_eplb && (is_packed || any_hot);
         let swaps = self
             .verify_routes
             .commit_and_plan(
@@ -682,7 +669,8 @@ impl MoeExecutor {
                 ..
             }
         );
-        if self.cfg.hot_cap == self.cfg.num_experts {
+        let lcap = self.layer_hot_cap(s.moe_idx);
+        if lcap == self.cfg.num_experts {
             let bufs = ResidentMoeBufs {
                 d_slot_row: self.slot_row_addr(s.moe_idx)?,
                 d_batch_meta: vb
@@ -699,7 +687,7 @@ impl MoeExecutor {
                 return Ok(());
             }
         }
-        if s.pass == MoePass::Verify && self.cfg.hot_cap < self.cfg.num_experts {
+        if s.pass == MoePass::Verify && lcap < self.cfg.num_experts {
             self.verify_routes.mark_pending();
         }
         if s.m == 1 {
@@ -738,15 +726,18 @@ impl MoeExecutor {
             MoeExecMode::SplitPhase { eplb_max_m, .. } => eplb_max_m,
             MoeExecMode::Standard { .. } => 0,
         };
-        let has_hot_pool =
-            s.cold_override.is_none() && s.moe_layer_idx.is_some() && self.cfg.hot_cap > 0;
+        let ml = s.moe_layer_idx.unwrap_or(0);
+        let lcap = self.layer_hot_cap(ml);
+        let has_hot_pool = s.cold_override.is_none() && s.moe_layer_idx.is_some() && lcap > 0;
         if has_hot_pool {
             self.finish_pending_promotion(s.moe_layer_idx)?;
         }
         let (ids, wts) = route_slices(&self.h_ids, &self.h_wts, m * tk);
         let probe = s.want_probe.then(|| {
-            let o = (m - 1) * tk;
-            (ids[o..o + tk].to_vec(), wts[o..o + tk].to_vec())
+            (
+                ids[(m - 1) * tk..m * tk].to_vec(),
+                wts[(m - 1) * tk..m * tk].to_vec(),
+            )
         });
         if has_hot_pool && m <= eplb_max_m {
             if let Some(moe_idx) = s.moe_layer_idx {
@@ -756,7 +747,6 @@ impl MoeExecutor {
                 self.eplb_pacing.record_decode_step(moe_idx);
             }
         }
-        let ml = s.moe_layer_idx.unwrap_or(0);
         let want_eplb =
             has_hot_pool && m <= eplb_max_m && self.cfg.enable_eplb && self.pending_promo.is_none();
         let has_owned = s.cold_override.is_some()
@@ -792,7 +782,7 @@ impl MoeExecutor {
             self.pending_promo,
             MoeRoutes::new(m, tk, ids, wts, None),
             ml,
-            (self.cfg.hot_cap, has_hot_pool),
+            (lcap, has_hot_pool),
             (want_eplb, 1),
             step_cfg,
         )?;
@@ -944,9 +934,9 @@ impl MoeExecutor {
         s: &RoutedStep<'_>,
         gpu: &mut MoeGpuCtx<'_>,
     ) -> Result<(), EngineError> {
-        let (tk, sc) = (self.cfg.top_k, s.sc);
+        let (tk, sc, lcap) = (self.cfg.top_k, s.sc, self.layer_hot_cap(s.moe_idx));
         self.enqueue_std_d2h(gpu, s, true)?;
-        if self.cfg.hot_cap > 0 {
+        if lcap > 0 {
             let (sr, list) = (self.slot_row_addr(s.moe_idx)?, gpu.runtime.compute()?);
             MoeKernels::new(gpu.catalog).moe_build_hot_pack_dev(
                 list,
@@ -990,13 +980,13 @@ impl MoeExecutor {
         if s.pass.is_decode() {
             self.eplb_pacing.record_decode_step(s.moe_idx);
         }
-        let want_eplb = s.pass == MoePass::Decode && self.cfg.enable_eplb && self.cfg.hot_cap > 0;
+        let want_eplb = s.pass == MoePass::Decode && self.cfg.enable_eplb && lcap > 0;
         let plan = self.eplb_pacing.plan_step(
             &self.residency,
             self.pending_promo,
             MoeRoutes::new(1, ke, &ids[..ke], &wts[..ke], None),
             s.moe_idx,
-            (self.cfg.hot_cap, self.cfg.hot_cap > 0),
+            (lcap, lcap > 0),
             (want_eplb, EPLB_DEFAULT_MAX_SWAPS),
             MoeStepConfig::device_cpu_only(false),
         )?;
@@ -1030,9 +1020,9 @@ impl MoeExecutor {
         s: &RoutedStep<'_>,
         gpu: &mut MoeGpuCtx<'_>,
     ) -> Result<(), EngineError> {
-        let tk = self.cfg.top_k;
+        let (tk, lcap) = (self.cfg.top_k, self.layer_hot_cap(s.moe_idx));
         self.enqueue_std_d2h(gpu, s, true)?;
-        if self.cfg.hot_cap > 0 {
+        if lcap > 0 {
             let dm = dev_addr(self.d_dev_hot_batch_meta.as_ref(), "batch_meta")?;
             let (sr, list) = (self.slot_row_addr(s.moe_idx)?, gpu.runtime.compute()?);
             let r = (
@@ -1076,7 +1066,7 @@ impl MoeExecutor {
             self.pending_promo,
             MoeRoutes::new(s.m, tk, ids_all, wts_all, keff),
             s.moe_idx,
-            (self.cfg.hot_cap, self.cfg.hot_cap > 0),
+            (lcap, lcap > 0),
             (false, 0),
             MoeStepConfig::device_cpu_only(false),
         )?;
@@ -1101,12 +1091,13 @@ impl MoeExecutor {
         s: &RoutedStep<'_>,
         gpu: &mut MoeGpuCtx<'_>,
     ) -> Result<(), EngineError> {
+        let lcap = self.layer_hot_cap(s.moe_idx);
         let (num_e, tk, hybrid) = (
             self.cfg.num_experts,
             self.cfg.top_k,
-            self.cfg.hot_cap < self.cfg.num_experts,
+            lcap < self.cfg.num_experts,
         );
-        let pref_base = (self.cfg.hot_cap > 0 && self.d_slot_table.is_some())
+        let pref_base = (lcap > 0 && self.d_slot_table.is_some())
             .then(|| {
                 self.d_prefill_moe_meta
                     .as_ref()
@@ -1155,7 +1146,8 @@ impl MoeExecutor {
         };
         let plan = plan_moe_step(
             MoeRoutes::new(s.m, tk, ids, wts, keff),
-            ResidencySnapshot::new(s.moe_idx, num_e, self.cfg.hot_cap, sr),
+            ResidencySnapshot::new(s.moe_idx, num_e, lcap, sr)
+                .with_non_streamable(self.residency.non_promotable_slice(s.moe_idx as u32)),
             0,
             step_cfg,
         )?;

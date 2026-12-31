@@ -159,6 +159,12 @@ impl Default for LayerColdBank {
     }
 }
 
+impl From<OwnedLayerExperts> for LayerColdBank {
+    fn from(owned: OwnedLayerExperts) -> Self {
+        Self::Hybrid(owned)
+    }
+}
+
 impl LayerColdBank {
     pub(crate) const fn owned(&self) -> Option<&OwnedLayerExperts> {
         match self {

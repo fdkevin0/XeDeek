@@ -10,7 +10,7 @@ pub(crate) mod wide_res;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use xedeek_core::arch::{EngineRoute, ModelPlan, ResidualSpec};
+use xedeek_core::arch::{ChannelMixerSpec, EngineRoute, ModelPlan, ResidualSpec};
 use xedeek_core::rope::{build_rope_cos_sin_f16_with_freqs, build_rope_cos_sin_f32_with_freqs};
 use xedeek_core::{MemoryClass, ModelConfig, TensorDType};
 use xedeek_gpu::{
@@ -27,11 +27,12 @@ use crate::kv::{validate_zero_host_spill_dir, PrefillPlan, KV_PAGE_TOKENS};
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
 use crate::moe::{
-    init_default_residency, LayerColdBank, MoeActivation, MoeExecConfig, MoeExecutor,
-    PREFILL_CHUNK_M,
+    init_default_residency, populate_slot_table, LayerColdBank, MoeActivation, MoeExecConfig,
+    MoeExecutor, PREFILL_CHUNK_M,
 };
 use crate::ple::table::PleTableState;
 use crate::policy::hot_order::{hot_order_cache_path, try_load_persisted_hot_order};
+use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::prefix_cache::PrefixCacheManager;
 use crate::state::SnapshotMask;
 use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
@@ -215,7 +216,49 @@ pub(super) fn init_moe_exec(
     host_layers: Vec<LayerColdBank>,
 ) -> Result<MoeExecutor, EngineError> {
     let ne = lc.cfg.moe.num_experts as usize;
-    let (mut res, _, h_slot_table) = init_default_residency(num_moe, ne, hot_cap)?;
+    let (mut res, h_slot_table, layer_hot_caps) = if let Some(mone) = lc.mone_retained {
+        let moe_layers: Vec<usize> = lc
+            .plan
+            .layers
+            .iter()
+            .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
+            .map(|l| l.layer_idx as usize)
+            .collect();
+        let caps: Vec<u32> = (0..num_moe)
+            .map(|mi| {
+                let gl = moe_layers.get(mi).copied().unwrap_or(mi);
+                mone.layer(gl)
+                    .map_or(hot_cap, |ml| hot_cap.min(ml.retained_count())) as u32
+            })
+            .collect();
+        let rcfg = ExpertResidencyConfig {
+            num_layers: num_moe.max(1) as u32,
+            num_experts: ne as u32,
+            hot_capacity: hot_cap as u32,
+            per_layer_hot_capacity: if caps.iter().any(|&c| c as usize != hot_cap) {
+                caps.clone()
+            } else {
+                Vec::new()
+            },
+            ..ExpertResidencyConfig::default()
+        };
+        let mut res = ExpertResidencyTracker::new(rcfg)?;
+        let identity: Vec<u32> = (0..ne as u32).collect();
+        for mi in 0..num_moe {
+            let gl = moe_layers.get(mi).copied().unwrap_or(mi);
+            if let Some(ml) = mone.layer(gl) {
+                res.set_non_promotable(mi as u32, ml.pruned_ids())?;
+                res.init_hot_order(mi as u32, ml.retained_ids())?;
+            } else {
+                res.init_hot_order(mi as u32, &identity)?;
+            }
+        }
+        let h_st = populate_slot_table(&res, num_moe, ne)?;
+        (res, h_st, caps)
+    } else {
+        let (res, _, h_st) = init_default_residency(num_moe, ne, hot_cap)?;
+        (res, h_st, Vec::new())
+    };
     if let Some(c) = lc
         .hot_path
         .and_then(|p| try_load_persisted_hot_order(p, num_moe, ne))
@@ -234,7 +277,7 @@ pub(super) fn init_moe_exec(
     } else {
         host_layers
     };
-    MoeExecutor::new(
+    let exec = MoeExecutor::new(
         lc.ctx,
         list,
         mcfg,
@@ -242,7 +285,12 @@ pub(super) fn init_moe_exec(
         hl,
         lc.opts.cpu_threads,
         h_slot_table,
-    )
+    )?;
+    Ok(if layer_hot_caps.is_empty() {
+        exec
+    } else {
+        exec.with_layer_hot_caps(layer_hot_caps)
+    })
 }
 
 pub(super) fn arena_parts(
