@@ -153,6 +153,38 @@ impl CpuExpertView<'_> {
             ),
         ])
     }
+
+    /// Validates slice lengths for a non-gated (`[inter, hidden]` up + `[hidden, inter]` down) expert.
+    pub fn validate_non_gated(
+        &self,
+        up_fmt: MoeWeightFormat,
+        dn_fmt: MoeWeightFormat,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<(), CpuMoeError> {
+        check_expert_slices([
+            (
+                "up_qw",
+                up_fmt.qweight_u32_count(inter, hidden),
+                self.gate_up_qw.len(),
+            ),
+            (
+                "up_sc",
+                up_fmt.scale_f16_count(inter, hidden),
+                self.gate_up_sc.len(),
+            ),
+            (
+                "down_qw",
+                dn_fmt.qweight_u32_count(hidden, inter),
+                self.down_qw.len(),
+            ),
+            (
+                "down_sc",
+                dn_fmt.scale_f16_count(hidden, inter),
+                self.down_sc.len(),
+            ),
+        ])
+    }
 }
 
 /// One cold expert grouped across `1..=8` tokens for microbatch / verify.

@@ -152,6 +152,7 @@ impl CpuMoeEngine {
                 groups: GroupList::Single(experts, route_weights),
                 hidden,
                 inter,
+                relu2_clamp: None,
             },
             y_out_f16,
         )
@@ -182,6 +183,7 @@ impl CpuMoeEngine {
                 groups: GroupList::Batch(groups),
                 hidden,
                 inter,
+                relu2_clamp: None,
             },
             y_out_f16,
         )
@@ -212,6 +214,7 @@ impl CpuMoeEngine {
                 groups: GroupList::Prefill(groups),
                 hidden,
                 inter,
+                relu2_clamp: None,
             },
             y_out_f16,
         )
@@ -292,6 +295,26 @@ impl CpuMoeEngine {
         dims_and_clamp: (usize, usize, f32),
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
+        let (hidden, inter, clamp_scale) = dims_and_clamp;
+        if is_grouped_quant_kernel_pair(up_fmt, dn_fmt)
+            && clamp_scale.is_finite()
+            && clamp_scale >= 0.0
+            && experts.iter().all(relu2_view_fits_grouped_simd)
+        {
+            return self.eval_grouped_checked(
+                GroupedEvalReq {
+                    gu_fmt: up_fmt,
+                    dn_fmt,
+                    x_f16,
+                    num_tokens: 1,
+                    groups: GroupList::Relu2Single(experts, route_weights),
+                    hidden,
+                    inter,
+                    relu2_clamp: Some(clamp_scale),
+                },
+                y_out_f16,
+            );
+        }
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let EngineState { pool, scratch } = &mut *st;
         eval_relu2_moe_single(
@@ -321,6 +344,28 @@ impl CpuMoeEngine {
         dims_and_clamp: (usize, usize, f32),
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
+        let (hidden, inter, clamp_scale) = dims_and_clamp;
+        if is_grouped_quant_kernel_pair(up_fmt, dn_fmt)
+            && clamp_scale.is_finite()
+            && clamp_scale >= 0.0
+            && groups
+                .iter()
+                .all(|g| relu2_view_fits_grouped_simd(&g.expert))
+        {
+            return self.eval_grouped_checked(
+                GroupedEvalReq {
+                    gu_fmt: up_fmt,
+                    dn_fmt,
+                    x_f16,
+                    num_tokens,
+                    groups: GroupList::Relu2(groups),
+                    hidden,
+                    inter,
+                    relu2_clamp: Some(clamp_scale),
+                },
+                y_out_f16,
+            );
+        }
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let EngineState { pool, scratch } = &mut *st;
         eval_relu2_moe_core(
@@ -329,8 +374,8 @@ impl CpuMoeEngine {
             self.active_isa_for(up_fmt),
             (up_fmt, dn_fmt),
             x_f16,
-            (num_tokens, dims_and_clamp.0, dims_and_clamp.1),
-            dims_and_clamp.2,
+            (num_tokens, hidden, inter),
+            clamp_scale,
             groups,
             y_out_f16,
         )
@@ -648,4 +693,29 @@ impl CpuMoeEngine {
             y_out_f16,
         )
     }
+}
+
+#[inline]
+const fn is_grouped_quant_kernel_pair(up_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat) -> bool {
+    matches!(
+        up_fmt,
+        MoeWeightFormat::W4A16G32Asym
+            | MoeWeightFormat::W4A16G128
+            | MoeWeightFormat::W3A16G64
+            | MoeWeightFormat::Q8G128
+    ) && matches!(
+        dn_fmt,
+        MoeWeightFormat::W4A16G32Asym
+            | MoeWeightFormat::W4A16G128
+            | MoeWeightFormat::W3A16G64
+            | MoeWeightFormat::Q8G128
+    )
+}
+
+#[inline]
+fn relu2_view_fits_grouped_simd(e: &Relu2ExpertView<'_>) -> bool {
+    e.up_s2.to_bits() == 1.0f32.to_bits()
+        && e.down_s2.to_bits() == 1.0f32.to_bits()
+        && crate::simd_util::as_u16_slice_if_aligned(e.up_sc).is_some()
+        && crate::simd_util::as_u16_slice_if_aligned(e.down_sc).is_some()
 }

@@ -166,14 +166,14 @@ fn verify_format_pair(up_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, label: &
     let want1 = eval_ref_relu2(&x1, &up.deq, &dn.deq, wt, HIDDEN, INTER);
     assert_close_f16(&y1, &want1, 2e-2, &format!("{label}_m1"));
 
-    // M = 3 grouped prefill parity
-    let m = 3usize;
-    let x3: Vec<u16> = (0..m * HIDDEN)
+    // M = 10 (> 8) grouped prefill parity exercising Projection::Prefill + multi-chunk SIMD
+    let m = 10usize;
+    let x10: Vec<u16> = (0..m * HIDDEN)
         .map(|i| f32_to_f16_bits((((i * 7) % 23) as f32 - 11.0) * 0.025))
         .collect();
-    let toks = [0usize, 1, 2];
-    let wts = [0.6f32, 0.85, 0.4];
-    let mut y3 = vec![0u16; m * HIDDEN];
+    let toks: Vec<usize> = (0..m).collect();
+    let wts: Vec<f32> = (0..m).map(|t| 0.35 + 0.07 * (t as f32)).collect();
+    let mut y10 = vec![0u16; m * HIDDEN];
     let group = Relu2ExpertGroup {
         expert: view,
         token_indices: &toks,
@@ -182,17 +182,17 @@ fn verify_format_pair(up_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, label: &
     cpu.eval_relu2_experts_grouped_f16(
         up_fmt,
         dn_fmt,
-        &x3,
+        &x10,
         m,
         &[group],
         (HIDDEN, INTER, 0.0),
-        &mut y3,
+        &mut y10,
     )
     .unwrap();
-    let mut want3 = Vec::with_capacity(m * HIDDEN);
+    let mut want10 = Vec::with_capacity(m * HIDDEN);
     for t in 0..m {
-        want3.extend(eval_ref_relu2(
-            &x3[t * HIDDEN..(t + 1) * HIDDEN],
+        want10.extend(eval_ref_relu2(
+            &x10[t * HIDDEN..(t + 1) * HIDDEN],
             &up.deq,
             &dn.deq,
             wts[t],
@@ -200,7 +200,7 @@ fn verify_format_pair(up_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, label: &
             INTER,
         ));
     }
-    assert_close_f16(&y3, &want3, 2e-2, &format!("{label}_m3"));
+    assert_close_f16(&y10, &want10, 2e-2, &format!("{label}_m10"));
 }
 
 #[test]

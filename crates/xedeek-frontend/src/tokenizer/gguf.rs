@@ -82,7 +82,7 @@ fn resolve_bpe_pre_tokenizer(
         "gpt-4o" | "gpt4o" | "o200k" | "o200k_base" | "gpt-oss" => {
             Ok((Value::Null, seq(&[GPT4O_PRE_REGEX])))
         }
-        "tekken" => Ok((Value::Null, seq(&[TEKKEN_PRE_REGEX]))),
+        "tekken" | "pixtral" => Ok((Value::Null, seq(&[TEKKEN_PRE_REGEX]))),
         "deepseek-v3" => Ok((
             Value::Null,
             seq(&[

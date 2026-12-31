@@ -152,6 +152,7 @@ fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() 
             "chatglm-bpe",
             "glm4",
             "tekken",
+            "pixtral",
             "smollm",
             "gpt-2",
         ],

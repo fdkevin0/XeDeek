@@ -368,7 +368,22 @@ fn eval_lowbit_tile(
             eval_kblk256_tile::<Iq2STileKernel>(isa, x_f32, offs, qw_t, sc_t, nk, out);
         }
         MoeWeightFormat::W4A16G32Asym | MoeWeightFormat::W3A16G64 => {
-            eval_w4g32_or_w3_tile_scalar(fmt, x_f32, offs, qw_t, sc_t, k, out);
+            if let Some(sc_u16) = crate::simd_util::as_u16_slice_if_aligned(sc_t) {
+                super::kernel_skeleton::eval_quant_tile_rows(
+                    fmt,
+                    isa,
+                    x_f32,
+                    offs,
+                    super::kernel_skeleton::TileWeights {
+                        qw: qw_t,
+                        sc: sc_u16,
+                    },
+                    k,
+                    out,
+                );
+            } else {
+                eval_w4g32_or_w3_tile_scalar(fmt, x_f32, offs, qw_t, sc_t, k, out);
+            }
         }
         MoeWeightFormat::Mxfp4G32 => {
             eval_fp4_tile_scalar::<Mxfp4TileKernel>(x_f32, offs, qw_t, sc_t, k, out);

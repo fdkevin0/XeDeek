@@ -7,12 +7,16 @@ use xedeek_sys::{InferenceActiveGuard, SpinPool, SyncMutPtr};
 
 use crate::error::CpuMoeError;
 use crate::kernel_skeleton::{
-    run_dn_batch, run_gu_batch_slices, BatchX, DownAccum, Projection, TileRange, TileWeights,
+    run_dn_batch, run_gu_batch_slices, run_up_relu2_batch_slices, BatchX, DownAccum, Projection,
+    TileRange, TileWeights,
 };
 use crate::scratch::{ensure_expert_rem, ensure_zeroed, validate_common, GuTask, ScratchBuffers};
-use crate::simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32};
+use crate::simd_util::{
+    as_u16_slice_if_aligned, convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32,
+};
 use crate::types::{
     CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuIsa, MoeWeightFormat,
+    Relu2ExpertGroup, Relu2ExpertView,
 };
 
 /// A failed producer must release the other workers without publishing unfinished tiles.
@@ -51,6 +55,18 @@ pub(crate) enum GroupList<'a> {
     Single(&'a [CpuExpertView<'a>], &'a [f32]),
     Batch(&'a [CpuExpertBatchGroup<'a>]),
     Prefill(&'a [CpuExpertPrefillGroup<'a>]),
+    Relu2Single(&'a [Relu2ExpertView<'a>], &'a [f32]),
+    Relu2(&'a [Relu2ExpertGroup<'a>]),
+}
+
+#[inline]
+fn relu2_as_cpu_view(e: Relu2ExpertView<'_>) -> CpuExpertView<'_> {
+    CpuExpertView {
+        gate_up_qw: e.up_qw,
+        gate_up_sc: as_u16_slice_if_aligned(e.up_sc).expect("pre-checked u16 alignment"),
+        down_qw: e.down_qw,
+        down_sc: as_u16_slice_if_aligned(e.down_sc).expect("pre-checked u16 alignment"),
+    }
 }
 
 impl<'a> GroupList<'a> {
@@ -60,6 +76,8 @@ impl<'a> GroupList<'a> {
             Self::Single(ex, _) => ex.len(),
             Self::Batch(gs) => gs.len(),
             Self::Prefill(gs) => gs.len(),
+            Self::Relu2Single(ex, _) => ex.len(),
+            Self::Relu2(gs) => gs.len(),
         }
     }
 
@@ -92,6 +110,15 @@ impl<'a> GroupList<'a> {
                 let g = &gs[idx];
                 (g.expert, g.token_indices, g.route_weights)
             }
+            Self::Relu2Single(ex, wts) => (relu2_as_cpu_view(ex[idx]), &[0], &wts[idx..=idx]),
+            Self::Relu2(gs) => {
+                let g = &gs[idx];
+                (
+                    relu2_as_cpu_view(g.expert),
+                    g.token_indices,
+                    g.route_weights,
+                )
+            }
         }
     }
 }
@@ -105,6 +132,8 @@ pub(crate) struct GroupedEvalReq<'a> {
     pub(crate) groups: GroupList<'a>,
     pub(crate) hidden: usize,
     pub(crate) inter: usize,
+    /// `None` for gated SwiGLU; `Some(clamp_scale)` for non-gated squared-ReLU (`<= 0.0` = unclamped).
+    pub(crate) relu2_clamp: Option<f32>,
 }
 
 struct GroupedWorkerCtx<'a> {
@@ -142,22 +171,46 @@ fn collect_active_groups(
     sc: &mut ScratchBuffers,
     req: &GroupedEvalReq<'_>,
 ) -> Result<usize, CpuMoeError> {
-    validate_common(
-        req.gu_fmt,
-        req.dn_fmt,
-        req.x_f16,
-        req.num_tokens,
-        req.hidden,
-        req.inter,
-    )?;
-    if let GroupList::Single(experts, route_weights) = req.groups {
-        if route_weights.len() < experts.len() {
+    if req.relu2_clamp.is_some() {
+        req.gu_fmt.validate_shape(req.inter, req.hidden)?;
+        req.dn_fmt.validate_shape(req.hidden, req.inter)?;
+        let expected_x = req
+            .num_tokens
+            .checked_mul(req.hidden)
+            .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
+        if req.x_f16.len() < expected_x {
+            return Err(CpuMoeError::BufferLengthMismatch {
+                what: "x_f16",
+                expected: expected_x,
+                actual: req.x_f16.len(),
+            });
+        }
+    } else {
+        validate_common(
+            req.gu_fmt,
+            req.dn_fmt,
+            req.x_f16,
+            req.num_tokens,
+            req.hidden,
+            req.inter,
+        )?;
+    }
+    match req.groups {
+        GroupList::Single(experts, route_weights) if route_weights.len() < experts.len() => {
             return Err(CpuMoeError::BufferLengthMismatch {
                 what: "route_weights",
                 expected: experts.len(),
                 actual: route_weights.len(),
             });
         }
+        GroupList::Relu2Single(experts, route_weights) if route_weights.len() < experts.len() => {
+            return Err(CpuMoeError::BufferLengthMismatch {
+                what: "route_weights",
+                expected: experts.len(),
+                actual: route_weights.len(),
+            });
+        }
+        _ => {}
     }
 
     sc.active_groups.clear();
@@ -177,7 +230,11 @@ fn collect_active_groups(
         if tok_ids.iter().any(|&tok| tok >= req.num_tokens) {
             return Err(CpuMoeError::InvalidArgument("token index out of bounds"));
         }
-        expert.validate(req.gu_fmt, req.dn_fmt, req.hidden, req.inter)?;
+        if req.relu2_clamp.is_some() {
+            expert.validate_non_gated(req.gu_fmt, req.dn_fmt, req.hidden, req.inter)?;
+        } else {
+            expert.validate(req.gu_fmt, req.dn_fmt, req.hidden, req.inter)?;
+        }
         sc.active_groups.push(i);
         total_slots += tok_ids.len();
     }
@@ -310,24 +367,46 @@ fn run_pass1_gu(ctx: &GroupedWorkerCtx<'_>, tid: usize) {
                 )
             };
         }
-        run_gu_batch_slices(
-            ctx.gu_isa,
-            ctx.gu,
-            BatchX {
-                rows: &x_ptrs[..task.bn],
-                bias: &xb_ptrs[..task.bn],
-            },
-            TileWeights {
-                qw: &expert.gate_up_qw[2 * tb * ctx.gu_qw_s..],
-                sc: &expert.gate_up_sc[2 * tb * ctx.gu_sc_s..],
-            },
-            &mut mid_ptrs[..task.bn],
-            TileRange {
-                begin: 0,
-                end: tn,
-                k: hidden,
-            },
-        );
+        if let Some(clamp_scale) = ctx.req.relu2_clamp {
+            run_up_relu2_batch_slices(
+                ctx.gu_isa,
+                ctx.gu,
+                BatchX {
+                    rows: &x_ptrs[..task.bn],
+                    bias: &xb_ptrs[..task.bn],
+                },
+                TileWeights {
+                    qw: &expert.gate_up_qw[tb * ctx.gu_qw_s..],
+                    sc: &expert.gate_up_sc[tb * ctx.gu_sc_s..],
+                },
+                &mut mid_ptrs[..task.bn],
+                clamp_scale,
+                TileRange {
+                    begin: 0,
+                    end: tn,
+                    k: hidden,
+                },
+            );
+        } else {
+            run_gu_batch_slices(
+                ctx.gu_isa,
+                ctx.gu,
+                BatchX {
+                    rows: &x_ptrs[..task.bn],
+                    bias: &xb_ptrs[..task.bn],
+                },
+                TileWeights {
+                    qw: &expert.gate_up_qw[2 * tb * ctx.gu_qw_s..],
+                    sc: &expert.gate_up_sc[2 * tb * ctx.gu_sc_s..],
+                },
+                &mut mid_ptrs[..task.bn],
+                TileRange {
+                    begin: 0,
+                    end: tn,
+                    k: hidden,
+                },
+            );
+        }
         if ctx.deferred_mid_bias {
             if ctx.expert_rem[task.ag].0.fetch_sub(1, Ordering::AcqRel) == 2 {
                 let ag_slot_off = ctx.group_slot_off[task.ag];
@@ -462,7 +541,9 @@ fn select_projections(
 ) -> (Projection, Projection) {
     // Verification must sum in caller order. A rejected row can change
     // group sizes, so only reorder the independent gate/up tasks below.
-    if matches!(req.groups, GroupList::Prefill(_)) {
+    if matches!(req.groups, GroupList::Prefill(_))
+        || (matches!(req.groups, GroupList::Relu2(_)) && req.num_tokens > 8)
+    {
         active_groups.sort_unstable_by(|&a, &b| {
             req.groups
                 .get(b)

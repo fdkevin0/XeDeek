@@ -159,6 +159,20 @@ pub(crate) fn clamped_relu2_scalar(x: f32, clamp_scale: f32) -> f32 {
     y * y
 }
 
+/// Reinterprets a little-endian, 2-byte-aligned byte slice as `&[u16]` with zero copies.
+#[inline]
+pub(crate) fn as_u16_slice_if_aligned(bytes: &[u8]) -> Option<&[u16]> {
+    if !cfg!(target_endian = "little")
+        || !bytes.len().is_multiple_of(2)
+        || !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u16>())
+    {
+        return None;
+    }
+    // SAFETY: Verified little-endian host, even byte length, and 2-byte alignment;
+    // every `u16` bit pattern is valid and the returned lifetime is tied to `bytes`.
+    Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), bytes.len() / 2) })
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]

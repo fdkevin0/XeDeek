@@ -268,6 +268,80 @@ pub(crate) fn run_gu_batch_slices(
     by_fmt!(fmt, eval_gu_batch_slices, isa, x.rows, x.bias, w, mid, r);
 }
 
+pub(crate) fn run_up_relu2_batch_slices(
+    isa: CpuIsa,
+    fmt: Projection,
+    x: BatchX<'_>,
+    w: TileWeights<'_>,
+    mid: &mut [&mut [f32]],
+    clamp_scale: f32,
+    r: TileRange,
+) {
+    by_fmt!(
+        fmt,
+        eval_single_proj_batch_slices,
+        isa,
+        x.rows,
+        x.bias,
+        w,
+        mid,
+        Some(clamp_scale),
+        r
+    );
+}
+
+/// Evaluates 1..=4 rows against a single quantized output tile (`16` rows) using full SIMD ISA.
+pub(crate) fn eval_quant_tile_rows(
+    fmt: MoeWeightFormat,
+    isa: CpuIsa,
+    x_f32: &[f32],
+    offs: &[usize],
+    w: TileWeights<'_>,
+    k: usize,
+    out: &mut [[f32; 16]],
+) {
+    use crate::simd_util::prepare_x_bias_from_f32;
+    let cnt = offs.len();
+    if cnt == 0 {
+        return;
+    }
+    let nkg = k / fmt.group_size();
+    let mut x_rows = [&x_f32[0..0]; 4];
+    for (j, &off) in offs.iter().enumerate() {
+        x_rows[j] = &x_f32[off..off + k];
+    }
+    let mut xb_buf = vec![0.0f32; cnt * nkg];
+    for j in 0..cnt {
+        prepare_x_bias_from_f32(isa, fmt, x_rows[j], &mut xb_buf[j * nkg..(j + 1) * nkg], k);
+    }
+    let xb_rows: [&[f32]; 4] = std::array::from_fn(|j| {
+        if j < cnt {
+            &xb_buf[j * nkg..(j + 1) * nkg]
+        } else {
+            &xb_buf[0..0]
+        }
+    });
+    let (mut s0, mut s1, mut s2, mut s3) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    let mut out_slices: [&mut [f32]; 4] = [&mut s0, &mut s1, &mut s2, &mut s3];
+    by_fmt!(
+        Projection::Decode(fmt),
+        eval_single_proj_batch_slices,
+        isa,
+        &x_rows[..cnt],
+        &xb_rows[..cnt],
+        w,
+        &mut out_slices[..cnt],
+        None,
+        TileRange {
+            begin: 0,
+            end: 1,
+            k,
+        }
+    );
+    let results = [s0, s1, s2, s3];
+    out[..cnt].copy_from_slice(&results[..cnt]);
+}
+
 pub(crate) fn run_dn(
     isa: CpuIsa,
     fmt: MoeWeightFormat,
@@ -354,6 +428,50 @@ pub(crate) fn eval_gu_batch_slices<K: QuantKernel>(
             );
             for i in 0..16 {
                 mid[j][nt * 16 + i] = swiglu_f16_round_scalar(g[i], u[i]);
+            }
+        }
+    }
+}
+
+pub(crate) fn eval_single_proj_batch_slices<K: QuantKernel>(
+    isa: CpuIsa,
+    x: &[&[f32]],
+    xb: &[&[f32]],
+    w: TileWeights<'_>,
+    mid: &mut [&mut [f32]],
+    relu2_clamp: Option<f32>,
+    r: TileRange,
+) {
+    let (nkg, qs, ss) = tile_strides::<K>(r.k);
+    assert!(r.k.is_multiple_of(K::GRP) && r.begin <= r.end);
+    if r.begin == r.end || x.is_empty() {
+        return;
+    }
+    assert!(xb.len() >= x.len() && mid.len() >= x.len());
+    assert!(w.qw.len() >= r.end * qs && w.sc.len() >= r.end * ss);
+    for j in 0..x.len() {
+        assert!(x[j].len() >= r.k && xb[j].len() >= nkg && mid[j].len() >= r.end * 16);
+    }
+    let isa = isa.clamp_to_supported();
+    #[cfg(target_arch = "x86_64")]
+    dispatch_isa_chunks!(
+        isa,
+        x.len(),
+        single_avx512bf16,
+        single_avx512,
+        single_avx2,
+        K,
+        |o, e| (&x[o..e], &xb[o..e], w, &mut mid[o..e], relu2_clamp, r)
+    );
+    let _ = isa;
+    for j in 0..x.len() {
+        for nt in r.begin..r.end {
+            let u = K::gemv_tile_scalar(x[j], xb[j], &w.qw[nt * qs..], &w.sc[nt * ss..], nkg);
+            for i in 0..16 {
+                mid[j][nt * 16 + i] = match relu2_clamp {
+                    Some(c) => crate::simd_util::clamped_relu2_scalar(u[i], c),
+                    None => u[i],
+                };
             }
         }
     }
@@ -480,6 +598,120 @@ unsafe fn gu_avx512bf16<K: QuantKernel, const CNT: usize>(
             }
         }
     });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn store_single_avx512(
+    dst: *mut f32,
+    v: core::arch::x86_64::__m512,
+    relu2_clamp: Option<f32>,
+) {
+    use core::arch::x86_64::{_mm512_max_ps, _mm512_mul_ps, _mm512_setzero_ps, _mm512_storeu_ps};
+    match relu2_clamp {
+        None => _mm512_storeu_ps(dst, v),
+        Some(c) if c <= 0.0 => {
+            let r = _mm512_max_ps(v, _mm512_setzero_ps());
+            _mm512_storeu_ps(dst, _mm512_mul_ps(r, r));
+        }
+        Some(c) => {
+            let mut tmp = [0.0f32; 16];
+            _mm512_storeu_ps(tmp.as_mut_ptr(), v);
+            for x in &mut tmp {
+                *x = crate::simd_util::clamped_relu2_scalar(*x, c);
+            }
+            std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, 16);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16,f16c,fma")]
+unsafe fn single_avx512bf16<K: QuantKernel, const CNT: usize>(
+    x: &[&[f32]],
+    xb: &[&[f32]],
+    w: TileWeights<'_>,
+    mid: &mut [&mut [f32]],
+    relu2_clamp: Option<f32>,
+    r: TileRange,
+) {
+    let xbp: [*const f32; CNT] = std::array::from_fn(|j| xb[j].as_ptr());
+    let mp: [*mut f32; CNT] = std::array::from_fn(|j| mid[j].as_mut_ptr());
+    let (nkg, qs, ss) = tile_strides::<K>(r.k);
+    with_packed_rows_bf16::<K, CNT>(x, r.k, |xp| {
+        for nt in r.begin..r.end {
+            let (qwp, scp) = w.n_ptrs::<1>(nt, qs, ss);
+            let outs = K::gemv_ntiles_avx512bf16::<1, CNT>(xp, &xbp, qwp, scp, nkg);
+            for j in 0..CNT {
+                store_single_avx512(mp[j].add(nt * 16), outs[0][j], relu2_clamp);
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+unsafe fn single_avx512<K: QuantKernel, const CNT: usize>(
+    x: &[&[f32]],
+    xb: &[&[f32]],
+    w: TileWeights<'_>,
+    mid: &mut [&mut [f32]],
+    relu2_clamp: Option<f32>,
+    r: TileRange,
+) {
+    let xp: [*const f32; CNT] = std::array::from_fn(|j| x[j].as_ptr());
+    let xbp: [*const f32; CNT] = std::array::from_fn(|j| xb[j].as_ptr());
+    let mp: [*mut f32; CNT] = std::array::from_fn(|j| mid[j].as_mut_ptr());
+    let (nkg, qs, ss) = tile_strides::<K>(r.k);
+    for nt in r.begin..r.end {
+        let (qwp, scp) = w.n_ptrs::<1>(nt, qs, ss);
+        let outs = K::gemv_ntiles_avx512::<1, CNT>(&xp, &xbp, qwp, scp, nkg);
+        for j in 0..CNT {
+            store_single_avx512(mp[j].add(nt * 16), outs[0][j], relu2_clamp);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn single_avx2<K: QuantKernel, const CNT: usize>(
+    x: &[&[f32]],
+    xb: &[&[f32]],
+    w: TileWeights<'_>,
+    mid: &mut [&mut [f32]],
+    relu2_clamp: Option<f32>,
+    r: TileRange,
+) {
+    use core::arch::x86_64::{_mm256_max_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm256_storeu_ps};
+    let (nkg, qs, ss) = tile_strides::<K>(r.k);
+    let xp: [*const f32; CNT] = std::array::from_fn(|j| x[j].as_ptr());
+    let xbp: [*const f32; CNT] = std::array::from_fn(|j| xb[j].as_ptr());
+    let mp: [*mut f32; CNT] = std::array::from_fn(|j| mid[j].as_mut_ptr());
+    for nt in r.begin..r.end {
+        let (qwp, scp) = w.n_ptrs::<1>(nt, qs, ss);
+        let uv = gemv_tile_avx2::<K, CNT>(&xp, &xbp, qwp[0], scp[0], nkg);
+        for j in 0..CNT {
+            for (half, &vec) in uv[j].iter().enumerate() {
+                let dst = mp[j].add(nt * 16 + half * 8);
+                match relu2_clamp {
+                    None => _mm256_storeu_ps(dst, vec),
+                    Some(c) if c <= 0.0 => {
+                        let r = _mm256_max_ps(vec, _mm256_setzero_ps());
+                        _mm256_storeu_ps(dst, _mm256_mul_ps(r, r));
+                    }
+                    Some(c) => {
+                        let mut tmp = [0.0f32; 8];
+                        _mm256_storeu_ps(tmp.as_mut_ptr(), vec);
+                        for v in &mut tmp {
+                            *v = crate::simd_util::clamped_relu2_scalar(*v, c);
+                        }
+                        std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, 8);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
