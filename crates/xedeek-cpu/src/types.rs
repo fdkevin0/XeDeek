@@ -82,6 +82,7 @@ pub fn resolve_cpu_moe_isa_for(fmt: MoeWeightFormat) -> CpuIsa {
         MoeWeightFormat::Q8G128
         | MoeWeightFormat::Mxfp4G32
         | MoeWeightFormat::Nvfp4G16
+        | MoeWeightFormat::Fp8E4M3
         | MoeWeightFormat::Iq4Xs
         | MoeWeightFormat::Q3K
         | MoeWeightFormat::Iq3Xxs

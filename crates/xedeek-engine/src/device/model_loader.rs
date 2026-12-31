@@ -422,7 +422,11 @@ impl DenseMlpWeights {
         let is_split_mlp = |q| {
             matches!(
                 q,
-                WeightQuant::Q8G128 | WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K
+                WeightQuant::Q8G128
+                    | WeightQuant::Mxfp8G32
+                    | WeightQuant::Fp8E4M3
+                    | WeightQuant::Q6K
+                    | WeightQuant::Q5K
             )
         };
         let (aw, as_, alloc_gs) = if p.is_upload() {
@@ -513,7 +517,11 @@ impl DenseMlpWeights {
     ) -> Result<(), EngineError> {
         let split_prefill = matches!(
             self.gate_up_quant,
-            WeightQuant::Q8G128 | WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K
+            WeightQuant::Q8G128
+                | WeightQuant::Mxfp8G32
+                | WeightQuant::Fp8E4M3
+                | WeightQuant::Q6K
+                | WeightQuant::Q5K
         );
         if let Some(up_slice) = d_mlp_up.filter(|s| split_prefill && m > 8 && s.addr() != 0) {
             let (iu, hu) = (inter as usize, hidden as usize);

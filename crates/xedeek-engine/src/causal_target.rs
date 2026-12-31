@@ -687,6 +687,13 @@ pub enum LinearWeightData<'a> {
         /// Packed UE8M0 group-32 scales (`scale_bytes(n, k)` bytes).
         scales: DevBufRef<'a, u8>,
     },
+    /// Packed `FP8_E4M3` weights (`FP8 E4M3FN` + per-channel / per-tensor FP32 scales `[n]`).
+    Fp8E4M3 {
+        /// Packed FP8 weights (`qweight_bytes(n, k)` bytes).
+        qweight: DevBufRef<'a, u8>,
+        /// Per-output-channel FP32 scales (`scale_bytes(n, k)` bytes).
+        scales: DevBufRef<'a, u8>,
+    },
     /// Packed GGUF `Q6_K` super-block weights (`ql` + `qh` + `scales` + `d`).
     Q6K {
         /// Packed Q6_K `ql` bytes (`qweight_bytes(n, k)` bytes).

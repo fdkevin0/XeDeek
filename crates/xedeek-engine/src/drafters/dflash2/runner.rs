@@ -459,6 +459,7 @@ impl DFlash2Runner {
             }
             WeightQuant::Q8G128
             | WeightQuant::Mxfp8G32
+            | WeightQuant::Fp8E4M3
             | WeightQuant::Q6K
             | WeightQuant::Q5K
             | WeightQuant::Iq4Xs
@@ -483,6 +484,7 @@ impl DFlash2Runner {
             }
             q @ (WeightQuant::Q8G128
             | WeightQuant::Mxfp8G32
+            | WeightQuant::Fp8E4M3
             | WeightQuant::Q6K
             | WeightQuant::Q5K
             | WeightQuant::Iq4Xs

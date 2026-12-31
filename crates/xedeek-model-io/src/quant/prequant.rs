@@ -1,13 +1,16 @@
 //! Unified lossless pre-quantized Safetensors detection, validation, and bit-repacking.
 //!
 //! Supports Intel AutoRound (`auto-round`), symmetric GPTQ (`gptq`), Neural Magic / vLLM
-//! `compressed-tensors` (`pack-quantized`), and NVIDIA ModelOpt `NVFP4_G16`.
+//! `compressed-tensors` (`pack-quantized`, `nvfp4-pack-quantized`, `float-quantized`,
+//! `mixed-precision`), and NVIDIA ModelOpt (`NVFP4`, `W4A16_NVFP4`, `MXFP8`, `FP8`,
+//! `MIXED_PRECISION`).
 
 use std::collections::BTreeMap;
 
 use half::f16;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use xedeek_core::quant::mxfp8::{pack_fp8_e4m3_from_raw, Mxfp8G32Spec};
 use xedeek_core::quant::nvfp4::{repack_row_major_nvfp4_g16, Nvfp4G16Spec};
 use xedeek_core::quant::w3a16::W3A16G64Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
@@ -104,6 +107,19 @@ pub struct PackedNvfp4Matrix {
     pub global_scale: f32,
 }
 
+/// Canonical packed `FP8_E4M3` matrix (`[rows, cols]`) with per-channel FP32 scales `[rows]`.
+#[derive(Debug, Clone)]
+pub struct PackedFp8Matrix {
+    /// Output rows (`N`).
+    pub rows: usize,
+    /// Input columns (`K`).
+    pub cols: usize,
+    /// Packed tiled `FP8_E4M3` `u32` words (`[N/16, K/32, 8, 16]`).
+    pub qw: Vec<u32>,
+    /// Per-output-channel FP32 scales (`[N]`; per-tensor scalar broadcast across rows).
+    pub sc: Vec<f32>,
+}
+
 /// Canonical packed `W4A16_G128` or `W3A16_G64` matrix (`[rows, cols]`).
 #[derive(Debug, Clone)]
 pub struct PackedMatrix {
@@ -177,6 +193,8 @@ struct RawCtWeights {
     symmetric: Option<bool>,
     #[serde(default, rename = "type")]
     weight_type: Option<String>,
+    #[serde(default)]
+    strategy: Option<String>,
 }
 
 fn parse_quant_config(hf_cfg: &Value) -> Option<RawQuantConfig> {
@@ -215,10 +233,7 @@ pub fn detect_prequant_format(hf_cfg: &Value) -> Result<PreQuantFormat, HfError>
             validate_gptq_cfg(&qcfg)?;
             Ok(PreQuantFormat::GptqSym)
         }
-        "compressed-tensors" => {
-            validate_compressed_tensors_cfg(&qcfg)?;
-            Ok(PreQuantFormat::CompressedTensorsW4)
-        }
+        "compressed-tensors" => validate_compressed_tensors_cfg(&qcfg),
         other => Err(HfError::InvalidInput(format!(
             "unsupported quantization_config.quant_method {other:?}; supported: auto-round, gptq, compressed-tensors"
         ))),
@@ -254,9 +269,10 @@ fn validate_modelopt_algo(scope: &str, algo: &str, group_size: Option<u64>) -> R
 fn validate_modelopt_cfg(qcfg: &RawQuantConfig) -> Result<(), HfError> {
     let algo = qcfg.quant_algo.to_ascii_uppercase();
     if algo == "MIXED_PRECISION" {
-        if qcfg.quantized_layers.is_empty() {
+        if qcfg.quantized_layers.is_empty() && qcfg.config_groups.is_empty() {
             return Err(HfError::InvalidInput(
-                "modelopt MIXED_PRECISION requires non-empty quantized_layers".into(),
+                "modelopt MIXED_PRECISION requires non-empty quantized_layers or config_groups"
+                    .into(),
             ));
         }
         for (layer_name, entry) in &qcfg.quantized_layers {
@@ -345,11 +361,16 @@ fn validate_gptq_cfg(qcfg: &RawQuantConfig) -> Result<(), HfError> {
     Ok(())
 }
 
-fn validate_compressed_tensors_cfg(qcfg: &RawQuantConfig) -> Result<(), HfError> {
-    if let Some(fmt) = qcfg.format.as_deref().filter(|&f| f != "pack-quantized") {
-        return Err(HfError::InvalidInput(format!(
-            "unsupported compressed-tensors format {fmt:?} (expected \"pack-quantized\")"
-        )));
+fn validate_compressed_tensors_cfg(qcfg: &RawQuantConfig) -> Result<PreQuantFormat, HfError> {
+    if let Some(fmt) = qcfg.format.as_deref() {
+        if !matches!(
+            fmt,
+            "pack-quantized" | "mixed-precision" | "nvfp4-pack-quantized" | "float-quantized"
+        ) {
+            return Err(HfError::InvalidInput(format!(
+                "unsupported compressed-tensors format {fmt:?} (expected pack-quantized, mixed-precision, nvfp4-pack-quantized, or float-quantized)"
+            )));
+        }
     }
     if qcfg.config_groups.is_empty() {
         return Err(HfError::InvalidInput(
@@ -357,28 +378,54 @@ fn validate_compressed_tensors_cfg(qcfg: &RawQuantConfig) -> Result<(), HfError>
         ));
     }
     let mut validated_any = false;
+    let mut has_int4_pack = false;
+    let top_fmt = qcfg.format.as_deref();
     for (gname, group_val) in &qcfg.config_groups {
         let Ok(group) = serde_json::from_value::<RawCtGroup>(group_val.clone()) else {
             continue;
         };
-        if let Some(gfmt) = group.format.as_deref().filter(|&f| f != "pack-quantized") {
-            return Err(HfError::InvalidInput(format!(
-                "unsupported compressed-tensors group {gname:?} format {gfmt:?}"
-            )));
+        let eff_fmt = group.format.as_deref().or(top_fmt);
+        if let Some(gfmt) = eff_fmt {
+            if !matches!(
+                gfmt,
+                "pack-quantized" | "nvfp4-pack-quantized" | "float-quantized" | "mixed-precision"
+            ) {
+                return Err(HfError::InvalidInput(format!(
+                    "unsupported compressed-tensors group {gname:?} format {gfmt:?}"
+                )));
+            }
         }
         let Some(w) = group.weights else {
             continue;
         };
         validated_any = true;
-        let (num_bits, gs, sym, wtype) = (
+        let (num_bits, gs, sym, wtype, strategy) = (
             w.num_bits.unwrap_or(0),
             w.group_size.unwrap_or(0),
             w.symmetric.unwrap_or(false),
             w.weight_type.as_deref().unwrap_or("int"),
+            w.strategy.as_deref(),
         );
-        if num_bits != 4 || gs != W4A16G128Spec::GROUP_SIZE as u64 || !sym || wtype != "int" {
+        let ok_int4 = wtype == "int"
+            && num_bits == 4
+            && gs == W4A16G128Spec::GROUP_SIZE as u64
+            && sym
+            && eff_fmt.is_none_or(|f| matches!(f, "pack-quantized" | "mixed-precision"));
+        let ok_nvfp4 = wtype == "float"
+            && num_bits == 4
+            && gs == Nvfp4G16Spec::GROUP_SIZE as u64
+            && sym
+            && eff_fmt.is_none_or(|f| matches!(f, "nvfp4-pack-quantized" | "mixed-precision"));
+        let ok_fp8 = wtype == "float"
+            && num_bits == 8
+            && sym
+            && eff_fmt.is_none_or(|f| matches!(f, "float-quantized" | "mixed-precision"))
+            && strategy.is_none_or(|s| matches!(s, "channel" | "tensor" | "block"));
+        if ok_int4 {
+            has_int4_pack = true;
+        } else if !ok_nvfp4 && !ok_fp8 {
             return Err(HfError::InvalidInput(format!(
-                "unsupported compressed-tensors group {gname:?}: type={wtype:?}, num_bits={num_bits}, group_size={gs}, symmetric={sym}"
+                "unsupported compressed-tensors group {gname:?}: format={eff_fmt:?}, type={wtype:?}, num_bits={num_bits}, group_size={gs}, symmetric={sym}, strategy={strategy:?}"
             )));
         }
     }
@@ -387,7 +434,11 @@ fn validate_compressed_tensors_cfg(qcfg: &RawQuantConfig) -> Result<(), HfError>
             "compressed-tensors config_groups contained no weights specification".into(),
         ));
     }
-    Ok(())
+    Ok(if has_int4_pack {
+        PreQuantFormat::CompressedTensorsW4
+    } else {
+        PreQuantFormat::None
+    })
 }
 
 /// Infers the routed-MoE [`MoeQuantMode`] from `config.json["quantization_config"]` when present.
@@ -422,10 +473,13 @@ pub fn infer_prequant_moe_mode(hf_cfg: &Value) -> Option<MoeQuantMode> {
     }
 }
 
-/// Returns `true` if `loader` contains pre-quantized tensors for `prefix` (`qweight` or `weight_packed`).
+/// Returns `true` if `loader` contains INT4/INT3 pre-quantized tensors for `prefix`
+/// (`qweight`, or `weight_packed` without `weight_global_scale` which marks `compressed-tensors` NVFP4).
 #[must_use]
 pub fn loader_has_prequant(loader: &SafetensorsLoader, prefix: &str) -> bool {
-    loader.has(&format!("{prefix}.qweight")) || loader.has(&format!("{prefix}.weight_packed"))
+    loader.has(&format!("{prefix}.qweight"))
+        || (loader.has(&format!("{prefix}.weight_packed"))
+            && !loader.has(&format!("{prefix}.weight_global_scale")))
 }
 
 fn load_autoround_prequant_matrix(
@@ -685,20 +739,30 @@ pub fn deinterleave_w4a16_q_gate(
     ))
 }
 
-/// Returns `true` if `loader` contains an NVIDIA ModelOpt NVFP4 triplet for `prefix`.
+/// Returns `true` if `loader` contains an NVFP4 triplet for `prefix`:
+/// - NVIDIA ModelOpt: `weight` + `weight_scale` + `weight_scale_2` (multiplicative global scale)
+/// - `compressed-tensors` `nvfp4-pack-quantized`: `weight_packed` + `weight_scale` +
+///   `weight_global_scale` (reciprocal global scale `1 / weight_global_scale`)
 #[must_use]
 pub fn loader_has_nvfp4(loader: &SafetensorsLoader, prefix: &str) -> bool {
-    loader.has(&format!("{prefix}.weight"))
-        && loader.has(&format!("{prefix}.weight_scale"))
-        && loader.has(&format!("{prefix}.weight_scale_2"))
+    let has_ws = loader.has(&format!("{prefix}.weight_scale"));
+    if !has_ws {
+        return false;
+    }
+    (loader.has(&format!("{prefix}.weight")) && loader.has(&format!("{prefix}.weight_scale_2")))
+        || (loader.has(&format!("{prefix}.weight_packed"))
+            && loader.has(&format!("{prefix}.weight_global_scale")))
 }
 
 /// Returns `true` if `loader` contains an OCP `MXFP8` pair (`F8_E4M3` 2D weight + `U8` UE8M0
-/// block-32 `weight_scale`, without `weight_scale_2`) for `prefix`.
+/// block-32 `weight_scale`, without `weight_scale_2` / `weight_global_scale`) for `prefix`.
 #[must_use]
 pub fn loader_has_mxfp8(loader: &SafetensorsLoader, prefix: &str) -> bool {
     let (w_key, s_key) = (format!("{prefix}.weight"), format!("{prefix}.weight_scale"));
-    if !loader.has(&w_key) || !loader.has(&s_key) || loader.has(&format!("{prefix}.weight_scale_2"))
+    if !loader.has(&w_key)
+        || !loader.has(&s_key)
+        || loader.has(&format!("{prefix}.weight_scale_2"))
+        || loader.has(&format!("{prefix}.weight_global_scale"))
     {
         return false;
     }
@@ -715,12 +779,91 @@ pub fn loader_has_mxfp8(loader: &SafetensorsLoader, prefix: &str) -> bool {
         && wi.shape[1] == si.shape[1].saturating_mul(32)
 }
 
-/// Loads one NVIDIA ModelOpt NVFP4 projection from [`SafetensorsLoader`] into tiled `NVFP4_G16`.
+fn find_fp8_per_channel_scale_key(loader: &SafetensorsLoader, prefix: &str) -> Option<String> {
+    [".weight_scale", ".weight_scale_inv"]
+        .into_iter()
+        .map(|s| format!("{prefix}{s}"))
+        .find(|k| loader.has(k))
+}
+
+/// Returns `true` if `loader` contains a native `FP8_E4M3` 2D linear projection with per-channel
+/// (`[N]` or `[N, 1]`) or per-tensor (`[]`, `[1]`, `[1, 1]`) float scales (`BF16`/`F16`/`F32`)
+/// whose shape satisfies `N % 16 == 0` and `K % 32 == 0`.
+#[must_use]
+pub fn loader_has_fp8_per_channel(loader: &SafetensorsLoader, prefix: &str) -> bool {
+    let w_key = format!("{prefix}.weight");
+    if !loader.has(&w_key)
+        || loader.has(&format!("{prefix}.weight_scale_2"))
+        || loader.has(&format!("{prefix}.weight_global_scale"))
+        || loader_has_mxfp8(loader, prefix)
+    {
+        return false;
+    }
+    let Some(s_key) = find_fp8_per_channel_scale_key(loader, prefix) else {
+        return false;
+    };
+    let (Ok((_, _, wi)), Ok((_, _, si))) = (loader.tensor_info(&w_key), loader.tensor_info(&s_key))
+    else {
+        return false;
+    };
+    if wi.dtype != "F8_E4M3"
+        || !matches!(si.dtype.as_str(), "F32" | "BF16" | "F16")
+        || wi.shape.len() != 2
+    {
+        return false;
+    }
+    let (rows, cols) = (wi.shape[0], wi.shape[1]);
+    if rows == 0
+        || cols == 0
+        || !rows.is_multiple_of(Mxfp8G32Spec::TILE_N)
+        || !cols.is_multiple_of(Mxfp8G32Spec::GROUP_SIZE)
+    {
+        return false;
+    }
+    matches!(si.shape.as_slice(), [] | [1] | [1, 1])
+        || si.shape.as_slice() == [rows]
+        || si.shape.as_slice() == [rows, 1]
+}
+
+/// Loads a native `FP8_E4M3` projection (per-channel or per-tensor float scales) into tiled `FP8_E4M3`.
+pub fn load_fp8_per_channel_matrix(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+) -> Result<PackedFp8Matrix, HfError> {
+    let w_key = format!("{prefix}.weight");
+    let s_key = find_fp8_per_channel_scale_key(loader, prefix).ok_or_else(|| {
+        HfError::MissingAsset(format!("FP8_E4M3 {prefix} missing weight_scale tensor"))
+    })?;
+    let (w_info, w_raw) = loader.load_raw_bytes(&w_key)?;
+    if w_info.dtype != "F8_E4M3" || w_info.shape.len() != 2 {
+        return Err(HfError::InvalidShape(format!(
+            "FP8_E4M3 {w_key} expected 2D F8_E4M3 tensor, got {} {:?}",
+            w_info.dtype, w_info.shape
+        )));
+    }
+    let (rows, cols) = (w_info.shape[0], w_info.shape[1]);
+    let (_, scales) = loader.load_f32(&s_key)?;
+    let (qw, sc) = pack_fp8_e4m3_from_raw(&w_raw, &scales, rows, cols)?;
+    Ok(PackedFp8Matrix { rows, cols, qw, sc })
+}
+
+/// Loads one NVIDIA ModelOpt or `compressed-tensors` `nvfp4-pack-quantized` projection from
+/// [`SafetensorsLoader`] into tiled `NVFP4_G16`.
+///
+/// Scale convention:
+/// - ModelOpt (`weight_scale_2`): multiplicative `w = w_fp4 * weight_scale * weight_scale_2`.
+/// - `compressed-tensors` (`weight_global_scale`): reciprocal `w = w_fp4 * weight_scale / weight_global_scale`.
 pub fn load_nvfp4_matrix(
     loader: &SafetensorsLoader,
     prefix: &str,
 ) -> Result<PackedNvfp4Matrix, HfError> {
-    let w_name = format!("{prefix}.weight");
+    let is_ct = loader.has(&format!("{prefix}.weight_packed"))
+        && loader.has(&format!("{prefix}.weight_global_scale"));
+    let w_name = if is_ct {
+        format!("{prefix}.weight_packed")
+    } else {
+        format!("{prefix}.weight")
+    };
     let (w_info, w_u8) = loader.load_raw_bytes(&w_name)?;
     if !matches!(w_info.dtype.as_str(), "U8" | "F4" | "E2M1") {
         return Err(HfError::UnsupportedDtype(format!(
@@ -736,12 +879,26 @@ pub fn load_nvfp4_matrix(
             s_info.dtype
         )));
     }
-    let gs_name = format!("{prefix}.weight_scale_2");
+    let gs_name = if is_ct {
+        format!("{prefix}.weight_global_scale")
+    } else {
+        format!("{prefix}.weight_scale_2")
+    };
     let (gs_info, gs_raw) = loader.load_raw_bytes(&gs_name)?;
-    let global_scale = decode_safetensors_f32(&gs_raw, &gs_info.dtype, 1, &gs_name)?[0];
+    let raw_gs = decode_safetensors_f32(&gs_raw, &gs_info.dtype, 1, &gs_name)?[0];
+    let global_scale = if is_ct {
+        if !raw_gs.is_finite() || raw_gs == 0.0 {
+            return Err(HfError::InvalidInput(format!(
+                "invalid compressed-tensors NVFP4 weight_global_scale ({raw_gs}) for {gs_name}"
+            )));
+        }
+        1.0 / raw_gs
+    } else {
+        raw_gs
+    };
     if !global_scale.is_finite() {
         return Err(HfError::InvalidInput(format!(
-            "non-finite NVFP4 weight_scale_2 ({global_scale}) for {gs_name}"
+            "non-finite NVFP4 global scale ({global_scale}) for {gs_name}"
         )));
     }
     if w_info.shape.len() != 2 || s_info.shape.len() != 2 {

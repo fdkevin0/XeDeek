@@ -116,6 +116,10 @@ impl<'a> LinearWeightRef<'a> {
                 qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
                 scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
             },
+            WeightQuant::Fp8E4M3 => LinearWeightData::Fp8E4M3 {
+                qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
+                scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
+            },
             WeightQuant::Q6K => LinearWeightData::Q6K {
                 qweight: w.as_typed_ref::<u8>(weight_arena, quant.qweight_bytes(n, k))?,
                 scales: s.as_typed_ref::<u8>(weight_arena, quant.scale_bytes(n, k))?,
@@ -185,6 +189,10 @@ impl<'a> LinearWeightRef<'a> {
                 qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
                 scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
             },
+            WeightQuant::Fp8E4M3 => LinearWeightData::Fp8E4M3 {
+                qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
+                scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
+            },
             WeightQuant::Q6K => LinearWeightData::Q6K {
                 qweight: w.typed_subslice_ref::<u8>(0, quant.qweight_bytes(n, k))?,
                 scales: req_s()?.typed_subslice_ref::<u8>(0, quant.scale_bytes(n, k))?,
@@ -219,6 +227,7 @@ impl<'a> LinearWeightRef<'a> {
             LinearWeightData::Q8G128 { .. } => WeightQuant::Q8G128,
             LinearWeightData::Nvfp4G16 { .. } => WeightQuant::Nvfp4G16,
             LinearWeightData::Mxfp8G32 { .. } => WeightQuant::Mxfp8G32,
+            LinearWeightData::Fp8E4M3 { .. } => WeightQuant::Fp8E4M3,
             LinearWeightData::Q6K { .. } => WeightQuant::Q6K,
             LinearWeightData::Q5K { .. } => WeightQuant::Q5K,
             LinearWeightData::LowBit { quant, .. } => quant,
@@ -236,6 +245,7 @@ impl<'a> LinearWeightRef<'a> {
             LinearWeightData::W4A16G32Asym { qweight, .. }
             | LinearWeightData::Nvfp4G16 { qweight, .. }
             | LinearWeightData::Mxfp8G32 { qweight, .. }
+            | LinearWeightData::Fp8E4M3 { qweight, .. }
             | LinearWeightData::Q6K { qweight, .. }
             | LinearWeightData::Q5K { qweight, .. }
             | LinearWeightData::LowBit { qweight, .. } => qweight.device_addr(),
@@ -253,6 +263,7 @@ impl<'a> LinearWeightRef<'a> {
             LinearWeightData::W4A16G32Asym { scales, .. }
             | LinearWeightData::Nvfp4G16 { scales, .. }
             | LinearWeightData::Mxfp8G32 { scales, .. }
+            | LinearWeightData::Fp8E4M3 { scales, .. }
             | LinearWeightData::Q6K { scales, .. }
             | LinearWeightData::Q5K { scales, .. }
             | LinearWeightData::LowBit { scales, .. } => scales.device_addr(),
@@ -376,6 +387,7 @@ impl<'a> LinearWeightRef<'a> {
                 &[],
             ),
             LinearWeightData::Mxfp8G32 { qweight, scales }
+            | LinearWeightData::Fp8E4M3 { qweight, scales }
             | LinearWeightData::Q6K { qweight, scales }
             | LinearWeightData::Q5K { qweight, scales }
             | LinearWeightData::LowBit {
@@ -423,11 +435,12 @@ fn dispatch_dense_quant_linear<S: ComputeSink + ?Sized>(
     DenseQuantKernels::new(catalog).linear(sink, fmt, &args, None, &[])
 }
 
-/// Maps `Mxfp8G32` / `Q6K` / `Q5K` [`WeightQuant`] to its ESIMD [`DenseQuantFormat`].
+/// Maps `Mxfp8G32` / `Fp8E4M3` / `Q6K` / `Q5K` [`WeightQuant`] to its ESIMD [`DenseQuantFormat`].
 #[inline]
 pub(crate) const fn dense_quant_format(q: WeightQuant) -> Option<DenseQuantFormat> {
     match q {
         WeightQuant::Mxfp8G32 => Some(DenseQuantFormat::Mxfp8G32),
+        WeightQuant::Fp8E4M3 => Some(DenseQuantFormat::Fp8E4M3),
         WeightQuant::Q6K => Some(DenseQuantFormat::Q6K),
         WeightQuant::Q5K => Some(DenseQuantFormat::Q5K),
         _ => None,
@@ -628,6 +641,7 @@ impl LinearWeight {
                 )
             }
             LinearWeightData::Mxfp8G32 { qweight, scales }
+            | LinearWeightData::Fp8E4M3 { qweight, scales }
             | LinearWeightData::Q6K { qweight, scales }
             | LinearWeightData::Q5K { qweight, scales }
             | LinearWeightData::LowBit {
@@ -1029,6 +1043,7 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
                 .fused_w4a16_gate_up_silu(sink, x, w, s, out_mid, m, inter, hidden)?;
         }
         WeightQuant::Mxfp8G32
+        | WeightQuant::Fp8E4M3
         | WeightQuant::Q6K
         | WeightQuant::Q5K
         | WeightQuant::Iq4Xs

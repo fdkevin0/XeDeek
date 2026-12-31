@@ -9,6 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use xedeek_core::{DFlash2Config, ModelConfig, ModelFamily, RopeYarnParams, TensorDType};
 
+use crate::mone::{MoneRetainedMap, MONE_RETAINED_EXPERTS_FILE};
 use crate::prequant::{MoeQuantMode, PreQuantFormat};
 pub use crate::quant_ext::{
     parse_fp8_block_size, HfPleDtype, HfPleMeta, HfPleScaleSpan, HfPleShardSpan, PleRamQuant,
@@ -112,6 +113,8 @@ pub struct HfDirManifest {
     pub layer_mlp_dhc: Vec<Option<HfDynamicHcMeta>>,
     /// Optional final Dynamic HC mixer metadata (`hyper_connection_mixer`).
     pub final_dhc: Option<HfDynamicHcMeta>,
+    /// Optional model-agnostic `MoNE` per-layer retained-expert mapping (`mone_retained_experts.json`).
+    pub mone_retained: Option<MoneRetainedMap>,
     /// Total size in bytes of all `.safetensors` files in `model_dir`.
     pub total_safetensors_bytes: u64,
     /// Conservative VRAM reserve estimate (bytes) if this directory is loaded as a speculative drafter.
@@ -159,6 +162,7 @@ impl HfDirManifest {
             layer_dhc: Vec::new(),
             layer_mlp_dhc: Vec::new(),
             final_dhc: None,
+            mone_retained: None,
             total_safetensors_bytes: sum_safetensors_bytes(hf_dir),
             draft_reserve_bytes,
             fingerprint: compute_hf_dir_fingerprint(hf_dir)?,
@@ -232,6 +236,11 @@ pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
         hash_len_bytes(&mut hasher, &fs::read(&idx_path)?);
     } else {
         hasher.update([0u8]);
+    }
+    let mone_path = hf_dir.join(MONE_RETAINED_EXPERTS_FILE);
+    if mone_path.is_file() {
+        hasher.update([1u8]);
+        hash_len_bytes(&mut hasher, &fs::read(&mone_path)?);
     }
 
     let shards = list_safetensors_shards(hf_dir)?;

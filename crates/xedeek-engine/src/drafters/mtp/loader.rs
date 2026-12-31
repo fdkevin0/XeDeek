@@ -403,6 +403,8 @@ pub(crate) fn load_mtp_hf_dir(
                     WeightQuant::W4A16G128
                 } else if xedeek_model_io::loader_has_mxfp8(&l, "lm_head") {
                     WeightQuant::Mxfp8G32
+                } else if xedeek_model_io::loader_has_fp8_per_channel(&l, "lm_head") {
+                    WeightQuant::Fp8E4M3
                 } else {
                     WeightQuant::Q8G128
                 }

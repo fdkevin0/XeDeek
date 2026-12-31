@@ -733,6 +733,7 @@ fn synthetic_dhc_manifest(dir: &std::path::Path) -> xedeek_model_io::HfDirManife
         })],
         layer_mlp_dhc: Vec::new(),
         final_dhc: None,
+        mone_retained: None,
         total_safetensors_bytes: 0,
         draft_reserve_bytes: 0,
         fingerprint: "test-fp".into(),

@@ -35,7 +35,7 @@ pub enum TensorDType {
     W3A16G64 = 5,
     /// Lossless NVFP4 (`E2M1` 4-bit nibbles, `FP8_E4M3FN` group-16 scales, `4.50 bpp`).
     Nvfp4G16 = 6,
-    /// Raw OCP `FP8_E4M3FN` byte tensor (e.g. `NVFP4_G16` group-16 block scales).
+    /// Lossless `FP8_E4M3` (`FP8_E4M3FN` tiled weights + per-channel / per-tensor FP32 scales).
     Fp8E4M3 = 7,
     /// Lossless MXFP4 (`E2M1` 4-bit nibbles, `UE8M0` group-32 scales, `4.25 bpp`).
     Mxfp4G32 = 8,
@@ -80,6 +80,7 @@ impl TensorDType {
             Self::Q8_0 => Some(QuantSpec::Q8_G128),
             Self::Mxfp4G32 => Some(QuantSpec::MXFP4_G32),
             Self::Nvfp4G16 => Some(QuantSpec::NVFP4_G16),
+            Self::Fp8E4M3 => Some(QuantSpec::FP8_E4M3),
             Self::Mxfp8G32 => Some(QuantSpec::MXFP8_G32),
             Self::Q6K => Some(QuantSpec::Q6_K),
             Self::Q5K => Some(QuantSpec::Q5_K),
@@ -92,7 +93,7 @@ impl TensorDType {
             Self::Iq2Xxs => Some(QuantSpec::IQ2_XXS),
             Self::Iq2Xs => Some(QuantSpec::IQ2_XS),
             Self::Iq2S => Some(QuantSpec::IQ2_S),
-            Self::F32 | Self::U32 | Self::Fp8E4M3 => None,
+            Self::F32 | Self::U32 => None,
         }
     }
 }
@@ -106,6 +107,8 @@ pub enum ScaleKind {
     F16,
     /// 8-bit (`u8`) group scales (`UE8M0` for `MXFP4_G32`, `FP8_E4M3FN` for `NVFP4_G16`).
     U8,
+    /// Per-output-channel FP32 (`f32`) scales (`[N]`, used by `FP8_E4M3` channel/tensor quantization).
+    F32PerChannel,
 }
 
 /// Authoritative layout, byte-sizing, and kernel metadata for a weight quantization format.
@@ -170,6 +173,8 @@ define_quant_specs! {
     NVFP4_G16 => (Nvfp4G16, "nvfp4_g16", "NVFP4_G16", Nvfp4::GROUP_SIZE, Nvfp4::K_BLOCK, Nvfp4::K_BLOCK, 16, Nvfp4::SUBS_PER_GROUP * 16, U8, 16, 0.0, true);
     #[doc = "8-bit FP8 E4M3FN group-32 with `UE8M0` scales (`MXFP8_G32`)."]
     MXFP8_G32 => (Mxfp8G32, "mxfp8_g32", "MXFP8_G32", Mxfp8::GROUP_SIZE, Mxfp8::K_BLOCK, Mxfp8::K_BLOCK, 16, Mxfp8::U32_PER_TILE_GROUP, U8, Mxfp8::SCALE_U8_PER_TILE_GROUP, 0.0, false);
+    #[doc = "8-bit FP8 E4M3FN tiled weights with per-channel / per-tensor FP32 scales (`FP8_E4M3`)."]
+    FP8_E4M3 => (Fp8E4M3, "fp8_e4m3", "FP8_E4M3", Mxfp8::GROUP_SIZE, Mxfp8::K_BLOCK, Mxfp8::K_BLOCK, 16, Mxfp8::U32_PER_TILE_GROUP, F32PerChannel, 0, 0.0, false);
     #[doc = "6-bit GGUF `Q6_K` super-block-256 tiled layout (`Q6_K`)."]
     Q6_K => (Q6K, "q6_k", "Q6_K", Q6K::GROUP_SIZE, Q6K::K_BLOCK, Q6K::K_BLOCK, 16, Q6K::U32_PER_TILE_GROUP, U8, Q6K::SCALE_U8_PER_TILE_GROUP, 0.0, false);
     #[doc = "5-bit GGUF `Q5_K` asymmetric super-block-256 tiled layout (`Q5_K`)."]
@@ -216,7 +221,7 @@ impl QuantSpec {
     pub const fn scale_tile_f16_stride(&self, k: usize) -> usize {
         match self.scale_kind {
             ScaleKind::F16 => self.padded_k_groups(k) * self.scale_elems_per_tile_group,
-            ScaleKind::None | ScaleKind::U8 => 0,
+            ScaleKind::None | ScaleKind::U8 | ScaleKind::F32PerChannel => 0,
         }
     }
     /// Packed quantized weight `u32` word count for `[n, k]` (`0` for `F16`).
@@ -234,31 +239,43 @@ impl QuantSpec {
         }
         self.qweight_u32_count(n, k) * 4
     }
-    /// Scale element count (native `u16` or `u8` elements) for `[n, k]`.
+    /// Scale element count (native `u16`, `u8`, or `f32` elements) for `[n, k]`.
     #[inline]
     #[must_use]
     pub const fn scale_elem_count(&self, n: usize, k: usize) -> usize {
-        (n / self.tile_n) * self.padded_k_groups(k) * self.scale_elems_per_tile_group
+        match self.scale_kind {
+            ScaleKind::F32PerChannel => n,
+            _ => (n / self.tile_n) * self.padded_k_groups(k) * self.scale_elems_per_tile_group,
+        }
     }
-    /// Required `u16` FP16 scale count (`0` for `u8`-scale or `F16` formats).
+    /// Required `u16` FP16 scale count (`0` for non-FP16-scale formats).
     #[inline]
     #[must_use]
     pub const fn scale_f16_count(&self, n: usize, k: usize) -> usize {
         match self.scale_kind {
             ScaleKind::F16 => self.scale_elem_count(n, k),
-            ScaleKind::None | ScaleKind::U8 => 0,
+            ScaleKind::None | ScaleKind::U8 | ScaleKind::F32PerChannel => 0,
         }
     }
-    /// Required `u8` scale count (`0` for `f16`-scale or `F16` formats).
+    /// Required `u8` scale count (`0` for non-`u8`-scale formats).
     #[inline]
     #[must_use]
     pub const fn scale_u8_count(&self, n: usize, k: usize) -> usize {
         match self.scale_kind {
             ScaleKind::U8 => self.scale_elem_count(n, k),
-            ScaleKind::None | ScaleKind::F16 => 0,
+            ScaleKind::None | ScaleKind::F16 | ScaleKind::F32PerChannel => 0,
         }
     }
-    /// Group scale payload size in bytes for `[n, k]`.
+    /// Required `f32` per-channel scale count (`0` for non-per-channel-FP32 formats).
+    #[inline]
+    #[must_use]
+    pub const fn scale_f32_count(&self, n: usize, k: usize) -> usize {
+        match self.scale_kind {
+            ScaleKind::F32PerChannel => self.scale_elem_count(n, k),
+            ScaleKind::None | ScaleKind::F16 | ScaleKind::U8 => 0,
+        }
+    }
+    /// Group or per-channel scale payload size in bytes for `[n, k]`.
     #[inline]
     #[must_use]
     pub const fn scale_bytes(&self, n: usize, k: usize) -> usize {
@@ -266,6 +283,7 @@ impl QuantSpec {
             ScaleKind::None => 0,
             ScaleKind::F16 => 2,
             ScaleKind::U8 => 1,
+            ScaleKind::F32PerChannel => 4,
         };
         self.scale_elem_count(n, k) * eb
     }
@@ -379,6 +397,8 @@ pub enum WeightQuant {
     Nvfp4G16,
     /// 8-bit FP8 E4M3FN group-32 weights with UE8M0 group scales (`MXFP8_G32`).
     Mxfp8G32,
+    /// 8-bit FP8 E4M3FN weights with per-channel / per-tensor FP32 scales (`FP8_E4M3`).
+    Fp8E4M3,
     /// 6-bit GGUF `Q6_K` super-block-256 tiled weights (`Q6_K`).
     Q6K,
     /// 5-bit GGUF `Q5_K` asymmetric super-block-256 tiled weights (`Q5_K`).
@@ -393,10 +413,11 @@ pub enum WeightQuant {
     Iq3S,
 }
 
-impl_quant_spec_delegates!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, Nvfp4G16, Mxfp8G32, Q6K, Q5K, Iq4Xs, Q3K, Iq3Xxs, or Iq3S", {
+impl_quant_spec_delegates!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, Nvfp4G16, Mxfp8G32, Fp8E4M3, Q6K, Q5K, Iq4Xs, Q3K, Iq3Xxs, or Iq3S", {
     F16 => (F16, F16), W4A16G128 => (W4A16G128, W4A16_G128), W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM),
     Q8G128 => (Q8_0, Q8_G128), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
-    Mxfp8G32 => (Mxfp8G32, MXFP8_G32), Q6K => (Q6K, Q6_K), Q5K => (Q5K, Q5_K),
+    Mxfp8G32 => (Mxfp8G32, MXFP8_G32), Fp8E4M3 => (Fp8E4M3, FP8_E4M3),
+    Q6K => (Q6K, Q6_K), Q5K => (Q5K, Q5_K),
     Iq4Xs => (Iq4Xs, IQ4_XS), Q3K => (Q3K, Q3_K), Iq3Xxs => (Iq3Xxs, IQ3_XXS), Iq3S => (Iq3S, IQ3_S),
 });
 
@@ -467,6 +488,8 @@ pub enum MoeWeightFormat {
     Mxfp4G32,
     /// 4-bit E2M1 + per-16 `FP8_E4M3FN` scales + FP32 global scale tiled layout (`NVFP4_G16`).
     Nvfp4G16,
+    /// 8-bit FP8 E4M3FN + per-channel / per-tensor FP32 scales tiled layout (`FP8_E4M3`).
+    Fp8E4M3,
     /// 4-bit non-linear GGUF `IQ4_XS` (`4.250 bpw`).
     Iq4Xs,
     /// 3-bit GGUF `Q3_K` (`3.4375 bpw`).
@@ -513,10 +536,11 @@ impl MoeWeightFormat {
     }
 }
 
-impl_quant_spec_delegates!(MoeWeightFormat, "quantized weight", "W4A16G128, W4A16G32Asym, W3A16G64, Q8_0, Mxfp4G32, Nvfp4G16, Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K, Q2_0, Iq2Xxs, Iq2Xs, or Iq2S", {
+impl_quant_spec_delegates!(MoeWeightFormat, "quantized weight", "W4A16G128, W4A16G32Asym, W3A16G64, Q8_0, Mxfp4G32, Nvfp4G16, Fp8E4M3, Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K, Q2_0, Iq2Xxs, Iq2Xs, or Iq2S", {
     W4A16G128 => (W4A16G128, W4A16_G128), W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM),
     W3A16G64 => (W3A16G64, W3A16_G64), Q8G128 => (Q8_0, Q8_G128),
     Mxfp4G32 => (Mxfp4G32, MXFP4_G32), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
+    Fp8E4M3 => (Fp8E4M3, FP8_E4M3),
     Iq4Xs => (Iq4Xs, IQ4_XS), Q3K => (Q3K, Q3_K), Iq3Xxs => (Iq3Xxs, IQ3_XXS), Iq3S => (Iq3S, IQ3_S),
     Q2K => (Q2K, Q2_K), Q2_0 => (Q2_0, Q2_0),
     Iq2Xxs => (Iq2Xxs, IQ2_XXS), Iq2Xs => (Iq2Xs, IQ2_XS), Iq2S => (Iq2S, IQ2_S),
@@ -649,6 +673,13 @@ mod tests {
             WeightQuant::Mxfp8G32.scale_bytes(n, k),
             Mxfp8::scale_u8_count(n, k)
         );
+        assert_eq!(
+            WeightQuant::Fp8E4M3.qweight_bytes(n, k),
+            Mxfp8::qweight_u32_count(n, k) * 4
+        );
+        assert_eq!(WeightQuant::Fp8E4M3.scale_bytes(n, k), n * 4);
+        assert_eq!(QuantSpec::FP8_E4M3.scale_f32_count(n, k), n);
+        assert_eq!(TensorDType::Fp8E4M3.quant_spec(), Some(QuantSpec::FP8_E4M3));
         assert_eq!(
             WeightQuant::Q6K.total_weight_bytes(n, k),
             Q6K::total_weight_bytes(n, k)

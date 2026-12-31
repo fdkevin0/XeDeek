@@ -33,11 +33,12 @@ use crate::gguf::{is_gguf_model_path, resolve_gguf_shards, GgmlType, GgufLoader}
 use crate::load::{
     extract_pruned_lm_head_from_safetensors, load_conv1d_tap_major_f32,
     load_deinterleaved_q_gate_inner, load_dynamic_hc, load_fused_gate_up, load_fused_qkv,
-    load_linear, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32, load_ple_meta,
-    load_relu2_moe_experts_layer, load_tensor_f16_bytes, probe_expert_dtypes, probe_gate_up_dtype,
-    probe_linear_dtype, probe_qkv_dtype, probe_relu2_expert_dtypes, MlaKvBProjPacked,
-    PackedExpertBank, PackedLinear,
+    load_linear, load_mla_kv_b_proj, load_moe_experts_layer_with_mone, load_norm_f32,
+    load_ple_meta, load_relu2_moe_experts_layer, load_tensor_f16_bytes, probe_expert_dtypes,
+    probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype, probe_relu2_expert_dtypes,
+    MlaKvBProjPacked, PackedExpertBank, PackedLinear,
 };
+use crate::mone::{load_mone_novices_f32, MoneLayerMap};
 use crate::mxfp4::{load_fused_qkv_bias_f16, load_mxfp4_experts_layer, PackedMxfp4Experts};
 use crate::prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
 use crate::quant_ext::{
@@ -272,6 +273,7 @@ impl CheckpointSource {
                         TensorDType::F16
                             | TensorDType::Q8_0
                             | TensorDType::Mxfp8G32
+                            | TensorDType::Fp8E4M3
                             | TensorDType::Q6K
                             | TensorDType::Q5K
                     )
@@ -621,8 +623,36 @@ impl CheckpointSource {
         moe_quant: MoeQuantMode,
         fp8_block: (usize, usize),
     ) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+        self.load_moe_experts_layer_with_mone(
+            layer_prefix,
+            layer,
+            num_experts,
+            moe_inter,
+            hidden,
+            moe_quant,
+            fp8_block,
+            None,
+        )
+    }
+
+    /// Loads retained routed MoE experts for `layer` (honoring optional `MoNE` sparse map).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public MoNE-aware CheckpointSource MoE loader signature"
+    )]
+    pub fn load_moe_experts_layer_with_mone(
+        &self,
+        layer_prefix: &str,
+        layer: usize,
+        num_experts: usize,
+        moe_inter: usize,
+        hidden: usize,
+        moe_quant: MoeQuantMode,
+        fp8_block: (usize, usize),
+        mone: Option<&MoneLayerMap>,
+    ) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
         match self {
-            Self::Safetensors(l) => load_moe_experts_layer(
+            Self::Safetensors(l) => load_moe_experts_layer_with_mone(
                 l,
                 layer_prefix,
                 layer,
@@ -631,6 +661,7 @@ impl CheckpointSource {
                 hidden,
                 moe_quant,
                 fp8_block,
+                mone,
             ),
             Self::Gguf(g, meta) => {
                 let (gguf_layer, (gu_dt, dn_dt)) = if layer_prefix == "mtp.layers." {
@@ -658,6 +689,23 @@ impl CheckpointSource {
                     dn_dt,
                 )
             }
+        }
+    }
+
+    /// Loads optional MoNE constant novice output vectors (`{layer_prefix}{layer}.mlp.experts.novices`)
+    /// as FP32 `[expected_novices, hidden]` (`Ok(None)` for GGUF or when absent).
+    pub fn load_mone_novices_f32(
+        &self,
+        layer_prefix: &str,
+        layer: usize,
+        expected_novices: usize,
+        hidden: usize,
+    ) -> Result<Option<Vec<f32>>, HfError> {
+        match self {
+            Self::Safetensors(l) => {
+                load_mone_novices_f32(l, layer_prefix, layer, expected_novices, hidden)
+            }
+            Self::Gguf(_, _) => Ok(None),
         }
     }
 

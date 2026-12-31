@@ -16,6 +16,8 @@ pub mod gguf;
 pub mod hf;
 pub mod hf_cache;
 pub mod load;
+#[path = "quant/mone.rs"]
+pub mod mone;
 #[path = "quant/mxfp4.rs"]
 pub mod mxfp4;
 #[path = "quant/prequant.rs"]
@@ -59,17 +61,24 @@ pub use hf_cache::{
 pub use load::{
     concat_packed_linears, f32_slice_to_f16_bits, load_conv1d_tap_major_f32,
     load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up, load_fused_qkv, load_linear,
-    load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32, load_ple_meta,
-    load_tensor_f16_bytes, pack_f32_linear, pack_w_uk_t_q8_g64, probe_expert_dtypes,
+    load_mla_kv_b_proj, load_moe_experts_layer, load_moe_experts_layer_with_mone, load_norm_f32,
+    load_ple_meta, load_tensor_f16_bytes, pack_f32_linear, pack_w_uk_t_q8_g64, probe_expert_dtypes,
     probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype, require_packed_experts,
-    require_packed_experts_from, DynamicHcPacked, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
-    PleMetaPacked,
+    require_packed_experts_from, require_packed_experts_with_mone, DynamicHcPacked,
+    MlaKvBProjPacked, PackedExpertBank, PackedLinear, PleMetaPacked,
+};
+pub use mone::{
+    load_mone_novices_f32, load_mone_retained_map, parse_mone_retained_experts_json, MoneLayerMap,
+    MoneRetainedMap, MONE_RETAINED_EXPERTS_FILE,
 };
 pub use mxfp4::{
     load_fused_qkv_bias_f16, load_mxfp4_experts_layer, load_nemochonk_mxfp4_experts_layer,
     PackedNemoChonkMxfp4Experts,
 };
-pub use prequant::{loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
+pub use prequant::{
+    loader_has_fp8_per_channel, loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant,
+    MoeQuantMode,
+};
 pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};
 pub use safetensors::{write_safetensors, SafetensorsLoader, SafetensorsOutputTensor};
 pub use source::{

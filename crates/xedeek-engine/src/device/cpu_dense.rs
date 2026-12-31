@@ -59,6 +59,14 @@ fn unpack_packed_linear(packed: PackedLinear, owner: &str) -> Result<UnpackedLin
             QuantScales::U8(sc),
             global_scales,
         ),
+        PackedLinear::Fp8E4M3 { rows, cols, qw, sc } => (
+            rows,
+            cols,
+            MoeWeightFormat::Fp8E4M3,
+            qw,
+            QuantScales::F32(sc),
+            Vec::new(),
+        ),
         PackedLinear::F16 { .. }
         | PackedLinear::Mxfp8 { .. }
         | PackedLinear::Q6k { .. }
@@ -840,5 +848,81 @@ mod tests {
         assert!(off
             .eval_mlp_residual_f16(&ok, &mut vec![0u16; h - 1], 1)
             .is_err());
+    }
+
+    #[test]
+    fn fp8_e4m3_cpu_linear_and_mlp_residual_match_reference() {
+        use xedeek_core::quant::mxfp8::{
+            dequantize_unpack_fp8_e4m3, pack_fp8_e4m3_from_raw, ref_gemm_fp8_e4m3,
+        };
+
+        let eng = CpuMoeEngine::try_new(2).unwrap();
+        let (off, m, h, i) = (CpuDenseOffload::new(&eng), 3usize, 128usize, 128usize);
+        let mk_raw = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|idx| {
+                    let mag = (16 + ((idx.wrapping_mul(11) + seed) % 64)) as u8;
+                    let sign = (((idx.wrapping_mul(5) + seed) & 1) as u8) << 7;
+                    sign | mag
+                })
+                .collect()
+        };
+        let g_sc: Vec<f32> = (0..i).map(|r| 0.002 + (r % 5) as f32 * 0.0005).collect();
+        let u_sc: Vec<f32> = (0..i).map(|r| 0.003 + (r % 4) as f32 * 0.0004).collect();
+        let d_sc = vec![0.0025f32];
+
+        let (gq, gs) = pack_fp8_e4m3_from_raw(&mk_raw(i * h, 1), &g_sc, i, h).unwrap();
+        let (uq, us) = pack_fp8_e4m3_from_raw(&mk_raw(i * h, 2), &u_sc, i, h).unwrap();
+        let (dq, ds) = pack_fp8_e4m3_from_raw(&mk_raw(h * i, 3), &d_sc, h, i).unwrap();
+
+        let dg = dequantize_unpack_fp8_e4m3(&gq, &gs, i, h).unwrap();
+        let du = dequantize_unpack_fp8_e4m3(&uq, &us, i, h).unwrap();
+        let dd = dequantize_unpack_fp8_e4m3(&dq, &ds, h, i).unwrap();
+
+        // Single linear_f32 matches ref_gemm_fp8_e4m3 tightly.
+        let down = hlin(PackedLinear::Fp8E4M3 {
+            rows: h,
+            cols: i,
+            qw: dq.clone(),
+            sc: ds.clone(),
+        });
+        let x = synth_f16(m * i, 9, 0.5);
+        let mut y_cpu = vec![0.0f32; m * h];
+        off.linear_f32(&down, &x, m, &mut y_cpu).unwrap();
+        let y_ref = ref_gemm_fp8_e4m3(&x, &dq, &ds, m, h, i).unwrap();
+        let lin_err = y_cpu
+            .iter()
+            .zip(&y_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(lin_err <= 1e-4, "fp8 linear_f32 max_err={lin_err}");
+
+        // Full FP8_E4M3 MLP residual block (concatenated gate_up + down) matches FP64 reference.
+        let mut gu_qw = gq;
+        gu_qw.extend_from_slice(&uq);
+        let mut gu_sc = gs;
+        gu_sc.extend_from_slice(&us);
+        let fp8_blk = HostDenseMlpBlock {
+            norm_weight: synth_f32(h, 41, 0.2),
+            eps: 1e-6,
+            weight_offset: 1.0,
+            gate_cap: 7.0,
+            up_cap: 7.0,
+            gate_up: hgu(PackedLinear::Fp8E4M3 {
+                rows: 2 * i,
+                cols: h,
+                qw: gu_qw,
+                sc: gu_sc,
+            }),
+            down,
+        };
+        check_mlp(
+            off,
+            &fp8_blk,
+            (&dg, &du, &dd),
+            &synth_f16(m * h, 53, 0.5),
+            m,
+            false,
+        );
     }
 }

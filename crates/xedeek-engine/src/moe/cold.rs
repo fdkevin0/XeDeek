@@ -6,12 +6,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bytemuck::{cast_slice, cast_slice_mut};
+use half::f16;
 use xedeek_cpu::{
     CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeEngine, LowBitExpertGroup,
     LowBitExpertView, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup,
     Nvfp4ExpertView, Relu2ExpertGroup, Relu2ExpertView,
 };
 use xedeek_gpu::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuffer};
+use xedeek_model_io::mone::MoneLayerMap;
 use xedeek_sys::{TempFileMmap, TempFileMmapWriter};
 
 use crate::causal_target::{
@@ -419,7 +421,7 @@ impl ColdMoeSpec {
     }
 }
 
-/// Zero-copy cold expert view provider for CPU (`W3A16`/`W4A16`), `NVFP4`, and `MXFP4` evaluation.
+/// Zero-copy cold expert view provider for CPU (`W3A16`/`W4A16`), `NVFP4`, `MXFP4`, and MoNE novices.
 pub(crate) trait ColdExpertSource<'a> {
     fn cpu_view(&self, _eid: usize) -> Result<CpuExpertView<'a>, EngineError> {
         Err(EngineError::Runtime("cpu_view unsupported".into()))
@@ -436,9 +438,142 @@ pub(crate) trait ColdExpertSource<'a> {
     fn relu2_view(&self, _eid: usize) -> Result<Relu2ExpertView<'a>, EngineError> {
         Err(EngineError::Runtime("relu2_view unsupported".into()))
     }
+    /// Returns the constant FP32 novice vector for a MoNE-pruned expert (`Some(&[])` for zero novice),
+    /// or `None` when `eid` is a retained full MLP expert.
+    fn novice_vec(&self, _eid: usize) -> Option<&'a [f32]> {
+        None
+    }
 }
 
-/// Evaluates `M = 1` cold experts on CPU (`W3A16`/`W4A16`/`MXFP4`) or `NVFP4` into `y_u16`.
+/// Accumulates MoNE constant novice vectors (`y[tok, d] += w * novice[d]`) in FP32 onto FP16 `y_u16`.
+fn accumulate_novices_f16(
+    y_u16: &mut [u16],
+    hidden: usize,
+    novices: &[(&[f32], &[usize], &[f32])],
+) {
+    for &(vec, toks, wts) in novices {
+        if vec.is_empty() {
+            continue;
+        }
+        debug_assert_eq!(vec.len(), hidden);
+        for (&tok, &w) in toks.iter().zip(wts) {
+            let row = &mut y_u16[tok * hidden..(tok + 1) * hidden];
+            for (dst, &nv) in row.iter_mut().zip(vec) {
+                let sum = f16::from_bits(*dst).to_f32() + w * nv;
+                *dst = f16::from_f32(sum).to_bits();
+            }
+        }
+    }
+}
+
+fn eval_cold_mlp_m1<'a, S: ColdExpertSource<'a>>(
+    cpu: &CpuMoeEngine,
+    source: &S,
+    spec: ColdMoeSpec,
+    mlp_eids: &[usize],
+    mlp_wts: &[f32],
+    x_u16: &[u16],
+    y_u16: &mut [u16],
+) -> Result<(), EngineError> {
+    if mlp_eids.is_empty() {
+        y_u16[..spec.hidden].fill(0);
+        return Ok(());
+    }
+    match spec.backend()? {
+        ColdMoeBackend::Cpu(gf, df) => {
+            let mut stack = [EMPTY_BATCH_GROUP.expert; MAX_ROUTED_EXPERTS_CAP];
+            let heap: Vec<CpuExpertView<'_>>;
+            let views: &[CpuExpertView<'_>] = if mlp_eids.len() <= MAX_ROUTED_EXPERTS_CAP {
+                for (dst, &eid) in stack.iter_mut().zip(mlp_eids) {
+                    *dst = source.cpu_view(eid)?;
+                }
+                &stack[..mlp_eids.len()]
+            } else {
+                heap = mlp_eids
+                    .iter()
+                    .map(|&e| source.cpu_view(e))
+                    .collect::<Result<_, _>>()?;
+                &heap
+            };
+            Ok(cpu.eval_cold_experts_f16(
+                gf,
+                df,
+                x_u16,
+                views,
+                mlp_wts,
+                spec.hidden,
+                spec.inter,
+                y_u16,
+            )?)
+        }
+        ColdMoeBackend::LowBit {
+            gu,
+            dn,
+            gate_cap,
+            up_cap,
+        } => {
+            let views: Vec<_> = mlp_eids
+                .iter()
+                .map(|&e| source.lowbit_view(e))
+                .collect::<Result<_, _>>()?;
+            Ok(cpu.eval_lowbit_experts_f16(
+                gu,
+                dn,
+                x_u16,
+                &views,
+                mlp_wts,
+                (spec.hidden, spec.inter, gate_cap, up_cap),
+                y_u16,
+            )?)
+        }
+        ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => {
+            let views: Vec<_> = mlp_eids
+                .iter()
+                .map(|&e| source.nvfp4_view(e))
+                .collect::<Result<_, _>>()?;
+            Ok(cpu.eval_nvfp4_experts_f16(
+                x_u16,
+                &views,
+                mlp_wts,
+                spec.hidden,
+                spec.inter,
+                gate_cap,
+                up_cap,
+                y_u16,
+            )?)
+        }
+        ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => {
+            let views = collect_expert_views(mlp_eids, |e| source.mxfp4_relu2_view(e))?;
+            Ok(cpu.eval_mxfp4_relu2_experts_f16(
+                x_u16,
+                &views,
+                mlp_wts,
+                spec.hidden,
+                spec.inter,
+                clamp_scale,
+                y_u16,
+            )?)
+        }
+        ColdMoeBackend::Relu2 {
+            up,
+            dn,
+            clamp_scale,
+        } => {
+            let views = collect_expert_views(mlp_eids, |e| source.relu2_view(e))?;
+            Ok(cpu.eval_relu2_experts_f16(
+                up,
+                dn,
+                x_u16,
+                &views,
+                mlp_wts,
+                (spec.hidden, spec.inter, clamp_scale),
+                y_u16,
+            )?)
+        }
+    }
+}
+
+/// Evaluates `M = 1` cold experts on CPU (`W3A16`/`W4A16`/`MXFP4`), `NVFP4`, or MoNE novices into `y_u16`.
 pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
     cpu: &CpuMoeEngine,
     source: &S,
@@ -451,92 +586,32 @@ pub(crate) fn eval_cold_experts_m1<'a, S: ColdExpertSource<'a>>(
     if eids.is_empty() {
         return Ok(());
     }
-    match spec.backend()? {
-        ColdMoeBackend::Cpu(gf, df) => {
-            let mut stack = [EMPTY_BATCH_GROUP.expert; MAX_ROUTED_EXPERTS_CAP];
-            let heap: Vec<CpuExpertView<'_>>;
-            let views: &[CpuExpertView<'_>] = if eids.len() <= MAX_ROUTED_EXPERTS_CAP {
-                for (dst, &eid) in stack.iter_mut().zip(eids) {
-                    *dst = source.cpu_view(eid)?;
-                }
-                &stack[..eids.len()]
-            } else {
-                heap = eids
-                    .iter()
-                    .map(|&e| source.cpu_view(e))
-                    .collect::<Result<_, _>>()?;
-                &heap
-            };
-            Ok(cpu.eval_cold_experts_f16(
-                gf,
-                df,
-                x_u16,
-                views,
-                wts,
-                spec.hidden,
-                spec.inter,
-                y_u16,
-            )?)
-        }
-        ColdMoeBackend::LowBit {
-            gu,
-            dn,
-            gate_cap,
-            up_cap,
-        } => {
-            let views = collect_expert_views(eids, |e| source.lowbit_view(e))?;
-            Ok(cpu.eval_lowbit_experts_f16(
-                gu,
-                dn,
-                x_u16,
-                &views,
-                wts,
-                (spec.hidden, spec.inter, gate_cap, up_cap),
-                y_u16,
-            )?)
-        }
-        ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => {
-            let views = collect_expert_views(eids, |e| source.nvfp4_view(e))?;
-            Ok(cpu.eval_nvfp4_experts_f16(
-                x_u16,
-                &views,
-                wts,
-                spec.hidden,
-                spec.inter,
-                gate_cap,
-                up_cap,
-                y_u16,
-            )?)
-        }
-        ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => {
-            let views = collect_expert_views(eids, |e| source.mxfp4_relu2_view(e))?;
-            Ok(cpu.eval_mxfp4_relu2_experts_f16(
-                x_u16,
-                &views,
-                wts,
-                spec.hidden,
-                spec.inter,
-                clamp_scale,
-                y_u16,
-            )?)
-        }
-        ColdMoeBackend::Relu2 {
-            up,
-            dn,
-            clamp_scale,
-        } => {
-            let views = collect_expert_views(eids, |e| source.relu2_view(e))?;
-            Ok(cpu.eval_relu2_experts_f16(
-                up,
-                dn,
-                x_u16,
-                &views,
-                wts,
-                (spec.hidden, spec.inter, clamp_scale),
-                y_u16,
-            )?)
+    if !eids.iter().any(|&e| source.novice_vec(e).is_some()) {
+        return eval_cold_mlp_m1(cpu, source, spec, eids, wts, x_u16, y_u16);
+    }
+    let mut mlp_eids = Vec::with_capacity(eids.len());
+    let mut mlp_wts = Vec::with_capacity(wts.len());
+    let mut novices: Vec<(&'a [f32], f32)> = Vec::new();
+    for (&e, &w) in eids.iter().zip(wts) {
+        if let Some(v) = source.novice_vec(e) {
+            novices.push((v, w));
+        } else {
+            mlp_eids.push(e);
+            mlp_wts.push(w);
         }
     }
+    eval_cold_mlp_m1(cpu, source, spec, &mlp_eids, &mlp_wts, x_u16, y_u16)?;
+    let row = &mut y_u16[..spec.hidden];
+    for (vec, w) in novices {
+        if vec.is_empty() {
+            continue;
+        }
+        for (dst, &nv) in row.iter_mut().zip(vec) {
+            let sum = f16::from_bits(*dst).to_f32() + w * nv;
+            *dst = f16::from_f32(sum).to_bits();
+        }
+    }
+    Ok(())
 }
 
 fn collect_expert_views<T>(
@@ -591,7 +666,7 @@ fn collect_cold_groups<'a, T>(
     routes.into_iter().map(|(e, t, w)| make(e, t, w)).collect()
 }
 
-/// Evaluates `M = 2..=8` batched cold experts on CPU (`W3A16`/`W4A16`/`MXFP4`) or `NVFP4` into `y_u16`.
+/// Evaluates `M = 2..=8` batched cold experts on CPU (`W3A16`/`W4A16`/`MXFP4`), `NVFP4`, or MoNE novices into `y_u16`.
 ///
 /// Stack-tiers CPU views by group count. A route pack has at most
 /// `MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP` visits, even when every order conflicts.
@@ -606,12 +681,36 @@ pub(crate) fn eval_cold_experts_batch<'a, S: ColdExpertSource<'a>>(
 ) -> Result<(), EngineError> {
     match spec.backend()? {
         ColdMoeBackend::Cpu(gf, df) => {
-            let run = match routes.len() {
-                0..=24 => eval_cold_cpu_batch_cap::<24, _>,
-                25..=64 => eval_cold_cpu_batch_cap::<64, _>,
-                _ => eval_cold_cpu_batch_cap::<MAX_COLD_GROUPS, _>,
-            };
-            run(cpu_engine, source, (gf, df), spec, m, routes, x_u16, y_u16)
+            let mut mlp = Vec::with_capacity(routes.len());
+            let mut novices = Vec::new();
+            for (eid, toks, wts) in routes {
+                if let Some(vec) = source.novice_vec(eid) {
+                    novices.push((vec, toks, wts));
+                } else {
+                    mlp.push((eid, toks, wts));
+                }
+            }
+            if mlp.is_empty() {
+                y_u16[..m * spec.hidden].fill(0);
+            } else {
+                let run = match mlp.len() {
+                    0..=24 => eval_cold_cpu_batch_cap::<24, _>,
+                    25..=64 => eval_cold_cpu_batch_cap::<64, _>,
+                    _ => eval_cold_cpu_batch_cap::<MAX_COLD_GROUPS, _>,
+                };
+                run(
+                    cpu_engine,
+                    source,
+                    (gf, df),
+                    spec,
+                    m,
+                    mlp.into_iter(),
+                    x_u16,
+                    y_u16,
+                )?;
+            }
+            accumulate_novices_f16(y_u16, spec.hidden, &novices);
+            Ok(())
         }
         ColdMoeBackend::LowBit { .. }
         | ColdMoeBackend::Nvfp4 { .. }
@@ -625,8 +724,7 @@ pub(crate) fn eval_cold_experts_batch<'a, S: ColdExpertSource<'a>>(
     }
 }
 
-/// Prepared CPU (`W3A16`/`W4A16`/`MXFP4`), low-bit GGUF, or `NVFP4` cold-expert groups for prefill (`M >= 2`).
-pub(crate) enum PreparedColdPrefill<'a> {
+enum PreparedColdMlp<'a> {
     Nvfp4(f32, f32, Vec<Nvfp4ExpertGroup<'a>>),
     Cpu(
         MoeWeightFormat,
@@ -649,6 +747,12 @@ pub(crate) enum PreparedColdPrefill<'a> {
     ),
 }
 
+/// Prepared CPU (`W3A16`/`W4A16`/`MXFP4`), low-bit GGUF, `NVFP4`, and MoNE novice groups for prefill (`M >= 2`).
+pub(crate) struct PreparedColdPrefill<'a> {
+    mlp: Option<PreparedColdMlp<'a>>,
+    novices: Vec<(&'a [f32], &'a [usize], &'a [f32])>,
+}
+
 impl<'a> PreparedColdPrefill<'a> {
     /// Builds prefill cold-expert groups from `(expert_id, token_indices, route_weights)` tuples,
     /// returning `Ok(None)` when `groups` is empty.
@@ -660,82 +764,95 @@ impl<'a> PreparedColdPrefill<'a> {
     where
         I: IntoIterator<Item = (usize, &'a [usize], &'a [f32])>,
     {
-        let mut iter = groups.into_iter().peekable();
-        if iter.peek().is_none() {
+        let mut mlp_routes = Vec::new();
+        let mut novices = Vec::new();
+        for (eid, toks, wts) in groups {
+            if let Some(vec) = source.novice_vec(eid) {
+                novices.push((vec, toks, wts));
+            } else {
+                mlp_routes.push((eid, toks, wts));
+            }
+        }
+        if mlp_routes.is_empty() && novices.is_empty() {
             return Ok(None);
         }
-        let built = match spec.backend()? {
-            ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => Self::Nvfp4(
-                gate_cap,
-                up_cap,
-                collect_cold_groups(iter, |eid, token_indices, route_weights| {
-                    Ok(Nvfp4ExpertGroup {
-                        expert: source.nvfp4_view(eid)?,
-                        token_indices,
-                        route_weights,
-                    })
-                })?,
-            ),
-            ColdMoeBackend::Cpu(gf, df) => Self::Cpu(
-                gf,
-                df,
-                collect_cold_groups(iter, |eid, token_indices, route_weights| {
-                    Ok(CpuExpertPrefillGroup {
-                        expert: source.cpu_view(eid)?,
-                        token_indices,
-                        route_weights,
-                    })
-                })?,
-            ),
-            ColdMoeBackend::LowBit {
-                gu,
-                dn,
-                gate_cap,
-                up_cap,
-            } => Self::LowBit(
-                gu,
-                dn,
-                gate_cap,
-                up_cap,
-                collect_cold_groups(iter, |eid, token_indices, route_weights| {
-                    Ok(LowBitExpertGroup {
-                        expert: source.lowbit_view(eid)?,
-                        token_indices,
-                        route_weights,
-                    })
-                })?,
-            ),
-            ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => Self::Mxfp4Relu2(
-                clamp_scale,
-                collect_cold_groups(iter, |eid, token_indices, route_weights| {
-                    Ok(Mxfp4Relu2Group {
-                        expert: source.mxfp4_relu2_view(eid)?,
-                        token_indices,
-                        route_weights,
-                    })
-                })?,
-            ),
-            ColdMoeBackend::Relu2 {
-                up,
-                dn,
-                clamp_scale,
-            } => Self::Relu2(
-                up,
-                dn,
-                clamp_scale,
-                collect_cold_groups(iter, |eid, token_indices, route_weights| {
-                    Ok(Relu2ExpertGroup {
-                        expert: source.relu2_view(eid)?,
-                        token_indices,
-                        route_weights,
-                    })
-                })?,
-            ),
+        let mlp = if mlp_routes.is_empty() {
+            None
+        } else {
+            let built = match spec.backend()? {
+                ColdMoeBackend::Nvfp4 { gate_cap, up_cap } => PreparedColdMlp::Nvfp4(
+                    gate_cap,
+                    up_cap,
+                    collect_cold_groups(mlp_routes, |eid, token_indices, route_weights| {
+                        Ok(Nvfp4ExpertGroup {
+                            expert: source.nvfp4_view(eid)?,
+                            token_indices,
+                            route_weights,
+                        })
+                    })?,
+                ),
+                ColdMoeBackend::Cpu(gf, df) => PreparedColdMlp::Cpu(
+                    gf,
+                    df,
+                    collect_cold_groups(mlp_routes, |eid, token_indices, route_weights| {
+                        Ok(CpuExpertPrefillGroup {
+                            expert: source.cpu_view(eid)?,
+                            token_indices,
+                            route_weights,
+                        })
+                    })?,
+                ),
+                ColdMoeBackend::LowBit {
+                    gu,
+                    dn,
+                    gate_cap,
+                    up_cap,
+                } => PreparedColdMlp::LowBit(
+                    gu,
+                    dn,
+                    gate_cap,
+                    up_cap,
+                    collect_cold_groups(mlp_routes, |eid, token_indices, route_weights| {
+                        Ok(LowBitExpertGroup {
+                            expert: source.lowbit_view(eid)?,
+                            token_indices,
+                            route_weights,
+                        })
+                    })?,
+                ),
+                ColdMoeBackend::Mxfp4Relu2 { clamp_scale } => PreparedColdMlp::Mxfp4Relu2(
+                    clamp_scale,
+                    collect_cold_groups(mlp_routes, |eid, token_indices, route_weights| {
+                        Ok(Mxfp4Relu2Group {
+                            expert: source.mxfp4_relu2_view(eid)?,
+                            token_indices,
+                            route_weights,
+                        })
+                    })?,
+                ),
+                ColdMoeBackend::Relu2 {
+                    up,
+                    dn,
+                    clamp_scale,
+                } => PreparedColdMlp::Relu2(
+                    up,
+                    dn,
+                    clamp_scale,
+                    collect_cold_groups(mlp_routes, |eid, token_indices, route_weights| {
+                        Ok(Relu2ExpertGroup {
+                            expert: source.relu2_view(eid)?,
+                            token_indices,
+                            route_weights,
+                        })
+                    })?,
+                ),
+            };
+            Some(built)
         };
-        Ok(Some(built))
+        Ok(Some(Self { mlp, novices }))
     }
 
-    /// Evaluates the prepared prefill groups into `y_u16`.
+    /// Evaluates the prepared prefill groups (and any MoNE novices) into `y_u16`.
     pub(crate) fn eval(
         &self,
         cpu: &CpuMoeEngine,
@@ -744,56 +861,52 @@ impl<'a> PreparedColdPrefill<'a> {
         x_u16: &[u16],
         y_u16: &mut [u16],
     ) -> Result<(), EngineError> {
-        match self {
-            Self::Nvfp4(gc, uc, g) => Ok(cpu.eval_nvfp4_grouped_f16(
-                x_u16,
-                m,
-                g,
-                spec.hidden,
-                spec.inter,
-                *gc,
-                *uc,
-                y_u16,
-            )?),
-            Self::Cpu(gf, df, g) => Ok(cpu.eval_cold_experts_prefill_f16(
-                *gf,
-                *df,
-                x_u16,
-                m,
-                g,
-                spec.hidden,
-                spec.inter,
-                y_u16,
-            )?),
-            Self::LowBit(gu, dn, gc, uc, g) => Ok(cpu.eval_lowbit_experts_grouped_f16(
-                *gu,
-                *dn,
-                x_u16,
-                m,
-                g,
-                (spec.hidden, spec.inter),
-                (*gc, *uc),
-                y_u16,
-            )?),
-            Self::Mxfp4Relu2(cs, g) => Ok(cpu.eval_mxfp4_relu2_grouped_f16(
-                x_u16,
-                m,
-                g,
-                spec.hidden,
-                spec.inter,
-                *cs,
-                y_u16,
-            )?),
-            Self::Relu2(up, dn, cs, g) => Ok(cpu.eval_relu2_experts_grouped_f16(
-                *up,
-                *dn,
-                x_u16,
-                m,
-                g,
-                (spec.hidden, spec.inter, *cs),
-                y_u16,
-            )?),
+        match self.mlp.as_ref() {
+            Some(PreparedColdMlp::Nvfp4(gc, uc, g)) => {
+                cpu.eval_nvfp4_grouped_f16(x_u16, m, g, spec.hidden, spec.inter, *gc, *uc, y_u16)?;
+            }
+            Some(PreparedColdMlp::Cpu(gf, df, g)) => {
+                cpu.eval_cold_experts_prefill_f16(
+                    *gf,
+                    *df,
+                    x_u16,
+                    m,
+                    g,
+                    spec.hidden,
+                    spec.inter,
+                    y_u16,
+                )?;
+            }
+            Some(PreparedColdMlp::LowBit(gu, dn, gc, uc, g)) => {
+                cpu.eval_lowbit_experts_grouped_f16(
+                    *gu,
+                    *dn,
+                    x_u16,
+                    m,
+                    g,
+                    (spec.hidden, spec.inter),
+                    (*gc, *uc),
+                    y_u16,
+                )?;
+            }
+            Some(PreparedColdMlp::Mxfp4Relu2(cs, g)) => {
+                cpu.eval_mxfp4_relu2_grouped_f16(x_u16, m, g, spec.hidden, spec.inter, *cs, y_u16)?;
+            }
+            Some(PreparedColdMlp::Relu2(up, dn, cs, g)) => {
+                cpu.eval_relu2_experts_grouped_f16(
+                    *up,
+                    *dn,
+                    x_u16,
+                    m,
+                    g,
+                    (spec.hidden, spec.inter, *cs),
+                    y_u16,
+                )?;
+            }
+            None => y_u16[..m * spec.hidden].fill(0),
         }
+        accumulate_novices_f16(y_u16, spec.hidden, &self.novices);
+        Ok(())
     }
 }
 
@@ -1100,13 +1213,87 @@ impl HostLayerColdExperts {
     }
 }
 
-/// Borrowed cold-expert view source combining [`HostLayerColdExperts`], [`ExpertByteLens`], and NVFP4 scales.
+/// Per-layer MoNE sparse expert remap + optional FP32 novice vectors (`[pruned_count * hidden]`).
+///
+/// `entry_by_orig[orig_eid]` encodes:
+/// - `>= 0`: compact retained expert index in `0..retained_count` inside `HostLayerColdExperts`,
+/// - `< 0`: pruned expert whose novice index is `(-entry - 1)` in `0..pruned_count`.
+#[derive(Clone, Debug)]
+pub(crate) struct MoneLayerCold {
+    entry_by_orig: Vec<i32>,
+    novices_f32: Vec<f32>,
+    hidden: usize,
+}
+
+impl MoneLayerCold {
+    /// Builds a [`MoneLayerCold`] table from a validated [`MoneLayerMap`] and optional novice vectors.
+    pub(crate) fn new(
+        map: &MoneLayerMap,
+        novices_f32: Option<Vec<f32>>,
+        hidden: usize,
+    ) -> Result<Self, EngineError> {
+        let entry_by_orig = map.compact_by_orig().to_vec();
+        let novices_f32 = match novices_f32 {
+            Some(v) => {
+                let expected = map.pruned_count().saturating_mul(hidden);
+                if v.len() != expected {
+                    return Err(EngineError::Runtime(format!(
+                        "MoNE novices_f32 len {} != expected {} ({}x{hidden})",
+                        v.len(),
+                        expected,
+                        map.pruned_count()
+                    )));
+                }
+                v
+            }
+            None => Vec::new(),
+        };
+        Ok(Self {
+            entry_by_orig,
+            novices_f32,
+            hidden,
+        })
+    }
+
+    /// Maps an original router expert ID to its compact bank index (`0..retained_count`).
+    pub(crate) fn compact_of(&self, orig_eid: usize) -> Result<usize, EngineError> {
+        let entry = self
+            .entry_by_orig
+            .get(orig_eid)
+            .copied()
+            .ok_or_else(|| EngineError::Runtime(format!("MoNE expert id {orig_eid} OOB")))?;
+        if entry < 0 {
+            return Err(EngineError::Runtime(format!(
+                "MoNE pruned novice expert {orig_eid} has no MLP weights"
+            )));
+        }
+        Ok(entry as usize)
+    }
+
+    /// Returns `Some(novice_vec)` (or `Some(&[])` for zero-novice) when `orig_eid` is pruned.
+    pub(crate) fn novice_vec(&self, orig_eid: usize) -> Option<&[f32]> {
+        let entry = self.entry_by_orig.get(orig_eid).copied()?;
+        if entry >= 0 {
+            return None;
+        }
+        if self.novices_f32.is_empty() {
+            return Some(&[]);
+        }
+        let nov_idx = (-entry - 1) as usize;
+        let off = nov_idx * self.hidden;
+        Some(&self.novices_f32[off..off + self.hidden])
+    }
+}
+
+/// Borrowed cold-expert view source combining [`HostLayerColdExperts`], [`ExpertByteLens`],
+/// NVFP4 global scales, and optional MoNE compact remap + novice vectors.
 #[derive(Clone, Copy)]
 pub(crate) struct HostColdLayerSource<'a> {
     host: &'a HostLayerColdExperts,
     lens: ExpertByteLens,
     gu_gs: &'a [f32],
     dn_gs: &'a [f32],
+    mone: Option<&'a MoneLayerCold>,
 }
 
 impl<'a> HostColdLayerSource<'a> {
@@ -1122,6 +1309,21 @@ impl<'a> HostColdLayerSource<'a> {
             lens,
             gu_gs,
             dn_gs,
+            mone: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn with_mone(mut self, mone: Option<&'a MoneLayerCold>) -> Self {
+        self.mone = mone;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn bank_index(&self, eid: usize) -> Result<usize, EngineError> {
+        match self.mone {
+            Some(m) => m.compact_of(eid),
+            None => Ok(eid),
         }
     }
 
@@ -1135,23 +1337,25 @@ impl<'a> HostColdLayerSource<'a> {
         gu_gs_floats: usize,
         has_dn_gs: bool,
     ) -> Result<ExpertSwapPayload<'a>, EngineError> {
-        let raws = self.host.view_raw_bytes(eid, self.lens)?;
+        let idx = self.bank_index(eid)?;
+        let raws = self.host.view_raw_bytes(idx, self.lens)?;
         let gu_gs = (gu_gs_floats > 0).then(|| {
             static DEF: [f32; 2] = [1.0, 1.0];
             self.gu_gs
-                .get(eid * gu_gs_floats..(eid + 1) * gu_gs_floats)
+                .get(idx * gu_gs_floats..(idx + 1) * gu_gs_floats)
                 .unwrap_or(&DEF[..gu_gs_floats.min(2)])
         });
-        let dn_gs = has_dn_gs.then(|| self.dn_gs.get(eid).copied().unwrap_or(1.0));
+        let dn_gs = has_dn_gs.then(|| self.dn_gs.get(idx).copied().unwrap_or(1.0));
         Ok(ExpertSwapPayload::Packed { raws, gu_gs, dn_gs })
     }
 }
 
 impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
     fn cpu_view(&self, eid: usize) -> Result<CpuExpertView<'a>, EngineError> {
+        let idx = self.bank_index(eid)?;
         let l = self.lens;
         self.host.view(
-            eid,
+            idx,
             l.gu_qw_u32(),
             l.gu_sc_f16(),
             l.dn_qw_u32(),
@@ -1160,16 +1364,18 @@ impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
     }
 
     fn nvfp4_view(&self, eid: usize) -> Result<Nvfp4ExpertView<'a>, EngineError> {
+        let idx = self.bank_index(eid)?;
         let [g, u] = self
             .gu_gs
-            .get(eid * 2..eid * 2 + 2)
+            .get(idx * 2..idx * 2 + 2)
             .map_or([1.0, 1.0], |s| [s[0], s[1]]);
-        let d = self.dn_gs.get(eid).copied().unwrap_or(1.0);
-        self.host.view_nvfp4(eid, self.lens, (g, u, d))
+        let d = self.dn_gs.get(idx).copied().unwrap_or(1.0);
+        self.host.view_nvfp4(idx, self.lens, (g, u, d))
     }
 
     fn mxfp4_relu2_view(&self, eid: usize) -> Result<Mxfp4Relu2ExpertView<'a>, EngineError> {
-        let (w1_qw, w1_sc, w2_qw, w2_sc) = self.host.view_u8_planes(eid, self.lens)?;
+        let idx = self.bank_index(eid)?;
+        let (w1_qw, w1_sc, w2_qw, w2_sc) = self.host.view_u8_planes(idx, self.lens)?;
         Ok(Mxfp4Relu2ExpertView {
             w1_qw,
             w1_sc,
@@ -1179,7 +1385,8 @@ impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
     }
 
     fn lowbit_view(&self, eid: usize) -> Result<LowBitExpertView<'a>, EngineError> {
-        let [gu_qw, gu_sc, dn_qw, dn_sc] = self.host.view_raw_bytes(eid, self.lens)?;
+        let idx = self.bank_index(eid)?;
+        let [gu_qw, gu_sc, dn_qw, dn_sc] = self.host.view_raw_bytes(idx, self.lens)?;
         Ok(LowBitExpertView {
             gate_up_qw: cast_slice(gu_qw),
             gate_up_sc: gu_sc,
@@ -1189,9 +1396,10 @@ impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
     }
 
     fn relu2_view(&self, eid: usize) -> Result<Relu2ExpertView<'a>, EngineError> {
-        let [up_qw, up_sc, dn_qw, dn_sc] = self.host.view_raw_bytes(eid, self.lens)?;
-        let up_s2 = self.gu_gs.get(eid).copied().unwrap_or(1.0);
-        let down_s2 = self.dn_gs.get(eid).copied().unwrap_or(1.0);
+        let idx = self.bank_index(eid)?;
+        let [up_qw, up_sc, dn_qw, dn_sc] = self.host.view_raw_bytes(idx, self.lens)?;
+        let up_s2 = self.gu_gs.get(idx).copied().unwrap_or(1.0);
+        let down_s2 = self.dn_gs.get(idx).copied().unwrap_or(1.0);
         Ok(Relu2ExpertView {
             up_qw: cast_slice(up_qw),
             up_sc,
@@ -1200,6 +1408,10 @@ impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
             down_sc: dn_sc,
             down_s2,
         })
+    }
+
+    fn novice_vec(&self, eid: usize) -> Option<&'a [f32]> {
+        self.mone.and_then(|m| m.novice_vec(eid))
     }
 }
 
@@ -1706,6 +1918,7 @@ mod tests {
         let offs = super::super::waves::stage_wave_bytes(
             &mut stage,
             &host,
+            None,
             lens,
             (&gu_gs, &dn_gs),
             &wave,
@@ -1727,5 +1940,130 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn make_mone_nvfp4_fixture(
+        h: usize,
+        i: usize,
+    ) -> (
+        HostLayerColdExperts,
+        [f32; 4],
+        [f32; 2],
+        ExpertByteLens,
+        ColdMoeSpec,
+    ) {
+        use xedeek_core::quant::nvfp4::{interleave_nvfp4_gate_up, quantize_pack_nvfp4_g16};
+
+        let gu_src: Vec<f32> = (0..(2 * i * h))
+            .map(|k| ((k % 15) as f32 - 7.0) * 0.02)
+            .collect();
+        let dn_src: Vec<f32> = (0..(h * i))
+            .map(|k| ((k % 11) as f32 - 5.0) * 0.02)
+            .collect();
+        let (g_qw, g_sc, g_s2) = quantize_pack_nvfp4_g16(&gu_src[..i * h], i, h).unwrap();
+        let (u_qw, u_sc, u_s2) = quantize_pack_nvfp4_g16(&gu_src[i * h..], i, h).unwrap();
+        let (gu_qw, gu_sc) = interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, i, h).unwrap();
+        let (dn_qw, dn_sc, d_s2) = quantize_pack_nvfp4_g16(&dn_src, h, i).unwrap();
+        let pad_u32 = |v: &[u32]| [vec![0u32; v.len()], v.to_vec()].concat();
+        let pad_u8 = |v: &[u8]| [vec![0u8; v.len()], v.to_vec()].concat();
+        let cold = HostLayerColdExperts::from_heap(
+            pad_u32(&gu_qw),
+            Vec::new(),
+            pad_u8(&gu_sc),
+            pad_u32(&dn_qw),
+            Vec::new(),
+            pad_u8(&dn_sc),
+        );
+        let lens = ExpertByteLens::compute(ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16, h, i);
+        let spec = ColdMoeSpec {
+            gu_quant: ExpertQuant::Nvfp4G16,
+            dn_quant: ExpertQuant::Nvfp4G16,
+            hidden: h,
+            inter: i,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 7.0,
+                up_cap: 7.0,
+            },
+        };
+        (cold, [1.0, 1.0, g_s2, u_s2], [1.0, d_s2], lens, spec)
+    }
+
+    #[test]
+    fn mone_cold_eval_mixes_retained_experts_novices_and_zero_novice_parity() {
+        use super::{
+            eval_cold_experts_m1, HostColdLayerSource, MoneLayerCold, PreparedColdPrefill,
+        };
+        use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+        use xedeek_model_io::mone::MoneLayerMap;
+
+        let engine = CpuMoeEngine::with_isa(1, CpuIsa::Scalar);
+        let (h, i) = (64usize, 64usize);
+        let x: Vec<u16> = (0..(2 * h))
+            .map(|k| f32_to_f16_bits(((k % 9) as f32 - 4.0) * 0.1))
+            .collect();
+        let map = MoneLayerMap::from_retained(4, vec![1, 3]).unwrap();
+        let (cold, gu_gs, dn_gs, lens, spec) = make_mone_nvfp4_fixture(h, i);
+        let novices = [vec![0.5f32; h], vec![-0.25f32; h]].concat();
+        let mone = MoneLayerCold::new(&map, Some(novices), h).unwrap();
+        let src = HostColdLayerSource::new(&cold, lens, &gu_gs, &dn_gs).with_mone(Some(&mone));
+
+        let mut ref_e3 = vec![0u16; h];
+        eval_cold_experts_m1(&engine, &src, spec, &[3], &[0.6], &x[..h], &mut ref_e3).unwrap();
+        let mut y_m1 = vec![0u16; h];
+        eval_cold_experts_m1(
+            &engine,
+            &src,
+            spec,
+            &[3, 0],
+            &[0.6, 0.4],
+            &x[..h],
+            &mut y_m1,
+        )
+        .unwrap();
+        let m1_err = y_m1
+            .iter()
+            .zip(&ref_e3)
+            .map(|(&got, &base)| (f16_bits_to_f32(got) - (f16_bits_to_f32(base) + 0.2)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(m1_err <= 2e-3, "MoNE M=1 mix max_err={m1_err}");
+
+        let prep = PreparedColdPrefill::build(
+            &src,
+            spec,
+            [
+                (3usize, &[0usize][..], &[0.6f32][..]),
+                (0usize, &[0usize][..], &[0.4f32][..]),
+                (2usize, &[1usize][..], &[0.8f32][..]),
+            ],
+        )
+        .unwrap()
+        .expect("non-empty prepared prefill");
+        let mut y_pre = vec![0x7E00u16; 2 * h];
+        prep.eval(&engine, spec, 2, &x, &mut y_pre).unwrap();
+        assert_eq!(&y_pre[..h], &y_m1[..]);
+        let tok1_err = y_pre[h..]
+            .iter()
+            .map(|&got| (f16_bits_to_f32(got) - (-0.2)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tok1_err <= 1e-3,
+            "MoNE novice-only token max_err={tok1_err}"
+        );
+
+        let zero_mone = MoneLayerCold::new(&map, None, h).unwrap();
+        let zero_src =
+            HostColdLayerSource::new(&cold, lens, &gu_gs, &dn_gs).with_mone(Some(&zero_mone));
+        let mut y_zero = vec![0x7E00u16; h];
+        eval_cold_experts_m1(
+            &engine,
+            &zero_src,
+            spec,
+            &[0, 2],
+            &[0.5, 0.5],
+            &x[..h],
+            &mut y_zero,
+        )
+        .unwrap();
+        assert_eq!(y_zero, vec![0u16; h]);
     }
 }

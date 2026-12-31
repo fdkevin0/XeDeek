@@ -13,7 +13,8 @@ use xedeek_core::quant::lowbit::{
     dequantize_unpack_lowbit,
 };
 use xedeek_core::quant::mxfp8::{
-    dequantize_unpack_mxfp8_g32, pack_mxfp8_g32_deinterleaved_q_gate, pack_mxfp8_g32_from_raw,
+    dequantize_unpack_fp8_e4m3, dequantize_unpack_mxfp8_g32, pack_fp8_e4m3_deinterleaved_q_gate,
+    pack_fp8_e4m3_from_raw, pack_mxfp8_g32_deinterleaved_q_gate, pack_mxfp8_g32_from_raw,
 };
 use xedeek_core::quant::nvfp4::{
     dequantize_unpack_nvfp4_g16, interleave_nvfp4_gate_up, Nvfp4G16Spec,
@@ -24,9 +25,14 @@ use xedeek_core::quant::w4a16::{dequantize_unpack_w4a16_g128, W4A16G128Spec};
 use xedeek_core::quant::w4a16_g32_asym::dequantize_unpack_w4a16_g32_asym;
 use xedeek_core::TensorDType;
 
+pub use crate::mone::{
+    require_packed_experts, require_packed_experts_from, require_packed_experts_with_mone,
+};
+use crate::mone::{resolve_mone_safetensors_expert_indices, MoneLayerMap};
 use crate::prequant::{
-    deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, load_nvfp4_matrix, load_prequant_matrix,
-    loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PackedMatrix,
+    deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, load_fp8_per_channel_matrix,
+    load_nvfp4_matrix, load_prequant_matrix, loader_has_fp8_per_channel, loader_has_mxfp8,
+    loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PackedFp8Matrix, PackedMatrix,
     PackedNvfp4Matrix,
 };
 use crate::quant_ext::{
@@ -108,6 +114,17 @@ pub enum PackedLinear {
         /// Packed tiled `u8` UE8M0 scales.
         sc: Vec<u8>,
     },
+    /// Lossless `FP8_E4M3` tiled FP8 E4M3FN weights + per-channel / per-tensor FP32 scales `[N]`.
+    Fp8E4M3 {
+        /// Output rows (`N`).
+        rows: usize,
+        /// Input width (`K`).
+        cols: usize,
+        /// Packed tiled `u32` FP8 E4M3FN words (`[N/16, K/32, 8, 16]`).
+        qw: Vec<u32>,
+        /// Per-output-channel FP32 scales (`[N]`).
+        sc: Vec<f32>,
+    },
     /// Lossless GGUF `Q6_K` tiled 6-bit super-block-256 weights + byte scales (`6.5625 bpw`).
     Q6k {
         /// Output rows (`N`).
@@ -165,6 +182,15 @@ impl PackedLinear {
         }
     }
 
+    pub(crate) fn from_fp8(m: PackedFp8Matrix) -> Self {
+        Self::Fp8E4M3 {
+            rows: m.rows,
+            cols: m.cols,
+            qw: m.qw,
+            sc: m.sc,
+        }
+    }
+
     /// Packed [`TensorDType`] discriminant.
     #[must_use]
     pub const fn dtype(&self) -> TensorDType {
@@ -175,6 +201,7 @@ impl PackedLinear {
             Self::Q8 { .. } => TensorDType::Q8_0,
             Self::Nvfp4 { .. } => TensorDType::Nvfp4G16,
             Self::Mxfp8 { .. } => TensorDType::Mxfp8G32,
+            Self::Fp8E4M3 { .. } => TensorDType::Fp8E4M3,
             Self::Q6k { .. } => TensorDType::Q6K,
             Self::Q5k { .. } => TensorDType::Q5K,
             Self::LowBit { dtype, .. } => *dtype,
@@ -191,6 +218,7 @@ impl PackedLinear {
             | Self::Q8 { rows, .. }
             | Self::Nvfp4 { rows, .. }
             | Self::Mxfp8 { rows, .. }
+            | Self::Fp8E4M3 { rows, .. }
             | Self::Q6k { rows, .. }
             | Self::Q5k { rows, .. }
             | Self::LowBit { rows, .. } => *rows,
@@ -207,6 +235,7 @@ impl PackedLinear {
             | Self::Q8 { cols, .. }
             | Self::Nvfp4 { cols, .. }
             | Self::Mxfp8 { cols, .. }
+            | Self::Fp8E4M3 { cols, .. }
             | Self::Q6k { cols, .. }
             | Self::Q5k { cols, .. }
             | Self::LowBit { cols, .. } => *cols,
@@ -223,13 +252,14 @@ impl PackedLinear {
             | Self::Q8 { qw, .. }
             | Self::Nvfp4 { qw, .. }
             | Self::Mxfp8 { qw, .. }
+            | Self::Fp8E4M3 { qw, .. }
             | Self::Q6k { qw, .. }
             | Self::Q5k { qw, .. }
             | Self::LowBit { qw, .. } => cast_slice(qw),
         }
     }
 
-    /// Raw little-endian group scale (or `scale_min`) bytes.
+    /// Raw little-endian group or per-channel scale bytes.
     #[must_use]
     pub fn scale_bytes(&self) -> &[u8] {
         match self {
@@ -237,6 +267,7 @@ impl PackedLinear {
             Self::W4a16 { sc, .. } | Self::W4a16G32Asym { sc, .. } | Self::Q8 { sc, .. } => {
                 cast_slice(sc)
             }
+            Self::Fp8E4M3 { sc, .. } => cast_slice(sc),
             Self::Nvfp4 { sc, .. }
             | Self::Mxfp8 { sc, .. }
             | Self::Q6k { sc, .. }
@@ -420,6 +451,11 @@ fn probe_prefixes_dtype(
         TensorDType::W4A16G128
     } else if prefixes.iter().all(|p| loader_has_mxfp8(loader, p)) {
         TensorDType::Mxfp8G32
+    } else if prefixes
+        .iter()
+        .all(|p| loader_has_fp8_per_channel(loader, p))
+    {
+        TensorDType::Fp8E4M3
     } else {
         fallback_dtype
     }
@@ -671,6 +707,11 @@ where
             sc,
         });
     }
+    if allow_nvfp4 && loader_has_fp8_per_channel(loader, prefix) {
+        return Ok(PackedLinear::from_fp8(load_fp8_per_channel_matrix(
+            loader, prefix,
+        )?));
+    }
     let w_key = format!("{prefix}.weight");
     if fallback_dtype == TensorDType::F16 && !has_fp8_scale {
         let (shape, weights) = load_tensor_f16_bytes(loader, &w_key)?;
@@ -880,6 +921,16 @@ pub fn concat_packed_linears(parts: &[PackedLinear]) -> Result<PackedLinear, HfE
                 },
             })
         }
+        PackedLinear::Fp8E4M3 { .. } => {
+            let (mut qw, mut sc) = (Vec::new(), Vec::new());
+            for p in parts {
+                if let PackedLinear::Fp8E4M3 { qw: q, sc: s, .. } = p {
+                    qw.extend_from_slice(q);
+                    sc.extend_from_slice(s);
+                }
+            }
+            Ok(PackedLinear::Fp8E4M3 { rows, cols, qw, sc })
+        }
         PackedLinear::Nvfp4 { .. } => {
             let (mut qw, mut sc, mut global_scales) =
                 (Vec::new(), Vec::new(), Vec::with_capacity(parts.len()));
@@ -923,6 +974,66 @@ pub fn load_deinterleaved_q_gate(
     )
 }
 
+fn load_deinterleaved_fp8_q_gate(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+    n_heads: usize,
+    head_dim: usize,
+    expected_hidden: Option<usize>,
+    is_mxfp8: bool,
+) -> Result<(PackedLinear, PackedLinear), HfError> {
+    let (w_sh, w_raw) = loader.load_u8(&format!("{prefix}.weight"))?;
+    let q_dim = n_heads * head_dim;
+    if w_sh.len() != 2 || w_sh[0] != 2 * q_dim || expected_hidden.is_some_and(|h| w_sh[1] != h) {
+        return Err(HfError::InvalidShape(format!(
+            "q_proj {prefix} shape {w_sh:?} expected [{}, {:?}]",
+            2 * q_dim,
+            expected_hidden
+        )));
+    }
+    let hidden = w_sh[1];
+    if is_mxfp8 {
+        let (_, s_raw) = loader.load_u8(&format!("{prefix}.weight_scale"))?;
+        let ((q_qw, q_sc), (g_qw, g_sc)) =
+            pack_mxfp8_g32_deinterleaved_q_gate(&w_raw, &s_raw, n_heads, head_dim, hidden)?;
+        Ok((
+            PackedLinear::Mxfp8 {
+                rows: q_dim,
+                cols: hidden,
+                qw: q_qw,
+                sc: q_sc,
+            },
+            PackedLinear::Mxfp8 {
+                rows: q_dim,
+                cols: hidden,
+                qw: g_qw,
+                sc: g_sc,
+            },
+        ))
+    } else {
+        let s_key = find_fp8_scale_key(loader, prefix).ok_or_else(|| {
+            HfError::MissingAsset(format!("FP8_E4M3 {prefix} missing weight_scale"))
+        })?;
+        let (_, scales) = loader.load_f32(&s_key)?;
+        let ((q_qw, q_sc), (g_qw, g_sc)) =
+            pack_fp8_e4m3_deinterleaved_q_gate(&w_raw, &scales, n_heads, head_dim, hidden)?;
+        Ok((
+            PackedLinear::Fp8E4M3 {
+                rows: q_dim,
+                cols: hidden,
+                qw: q_qw,
+                sc: q_sc,
+            },
+            PackedLinear::Fp8E4M3 {
+                rows: q_dim,
+                cols: hidden,
+                qw: g_qw,
+                sc: g_sc,
+            },
+        ))
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal Safetensors Q/Gate de-interleaver supporting distinct Q and Gate target dtypes"
@@ -961,34 +1072,24 @@ pub(crate) fn load_deinterleaved_q_gate_inner(
         return Ok((PackedLinear::from_w4(q), PackedLinear::from_w4(g)));
     }
     if loader_has_mxfp8(loader, prefix) {
-        let (w_sh, w_raw) = loader.load_u8(&format!("{prefix}.weight"))?;
-        let (_, s_raw) = loader.load_u8(&format!("{prefix}.weight_scale"))?;
-        let q_dim = n_heads * head_dim;
-        if w_sh.len() != 2 || w_sh[0] != 2 * q_dim || expected_hidden.is_some_and(|h| w_sh[1] != h)
-        {
-            return Err(HfError::InvalidShape(format!(
-                "q_proj {prefix} shape {w_sh:?} expected [{}, {:?}]",
-                2 * q_dim,
-                expected_hidden
-            )));
-        }
-        let hidden = w_sh[1];
-        let ((q_qw, q_sc), (g_qw, g_sc)) =
-            pack_mxfp8_g32_deinterleaved_q_gate(&w_raw, &s_raw, n_heads, head_dim, hidden)?;
-        return Ok((
-            PackedLinear::Mxfp8 {
-                rows: q_dim,
-                cols: hidden,
-                qw: q_qw,
-                sc: q_sc,
-            },
-            PackedLinear::Mxfp8 {
-                rows: q_dim,
-                cols: hidden,
-                qw: g_qw,
-                sc: g_sc,
-            },
-        ));
+        return load_deinterleaved_fp8_q_gate(
+            loader,
+            prefix,
+            n_heads,
+            head_dim,
+            expected_hidden,
+            true,
+        );
+    }
+    if loader_has_fp8_per_channel(loader, prefix) {
+        return load_deinterleaved_fp8_q_gate(
+            loader,
+            prefix,
+            n_heads,
+            head_dim,
+            expected_hidden,
+            false,
+        );
     }
     let (eff_q, eff_gate) = (target_q, target_gate);
     let (shape, q_f32) = load_f32_or_fp8(loader, prefix, explicit_fp8_block)?;
@@ -1203,7 +1304,37 @@ pub fn load_moe_experts_layer(
     moe_inter: usize,
     hidden: usize,
     moe_quant: MoeQuantMode,
+    fp8_block: (usize, usize),
+) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+    load_moe_experts_layer_with_mone(
+        loader,
+        layer_prefix,
+        layer,
+        num_experts,
+        moe_inter,
+        hidden,
+        moe_quant,
+        fp8_block,
+        None,
+    )
+}
+
+/// Loads and repacks all retained routed MoE experts for one layer (honoring optional `MoNE`
+/// sparse retained-expert mapping for both compact left-shifted `0..R` and original-indexed layouts).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public MoNE-aware MoE expert loader signature matching load_moe_experts_layer"
+)]
+pub fn load_moe_experts_layer_with_mone(
+    loader: &SafetensorsLoader,
+    layer_prefix: &str,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    moe_quant: MoeQuantMode,
     _fp8_block: (usize, usize),
+    mone: Option<&MoneLayerMap>,
 ) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
     let base = format!("{layer_prefix}{layer}.mlp.experts");
     let unsupported = |prefix: &str| {
@@ -1211,18 +1342,23 @@ pub fn load_moe_experts_layer(
             "Safetensors MoE expert {prefix} requires pre-quantized NVFP4, AutoRound, or compressed-tensors weights; online lossy W4/W3 quantization is not supported"
         ))
     };
+    let st_indices = resolve_mone_safetensors_expert_indices(loader, &base, num_experts, mone);
+    let bank_e = st_indices.len();
+    let first_e = st_indices.first().copied().unwrap_or(0);
 
-    let gu_bank = if loader_has_nvfp4(loader, &format!("{base}.0.gate_proj")) {
-        let parts = par_collect_experts(num_experts, |e| {
+    let gu_bank = if loader_has_nvfp4(loader, &format!("{base}.{first_e}.gate_proj")) {
+        let parts = par_collect_experts(bank_e, |c| {
+            let e = st_indices[c];
             let g = load_nvfp4_matrix(loader, &format!("{base}.{e}.gate_proj"))?;
             let u = load_nvfp4_matrix(loader, &format!("{base}.{e}.up_proj"))?;
             let (qw, sc) = interleave_nvfp4_gate_up(&g.qw, &g.sc, &u.qw, &u.sc, moe_inter, hidden)?;
             Ok((qw, sc, vec![g.global_scale, u.global_scale]))
         })?;
-        assemble_expert_bank_nvfp4(parts, num_experts, 2 * moe_inter, hidden)
+        assemble_expert_bank_nvfp4(parts, bank_e, 2 * moe_inter, hidden)
     } else {
         let gu_dt = moe_quant.gate_up_dtype();
-        let parts = par_collect_experts(num_experts, |e| {
+        let parts = par_collect_experts(bank_e, |c| {
+            let e = st_indices[c];
             let (gp, up) = (
                 format!("{base}.{e}.gate_proj"),
                 format!("{base}.{e}.up_proj"),
@@ -1246,14 +1382,14 @@ pub fn load_moe_experts_layer(
                 ))),
             }
         })?;
-        assemble_expert_bank_w4_or_w3(parts, num_experts, 2 * moe_inter, hidden, gu_dt)
+        assemble_expert_bank_w4_or_w3(parts, bank_e, 2 * moe_inter, hidden, gu_dt)
     };
 
     let dn_bank = load_single_moe_proj_bank(
         loader,
         &base,
         "down_proj",
-        num_experts,
+        &st_indices,
         hidden,
         moe_inter,
         moe_quant.down_dtype(),
@@ -1266,24 +1402,28 @@ fn load_single_moe_proj_bank(
     loader: &SafetensorsLoader,
     base: &str,
     proj_name: &str,
-    num_experts: usize,
+    st_indices: &[usize],
     rows_per_expert: usize,
     cols: usize,
     prequant_dtype: TensorDType,
 ) -> Result<PackedExpertBank, HfError> {
-    if loader_has_nvfp4(loader, &format!("{base}.0.{proj_name}")) {
-        let parts = par_collect_experts(num_experts, |e| {
+    let bank_e = st_indices.len();
+    let first_e = st_indices.first().copied().unwrap_or(0);
+    if loader_has_nvfp4(loader, &format!("{base}.{first_e}.{proj_name}")) {
+        let parts = par_collect_experts(bank_e, |c| {
+            let e = st_indices[c];
             let m = load_nvfp4_matrix(loader, &format!("{base}.{e}.{proj_name}"))?;
             Ok((m.qw, m.sc, vec![m.global_scale]))
         })?;
         Ok(assemble_expert_bank_nvfp4(
             parts,
-            num_experts,
+            bank_e,
             rows_per_expert,
             cols,
         ))
     } else {
-        let parts = par_collect_experts(num_experts, |e| {
+        let parts = par_collect_experts(bank_e, |c| {
+            let e = st_indices[c];
             let p = format!("{base}.{e}.{proj_name}");
             if !loader_has_prequant(loader, &p) {
                 return Err(HfError::UnsupportedDtype(format!(
@@ -1295,7 +1435,7 @@ fn load_single_moe_proj_bank(
         })?;
         Ok(assemble_expert_bank_w4_or_w3(
             parts,
-            num_experts,
+            bank_e,
             rows_per_expert,
             cols,
             prequant_dtype,
@@ -1327,11 +1467,12 @@ pub fn load_relu2_moe_experts_layer(
     } else {
         format!("{layer_prefix}{layer}.mlp.experts")
     };
+    let st_indices: Vec<usize> = (0..num_experts).collect();
     let up_bank = load_single_moe_proj_bank(
         loader,
         &base,
         "up_proj",
-        num_experts,
+        &st_indices,
         moe_inter,
         hidden,
         moe_quant.gate_up_dtype(),
@@ -1340,7 +1481,7 @@ pub fn load_relu2_moe_experts_layer(
         loader,
         &base,
         "down_proj",
-        num_experts,
+        &st_indices,
         hidden,
         moe_inter,
         moe_quant.down_dtype(),
@@ -1457,7 +1598,12 @@ pub(crate) fn probe_linear_dims(
     let wp_key = format!("{prefix}.weight_packed");
     if loader.has(&wp_key) {
         let sh = &loader.tensor_info(&wp_key)?.2.shape;
-        return Ok((sh.len() == 2).then(|| (sh[0], sh[1] * W4A16G128Spec::PACK_PER_U32)));
+        let mult = if loader.has(&format!("{prefix}.weight_global_scale")) {
+            2
+        } else {
+            W4A16G128Spec::PACK_PER_U32
+        };
+        return Ok((sh.len() == 2).then(|| (sh[0], sh[1] * mult)));
     }
     Ok(None)
 }
@@ -1600,6 +1746,75 @@ fn gather_f32_rows_and_pack_q8(
     })
 }
 
+fn extract_pruned_fp8_lm_head(
+    loader: &SafetensorsLoader,
+    w_key: &str,
+    prefix: &str,
+    row_ids: &[u32],
+    is_mxfp8: bool,
+) -> Result<PackedLinear, HfError> {
+    let (_, _, info) = loader.tensor_info(w_key)?;
+    let (total_rows, cols) = (info.shape[0], info.shape[1]);
+    let mut gathered_w = vec![0u8; row_ids.len() * cols];
+    if is_mxfp8 {
+        let scale_cols = cols / 32;
+        let s_key = format!("{prefix}.weight_scale");
+        let mut gathered_s = vec![0u8; row_ids.len() * scale_cols];
+        gathered_w
+            .par_chunks_mut(cols)
+            .zip(gathered_s.par_chunks_mut(scale_cols))
+            .zip(row_ids.par_iter())
+            .try_for_each(|((dw, ds), &rid)| {
+                let r = rid as usize;
+                if r >= total_rows {
+                    return Err(HfError::InvalidInput(format!(
+                        "row_id {rid} out of bounds for {w_key} total_rows={total_rows}"
+                    )));
+                }
+                loader.read_tensor_range(w_key, (r * cols) as u64, dw)?;
+                loader.read_tensor_range(&s_key, (r * scale_cols) as u64, ds)
+            })?;
+        let (qw, sc) = pack_mxfp8_g32_from_raw(&gathered_w, &gathered_s, row_ids.len(), cols)?;
+        Ok(PackedLinear::Mxfp8 {
+            rows: row_ids.len(),
+            cols,
+            qw,
+            sc,
+        })
+    } else {
+        let s_key = find_fp8_scale_key(loader, prefix).ok_or_else(|| {
+            HfError::MissingAsset(format!("FP8_E4M3 {prefix} missing weight_scale"))
+        })?;
+        let (_, all_scales) = loader.load_f32(&s_key)?;
+        let mut gathered_s = vec![0.0f32; row_ids.len()];
+        gathered_w
+            .par_chunks_mut(cols)
+            .zip(gathered_s.par_iter_mut())
+            .zip(row_ids.par_iter())
+            .try_for_each(|((dw, ds), &rid)| {
+                let r = rid as usize;
+                if r >= total_rows {
+                    return Err(HfError::InvalidInput(format!(
+                        "row_id {rid} out of bounds for {w_key} total_rows={total_rows}"
+                    )));
+                }
+                *ds = if all_scales.len() == 1 {
+                    all_scales[0]
+                } else {
+                    all_scales[r]
+                };
+                loader.read_tensor_range(w_key, (r * cols) as u64, dw)
+            })?;
+        let (qw, sc) = pack_fp8_e4m3_from_raw(&gathered_w, &gathered_s, row_ids.len(), cols)?;
+        Ok(PackedLinear::Fp8E4M3 {
+            rows: row_ids.len(),
+            cols,
+            qw,
+            sc,
+        })
+    }
+}
+
 pub(crate) fn extract_pruned_lm_head_for_key<F>(
     loader: &SafetensorsLoader,
     w_key: &str,
@@ -1622,35 +1837,10 @@ where
         });
     }
     if loader_has_mxfp8(loader, prefix) {
-        let (_, _, info) = loader.tensor_info(w_key)?;
-        let (total_rows, cols) = (info.shape[0], info.shape[1]);
-        let scale_cols = cols / 32;
-        let s_key = format!("{prefix}.weight_scale");
-        let (mut gathered_w, mut gathered_s) = (
-            vec![0u8; row_ids.len() * cols],
-            vec![0u8; row_ids.len() * scale_cols],
-        );
-        gathered_w
-            .par_chunks_mut(cols)
-            .zip(gathered_s.par_chunks_mut(scale_cols))
-            .zip(row_ids.par_iter())
-            .try_for_each(|((dw, ds), &rid)| {
-                let r = rid as usize;
-                if r >= total_rows {
-                    return Err(HfError::InvalidInput(format!(
-                        "row_id {rid} out of bounds for {w_key} total_rows={total_rows}"
-                    )));
-                }
-                loader.read_tensor_range(w_key, (r * cols) as u64, dw)?;
-                loader.read_tensor_range(&s_key, (r * scale_cols) as u64, ds)
-            })?;
-        let (qw, sc) = pack_mxfp8_g32_from_raw(&gathered_w, &gathered_s, row_ids.len(), cols)?;
-        return Ok(PackedLinear::Mxfp8 {
-            rows: row_ids.len(),
-            cols,
-            qw,
-            sc,
-        });
+        return extract_pruned_fp8_lm_head(loader, w_key, prefix, row_ids, true);
+    }
+    if loader_has_fp8_per_channel(loader, prefix) {
+        return extract_pruned_fp8_lm_head(loader, w_key, prefix, row_ids, false);
     }
     let has_scale_inv = check_fp8_scale_inv && loader.has(&format!("{prefix}.weight_scale_inv"));
     if !has_scale_inv {
@@ -1846,6 +2036,9 @@ pub fn load_mla_kv_b_proj(
         PackedLinear::Mxfp8 { qw, sc, rows, cols } => {
             dequantize_unpack_mxfp8_g32(qw, sc, *rows, *cols)?
         }
+        PackedLinear::Fp8E4M3 { qw, sc, rows, cols } => {
+            dequantize_unpack_fp8_e4m3(qw, sc, *rows, *cols)?
+        }
         PackedLinear::Q6k { qw, sc, rows, cols } => dequantize_unpack_q6_k(qw, sc, *rows, *cols)?,
         PackedLinear::Q5k { qw, sc, rows, cols } => dequantize_unpack_q5_k(qw, sc, *rows, *cols)?,
         PackedLinear::LowBit {
@@ -1884,65 +2077,4 @@ pub fn load_mla_kv_b_proj(
         w_uk_t_q8,
         w_uk_t_sc,
     })
-}
-
-/// Rejects checkpoints that would trigger online expert quantization under `native`.
-pub fn require_packed_experts(
-    loader: &SafetensorsLoader,
-    layer_prefix: &str,
-    layers: usize,
-    num_experts: usize,
-) -> Result<(), HfError> {
-    require_packed_experts_from(loader, layer_prefix, 0, layers, num_experts)
-}
-
-/// Rejects checkpoints whose MoE layers (`first_moe_layer..layers`) would trigger online expert
-/// quantization under `native`.
-pub fn require_packed_experts_from(
-    loader: &SafetensorsLoader,
-    layer_prefix: &str,
-    first_moe_layer: usize,
-    layers: usize,
-    num_experts: usize,
-) -> Result<(), HfError> {
-    if first_moe_layer >= layers {
-        return Ok(());
-    }
-    let gu_nvfp4 = loader_has_nvfp4(
-        loader,
-        &format!("{layer_prefix}{first_moe_layer}.mlp.experts.0.gate_proj"),
-    );
-    let dn_nvfp4 = loader_has_nvfp4(
-        loader,
-        &format!("{layer_prefix}{first_moe_layer}.mlp.experts.0.down_proj"),
-    );
-    let unsupported = |prefix: &str| {
-        HfError::UnsupportedDtype(format!(
-            "native expert execution requires consistently packed gate/up and down weights ({prefix}). Use a packed checkpoint or explicitly select w4 for floating-point experts"
-        ))
-    };
-    for layer in first_moe_layer..layers {
-        let base = format!("{layer_prefix}{layer}.mlp.experts");
-        // The expert loader prefers fused floating tensors over per-expert keys.
-        if loader.has(&format!("{base}.gate_up_proj")) && loader.has(&format!("{base}.down_proj")) {
-            return Err(unsupported(&base));
-        }
-        for expert in 0..num_experts {
-            for (proj, nvfp4) in [
-                ("gate_proj", gu_nvfp4),
-                ("up_proj", gu_nvfp4),
-                ("down_proj", dn_nvfp4),
-            ] {
-                let prefix = format!("{base}.{expert}.{proj}");
-                if !(if nvfp4 {
-                    loader_has_nvfp4(loader, &prefix)
-                } else {
-                    loader_has_prequant(loader, &prefix)
-                }) {
-                    return Err(unsupported(&prefix));
-                }
-            }
-        }
-    }
-    Ok(())
 }

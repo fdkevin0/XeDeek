@@ -12,12 +12,16 @@ use crate::{define_args, define_kernel_facade, dispatch_pod};
 
 /// Runtime epilogue flag selecting FP32 logit output (`lm_head`) in [`DenseQuantLinearParams::flags`].
 const FLAG_FP32_OUT: u32 = 1;
+/// Runtime scale-mode flag selecting per-channel FP32 scales `[n]` on `MxFp8G32Policy` kernels.
+const FLAG_FP8_PER_CHANNEL: u32 = 2;
 
 /// Native dense quantized weight format handled by [`DenseQuantKernels`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DenseQuantFormat {
     /// OCP `MXFP8_G32` (`FP8_E4M3FN` + `UE8M0` group-32, `8.25 bpw`).
     Mxfp8G32,
+    /// Native `FP8_E4M3` (`FP8_E4M3FN` tiled weights + per-channel / per-tensor FP32 scales).
+    Fp8E4M3,
     /// GGUF `Q6_K` 6-bit super-block-256 (`6.5625 bpw`).
     Q6K,
     /// GGUF `Q5_K` 5-bit asymmetric super-block-256 (`5.625 bpw`).
@@ -28,7 +32,7 @@ impl DenseQuantFormat {
     #[inline]
     pub(crate) const fn fmt_idx(self) -> usize {
         match self {
-            Self::Mxfp8G32 => 0,
+            Self::Mxfp8G32 | Self::Fp8E4M3 => 0,
             Self::Q6K => 1,
             Self::Q5K => 2,
         }
@@ -37,7 +41,7 @@ impl DenseQuantFormat {
     #[inline]
     pub(crate) const fn group_size(self) -> i32 {
         match self {
-            Self::Mxfp8G32 => 32,
+            Self::Mxfp8G32 | Self::Fp8E4M3 => 32,
             Self::Q6K | Self::Q5K => 256,
         }
     }
@@ -45,8 +49,16 @@ impl DenseQuantFormat {
     #[inline]
     pub(crate) const fn sk_hi(self) -> i32 {
         match self {
-            Self::Mxfp8G32 => 8,
+            Self::Mxfp8G32 | Self::Fp8E4M3 => 8,
             Self::Q6K | Self::Q5K => 4,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn extra_flags(self) -> u32 {
+        match self {
+            Self::Fp8E4M3 => FLAG_FP8_PER_CHANNEL,
+            Self::Mxfp8G32 | Self::Q6K | Self::Q5K => 0,
         }
     }
 
@@ -54,6 +66,7 @@ impl DenseQuantFormat {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Mxfp8G32 => "MXFP8_G32",
+            Self::Fp8E4M3 => "FP8_E4M3",
             Self::Q6K => "Q6_K",
             Self::Q5K => "Q5_K",
         }
@@ -135,7 +148,7 @@ impl DenseQuantKernels<'_> {
             k: p.k,
             num_n_tiles,
             num_k_groups,
-            flags: u32::from(p.fp32_out) * FLAG_FP32_OUT,
+            flags: (u32::from(p.fp32_out) * FLAG_FP32_OUT) | fmt.extra_flags(),
         };
         let fi = fmt.fmt_idx();
         if p.m == 1 {
@@ -154,7 +167,7 @@ impl DenseQuantKernels<'_> {
                 1d(16, ceil_div(num_n_tiles, wg) as u32), &params, signal, wait
             );
         }
-        if fmt == DenseQuantFormat::Mxfp8G32 {
+        if matches!(fmt, DenseQuantFormat::Mxfp8G32 | DenseQuantFormat::Fp8E4M3) {
             let total_wgs = (ceil_div(p.m, 128) * ceil_div(num_n_tiles, 8)) as u32;
             return dispatch_pod!(
                 self.0, sink, hot: HotKernel::DenseQuantDpasPrefill { fmt: fi },
@@ -193,7 +206,7 @@ impl DenseQuantKernels<'_> {
             k: p.hidden,
             num_n_tiles,
             num_k_groups,
-            flags: 0,
+            flags: fmt.extra_flags(),
         };
         let fi = fmt.fmt_idx();
         if p.m > 8 {

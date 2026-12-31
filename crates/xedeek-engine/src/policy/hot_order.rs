@@ -172,7 +172,18 @@ pub(crate) fn seed_layer_hot_order(
     rb_f32: Option<&[f32]>,
     persisted: Option<&PersistedHotOrder>,
 ) -> Result<(), EngineError> {
-    if let Some(order) = resolve_persisted_layer_order(layer, num_experts, persisted) {
+    let partition_promotable = |order: &mut Vec<u32>| {
+        if !residency.non_promotable_slice(layer as u32).is_empty() {
+            let (mut keep, mut cold): (Vec<u32>, Vec<u32>) = order
+                .iter()
+                .copied()
+                .partition(|&e| !residency.is_non_promotable(layer as u32, e as usize));
+            keep.append(&mut cold);
+            *order = keep;
+        }
+    };
+    if let Some(mut order) = resolve_persisted_layer_order(layer, num_experts, persisted) {
+        partition_promotable(&mut order);
         residency.init_hot_order(layer as u32, &order)?;
         return Ok(());
     }
@@ -196,6 +207,7 @@ pub(crate) fn seed_layer_hot_order(
             .total_cmp(&scores[a as usize])
             .then(a.cmp(&b))
     });
+    partition_promotable(&mut order);
     residency.init_heuristic_hot_order(layer as u32, &order)?;
     Ok(())
 }

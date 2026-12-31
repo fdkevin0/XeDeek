@@ -17,6 +17,7 @@ use xedeek_gpu::{
     DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     PinnedHostBuffer,
 };
+use xedeek_model_io::mone::MoneRetainedMap;
 use xedeek_model_io::{inspect_model_path, CheckpointSource, HfDirManifest, MoeQuantMode};
 
 use crate::arena_upload::ArenaLayout;
@@ -141,6 +142,7 @@ pub(super) struct LoadCtx<'a> {
     pub(super) fp8_block: (usize, usize),
     pub(super) moe_quant: MoeQuantMode,
     pub(super) lm_head_dtype: TensorDType,
+    pub(super) mone_retained: Option<&'a MoneRetainedMap>,
     pub(super) plan: &'a ModelPlan,
     pub(super) cfg: &'a ModelConfig,
     pub(super) opts: &'a CompiledLoadOptions,
@@ -294,6 +296,16 @@ impl CompiledEngine {
             .quant
             .fp8_block_size
             .map_or((128, 128), |b| (b as usize, b as usize));
+        let mone_retained = if cfg.moe.num_experts > 0 && model_path.is_dir() {
+            xedeek_model_io::load_mone_retained_map(
+                model_path,
+                &plan.tensor_map.layer_prefix,
+                cfg.num_hidden_layers as usize,
+                cfg.moe.num_experts as usize,
+            )?
+        } else {
+            None
+        };
         Self::load_inner(
             model_path,
             &src,
@@ -306,6 +318,7 @@ impl CompiledEngine {
                 plan.quant.lm_head,
             ),
             None,
+            mone_retained.as_ref(),
             Some(&meta),
             opts,
         )
@@ -353,6 +366,7 @@ impl CompiledEngine {
                 man.lm_head_dtype,
             ),
             man_opt,
+            man.mone_retained.as_ref(),
             pm,
             opts,
         )
@@ -375,6 +389,7 @@ impl CompiledEngine {
             TensorDType,
         ),
         man: Option<&HfDirManifest>,
+        mone_retained: Option<&MoneRetainedMap>,
         paged_meta: Option<&CompiledPlanMeta>,
         opts: &CompiledLoadOptions,
     ) -> Result<Self, EngineError> {
@@ -393,12 +408,13 @@ impl CompiledEngine {
         if let Some(m) = paged_meta {
             if m.num_moe_layers > 0 && !cfg.has_mamba2() {
                 if let Some(ld) = src.as_safetensors() {
-                    xedeek_model_io::require_packed_experts_from(
+                    xedeek_model_io::require_packed_experts_with_mone(
                         ld,
                         &plan.tensor_map.layer_prefix,
                         cfg.moe.first_k_dense_replace as usize,
                         cfg.num_hidden_layers as usize,
                         cfg.moe.num_experts as usize,
+                        mone_retained,
                     )?;
                 }
             }
@@ -545,8 +561,8 @@ impl CompiledEngine {
             m.layer_prefix.as_str()
         });
         let lc = args!(LoadCtx; ctx: &ctx, src: src, layer_prefix: lpfx, fp8_block: fp8_block, moe_quant: moe_quant,
-            lm_head_dtype: lm_head_dtype, plan: plan, cfg: cfg, opts: opts, sb: &sb, model_name: &model_name,
-            hot_path: hot_path.as_deref(), max_ctx: max_ctx, chunk_m: chunk_m, max_slots: max_slots);
+            lm_head_dtype: lm_head_dtype, mone_retained: mone_retained, plan: plan, cfg: cfg, opts: opts, sb: &sb,
+            model_name: &model_name, hot_path: hot_path.as_deref(), max_ctx: max_ctx, chunk_m: chunk_m, max_slots: max_slots);
         let arena_nvme_fp = format!(
             "compiled:{fp_str}:ctx={max_ctx}:swa={}:q={:?}:tp={}:mk={moe_min_k}",
             sb.swa_ring_cap,

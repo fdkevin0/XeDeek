@@ -10,6 +10,7 @@ use xedeek_gpu::{
     DeviceArena, HotKernel, ImmediateList, KernelCatalog, KernelUnit, PinnedHostBuffer,
     DEFAULT_ARENA_ALIGNMENT, INKLING_SCONV_RING_SLOTS,
 };
+use xedeek_model_io::mone::{MoneLayerMap, MoneRetainedMap};
 use xedeek_model_io::{f32_slice_to_f16_bits, CheckpointSource, HfDirManifest, MoeQuantMode};
 
 use crate::arena_upload::{probe_pass, run_two_pass, ArenaPlanner, WeightPass};
@@ -308,7 +309,12 @@ fn load_mla_layer_pass(
     src: &CheckpointSource,
     (cfg, lpfx, fp8, mq): (&ModelConfig, &str, (usize, usize), MoeQuantMode),
     layer: &LayerPlan,
-    (quants, lens, hot_cap): ((ExpertQuant, ExpertQuant), ExpertByteLens, usize),
+    (quants, lens, hot_cap, mone_layer): (
+        (ExpertQuant, ExpertQuant),
+        ExpertByteLens,
+        usize,
+        Option<&MoneLayerMap>,
+    ),
     host_layers: &mut Vec<LayerColdBank>,
 ) -> Result<(DevSlice, DevSlice, CompiledLayerWeights), EngineError> {
     let (l, h) = (layer.layer_idx as usize, cfg.hidden_size as usize);
@@ -350,10 +356,24 @@ fn load_mla_layer_pass(
                 p.f16(&format!("{lp}.mlp.gate.weight"), ne * h)?,
                 p.norm_if(src.has(&eb_k), &eb_k, false, ne)?,
             );
-            let spec = RoutedExpertPassSpec::new(ne, h, hot_cap, quants, lens);
+            let novices = if p.is_upload() {
+                mone_layer
+                    .map(|ml| src.load_mone_novices_f32(lpfx, l, ml.pruned_count(), h))
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
+            let layer_cap = mone_layer.map_or(hot_cap, |ml| hot_cap.min(ml.retained_count()));
+            let spec = RoutedExpertPassSpec {
+                mone: mone_layer.map(|ml| (ml, novices.as_deref())),
+                ..RoutedExpertPassSpec::new(ne, h, layer_cap, quants, lens)
+            };
             let (experts, bank) =
                 load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || {
-                    Ok(src.load_moe_experts_layer(lpfx, l, ne, moe_i, h, mq, fp8)?)
+                    Ok(src.load_moe_experts_layer_with_mone(
+                        lpfx, l, ne, moe_i, h, mq, fp8, mone_layer,
+                    )?)
                 })?;
             host_layers.extend(bank);
             ChannelMixerWeights::Moe(
@@ -481,16 +501,29 @@ pub(super) fn load_mla_parts(
                 .sum::<usize>()
         })
         .sum();
-    let (vram_cap, hot_cap) = plan_moe_vram_budget(
+    let max_retained = lc.mone_retained.map_or(ne, |m: &MoneRetainedMap| {
+        lc.plan
+            .layers
+            .iter()
+            .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
+            .map(|l| {
+                m.layer(l.layer_idx as usize)
+                    .map_or(ne, MoneLayerMap::retained_count)
+            })
+            .max()
+            .unwrap_or(ne)
+    });
+    let (vram_cap, raw_hot_cap) = plan_moe_vram_budget(
         lc.ctx,
         fixed,
         slot_b_all as u64,
-        ne,
+        max_retained,
         opts.hot_experts_per_layer,
         opts.vram_cap_bytes,
         opts.vram_headroom_bytes,
         opts.vram_extra_reserve_bytes,
     );
+    let hot_cap = raw_hot_cap.min(max_retained);
     let (embed, lm_head) = load_embed_and_lm_head(
         lc.src,
         lc.ctx,
@@ -527,12 +560,15 @@ pub(super) fn load_mla_parts(
                 ExpertByteLens::compute(quants.0, quants.1, h, inter),
             )
         };
+        let mone_layer = is_moe
+            .then(|| lc.mone_retained.and_then(|m| m.layer(l)))
+            .flatten();
         load_mla_layer_pass(
             p,
             lc.src,
             mla_ctx,
             &lc.plan.layers[l],
-            (lq, ll, hot_cap),
+            (lq, ll, hot_cap, mone_layer),
             &mut hl,
         )
     })?;
@@ -683,7 +719,7 @@ pub(super) fn probe_mla_units(
     let is_dq = |dt| {
         matches!(
             dt,
-            TensorDType::Mxfp8G32 | TensorDType::Q6K | TensorDType::Q5K
+            TensorDType::Mxfp8G32 | TensorDType::Fp8E4M3 | TensorDType::Q6K | TensorDType::Q5K
         )
     };
     let is_lb = |dt| {
@@ -714,7 +750,7 @@ pub(super) fn probe_mla_units(
             } else {
                 (q, lens)
             };
-            let lw = load_mla_layer_pass(p, src, mla_ctx, layer, (lq, ll, 0), &mut dummy)?.2;
+            let lw = load_mla_layer_pass(p, src, mla_ctx, layer, (lq, ll, 0, None), &mut dummy)?.2;
             w4 |= lw.uses_w4_g32();
             dq |= lw.uses_dense_quant();
             lb |= lw.uses_lowbit_dense();
@@ -754,6 +790,7 @@ pub(super) fn probe_mla_units(
         TensorDType::F16
             | TensorDType::Q8_0
             | TensorDType::Mxfp8G32
+            | TensorDType::Fp8E4M3
             | TensorDType::Q6K
             | TensorDType::Q5K
             | TensorDType::Iq4Xs

@@ -99,7 +99,7 @@ pub(super) fn probe_paged_layout(
     let is_dq = |dt| {
         matches!(
             dt,
-            TensorDType::Mxfp8G32 | TensorDType::Q6K | TensorDType::Q5K
+            TensorDType::Mxfp8G32 | TensorDType::Fp8E4M3 | TensorDType::Q6K | TensorDType::Q5K
         )
     };
     let is_lb = |dt| {
@@ -359,6 +359,7 @@ pub(super) fn probe_paged_layout(
                 TensorDType::F16
                     | TensorDType::Q8_0
                     | TensorDType::Mxfp8G32
+                    | TensorDType::Fp8E4M3
                     | TensorDType::Q6K
                     | TensorDType::Q5K
                     | TensorDType::Iq4Xs
@@ -618,8 +619,30 @@ fn load_paged_layer_pass(
                     ExpertByteLens::compute(lq.0, lq.1, h, moe_i)
                 }
             });
-            let mut spec = RoutedExpertPassSpec::new(ne, h, hot_cap, lq, ll);
-            spec.is_relu2 = is_relu2;
+            let mone_layer = lc
+                .mone_retained
+                .and_then(|m| m.layer(layer.layer_idx as usize));
+            let novices = if p.is_upload() {
+                mone_layer
+                    .map(|ml| {
+                        lc.src.load_mone_novices_f32(
+                            lc.layer_prefix,
+                            layer.layer_idx as usize,
+                            ml.pruned_count(),
+                            h,
+                        )
+                    })
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
+            let layer_cap = mone_layer.map_or(hot_cap, |ml| hot_cap.min(ml.retained_count()));
+            let spec = RoutedExpertPassSpec {
+                is_relu2,
+                mone: mone_layer.map(|ml| (ml, novices.as_deref())),
+                ..RoutedExpertPassSpec::new(ne, h, layer_cap, lq, ll)
+            };
             let seed = if p.is_upload() {
                 ExpertSeedPolicy::Residency {
                     residency: residency
@@ -645,7 +668,7 @@ fn load_paged_layer_pass(
                         lc.fp8_block,
                     )?)
                 } else {
-                    Ok(lc.src.load_moe_experts_layer(
+                    Ok(lc.src.load_moe_experts_layer_with_mone(
                         lc.layer_prefix,
                         layer.layer_idx as usize,
                         ne,
@@ -653,6 +676,7 @@ fn load_paged_layer_pass(
                         h,
                         lc.moe_quant,
                         lc.fp8_block,
+                        mone_layer,
                     )?)
                 }
             })?;
@@ -691,9 +715,24 @@ pub(super) fn load_paged_parts(
         .hot_order_cache_dir
         .as_deref()
         .or(opts.kv_cache_dir.as_deref());
+    let max_retained = lc.mone_retained.map_or(cfg.moe.num_experts as usize, |m| {
+        lc.plan
+            .layers
+            .iter()
+            .filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. }))
+            .map(|l| {
+                m.layer(l.layer_idx as usize).map_or(
+                    cfg.moe.num_experts as usize,
+                    xedeek_model_io::MoneLayerMap::retained_count,
+                )
+            })
+            .max()
+            .unwrap_or(cfg.moe.num_experts as usize)
+    });
     let mut moe_init = ml
         .map(|m| -> Result<_, EngineError> {
-            let b = resolve_vram_budget(cfg, opts, m.projections, m.expert_total_bytes, lc.max_ctx, lc.ctx.device_info().total_vram_bytes)?;
+            let mut b = resolve_vram_budget(cfg, opts, m.projections, m.expert_total_bytes, lc.max_ctx, lc.ctx.device_info().total_vram_bytes)?;
+            b.hot_cap = b.hot_cap.min(max_retained);
             let (nl, ne) = (meta.num_moe_layers, cfg.moe.num_experts as usize);
             let rcfg = pod!(ExpertResidencyConfig; num_layers = meta.num_moe_layers as u32, num_experts = cfg.moe.num_experts, hot_capacity = b.hot_cap as u32, max_swaps_per_rebalance = 1);
             let (hp, per, res) = init_eplb_residency(hot_dir.filter(|_| b.hot_cap < ne), &base_fp, nl, ne, rcfg)?;
@@ -864,6 +903,7 @@ fn format_paged_weight_precision(src: &CheckpointSource, weight_label: &'static 
         "dense_f16" => "FP16",
         "dense_w4a16" | "dense_w4a16_head_f16" | "dense_w4a16_head_q8" => "W4A16_G128",
         "dense_nvfp4" => "NVFP4_G16",
+        "dense_fp8" => "FP8_E4M3",
         "dense_q8" => "Q8_0",
         other => other,
     };
@@ -877,10 +917,13 @@ fn compute_weight_label(head: WeightQuant, layers: &[CompiledLayerWeights]) -> &
     }
     let mut iter = projs.into_iter();
     let body = iter.next().filter(|first| iter.all(|q| q == *first));
-    use WeightQuant::{Nvfp4G16 as Nv, W4A16G32Asym as W4G32, F16, Q8G128 as Q8, W4A16G128 as W4};
+    use WeightQuant::{
+        Fp8E4M3 as Fp8, Nvfp4G16 as Nv, W4A16G32Asym as W4G32, F16, Q8G128 as Q8, W4A16G128 as W4,
+    };
     match (head, body) {
         (F16, Some(F16)) => "dense_f16",
         (Q8, Some(Q8)) => "dense_q8",
+        (Fp8, Some(Fp8)) => "dense_fp8",
         (W4, Some(W4)) => "dense_w4a16",
         (W4G32, Some(W4G32)) => "dense_w4a16_g32_asym",
         (Q8, Some(W4G32)) => "dense_w4a16_g32_asym_head_q8",

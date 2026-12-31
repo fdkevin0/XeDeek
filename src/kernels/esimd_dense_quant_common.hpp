@@ -24,6 +24,12 @@ inline constexpr auto kScale16Props = xedeek::esimd_lsc::kLoadCached16;
 inline constexpr auto kScale32Props = xedeek::esimd_lsc::kLoadStream32;
 
 inline constexpr uint32_t kFlagFp32Out = 1u;
+inline constexpr uint32_t kFlagFp8PerChannel = 2u;
+
+ESIMD_INLINE esimd::simd<float, 16> load_fp8_row_scale16(const void* scales, int nt) {
+  return esimd::block_load<float, 16>(
+      static_cast<const float*>(scales) + static_cast<size_t>(nt) * 16u, kActProps);
+}
 
 // Bit-exact FTZ-safe OCP FP8_E4M3FN -> FP16 (SIMD32, NaN 0x7F/0xFF -> 0.0).
 // Normal (e >= 1): sign | ((mag << 7) + 0x2000).
@@ -115,7 +121,6 @@ struct MxFp8G32Policy {
     auto w64_0 = esimd::block_load<uint32_t, 64>(w_ptr, kWeightProps);
     auto w64_1 = esimd::block_load<uint32_t, 64>(w_ptr + 64, kWeightProps);
     const esimd::simd<float, 32> xf = esimd::block_load<sycl::half, 32>(x_ptr, kActProps);
-    const auto sf = fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(s_ptr, kScale16Props));
     esimd::simd<float, 16> acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
     for (int hb = 0; hb < 2; ++hb) {
@@ -132,7 +137,9 @@ struct MxFp8G32Policy {
         acc1 += esimd::simd<float, 16>(h23.select<16, 1>(16)) * static_cast<float>(xf[xb + 3]);
       }
     }
-    return (acc0 + acc1) * sf;
+    const esimd::simd<float, 16> sum = acc0 + acc1;
+    if (s_ptr == nullptr) return sum;
+    return sum * fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(s_ptr, kScale16Props));
   }
 
   ESIMD_INLINE static void unpack_k16_to_vnni(esimd::simd<uint32_t, 64> w64,
@@ -155,8 +162,6 @@ struct MxFp8G32Policy {
   ESIMD_INLINE static void dpas_kgroup_accum(const uint32_t* w_ptr, const uint8_t* s_ptr,
                                              LoadAFn&& load_a, esimd::simd<float, MB * 8>& C0,
                                              esimd::simd<float, MB * 8>& C1) {
-    auto sf = fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(s_ptr, kScale16Props));
-    const esimd::simd<float, 8> sf0 = sf.select<8, 1>(0), sf1 = sf.select<8, 1>(8);
     esimd::simd<float, MB * 8> tmp0 = 0.0f, tmp1 = 0.0f;
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
@@ -166,11 +171,17 @@ struct MxFp8G32Policy {
       tmp0 = xmx::dpas<8, MB, float>(tmp0, B0, A);
       tmp1 = xmx::dpas<8, MB, float>(tmp1, B1, A);
     }
+    if (s_ptr != nullptr) {
+      const auto sf =
+          fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(s_ptr, kScale16Props));
 #pragma unroll
-    for (int r = 0; r < MB; ++r) {
-      C0.template select<8, 1>(r * 8) += tmp0.template select<8, 1>(r * 8) * sf0;
-      C1.template select<8, 1>(r * 8) += tmp1.template select<8, 1>(r * 8) * sf1;
+      for (int r = 0; r < MB; ++r) {
+        tmp0.template select<8, 1>(r * 8) *= sf.select<8, 1>(0);
+        tmp1.template select<8, 1>(r * 8) *= sf.select<8, 1>(8);
+      }
     }
+    C0 += tmp0;
+    C1 += tmp1;
   }
 };
 
@@ -187,6 +198,7 @@ struct MxFp8PrefillSlmTrait {
     return esimd::block_load<uint32_t, 32>(ptr, kWeightProps);
   }
   ESIMD_INLINE static ScaleVec load_scale(const uint8_t* scales, size_t u_s_base, uint32_t step) {
+    if (scales == nullptr) return ScaleVec(1.0f);
     return fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(
         scales + u_s_base + static_cast<size_t>(step) * 16u, kScale16Props));
   }
@@ -461,6 +473,8 @@ ESIMD_INLINE void dense_gemv_slm_body(sycl::nd_item<1> item,
 
   const auto* x_p = static_cast<const sycl::half*>(p.x);
   const auto* s_p = static_cast<const uint8_t*>(p.scales);
+  const bool per_ch =
+      std::is_same_v<Policy, MxFp8G32Policy> && ((p.flags & kFlagFp8PerChannel) != 0u);
   esimd::simd<float, kTileN> total_acc = 0.0f;
   if (nt < p.num_n_tiles && kg_begin < kg_end) {
     const size_t tile_w_base = static_cast<size_t>(nt) * p.num_k_groups * Policy::kU32PerBlk;
@@ -469,13 +483,16 @@ ESIMD_INLINE void dense_gemv_slm_body(sycl::nd_item<1> item,
       total_acc += Policy::kgroup_dot16(
           x_p + static_cast<size_t>(kg) * Policy::kGroupSize,
           p.qweight + tile_w_base + static_cast<size_t>(kg) * Policy::kU32PerBlk,
-          s_p + tile_s_base + static_cast<size_t>(kg) * Policy::kScalesPerBlk);
+          per_ch ? nullptr : (s_p + tile_s_base + static_cast<size_t>(kg) * Policy::kScalesPerBlk));
     }
   }
   if constexpr (SPLIT_K > 1) {
     if (!fp4::slm_reduce_tile16<SPLIT_K>(lid, local_nt * SPLIT_K, s, total_acc)) return;
   }
   if (nt < p.num_n_tiles) {
+    if constexpr (std::is_same_v<Policy, MxFp8G32Policy>) {
+      if (per_ch) total_acc *= load_fp8_row_scale16(p.scales, nt);
+    }
     store_dense_tile16(total_acc, static_cast<const sycl::half*>(p.bias),
                        static_cast<const sycl::half*>(p.residual_add), p.y, 0u,
                        static_cast<size_t>(nt) * kTileN, p.flags);
@@ -506,6 +523,8 @@ ESIMD_INLINE void dense_dpas_verify_slm_body(sycl::nd_item<1> item,
   constexpr uint32_t kSlmBytes = static_cast<uint32_t>(kWgTiles * SPLIT_K * MB * 64u);
   const auto tr = init_splitk_tile_range<SPLIT_K, kWgTiles, kSlmBytes>(item, p.num_k_groups);
   const int active_m = (p.m < MB) ? p.m : MB;
+  const bool per_ch =
+      std::is_same_v<Policy, MxFp8G32Policy> && ((p.flags & kFlagFp8PerChannel) != 0u);
   esimd::simd<float, MB * 8> C0 = 0.0f, C1 = 0.0f;
 
   if (tr.nt < p.num_n_tiles && tr.kg_begin < tr.kg_end) {
@@ -528,8 +547,6 @@ ESIMD_INLINE void dense_dpas_verify_slm_body(sycl::nd_item<1> item,
           xf[r] = esimd::block_load<sycl::half, 32>(x_p + static_cast<size_t>(rc) * p.k + kg_k,
                                                     kActProps);
         }
-        const auto sf = fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(
-            s_tile + static_cast<size_t>(kg) * Policy::kScalesPerBlk, kScale16Props));
         esimd::simd<float, 16> grp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int hb = 0; hb < 2; ++hb) {
@@ -553,8 +570,15 @@ ESIMD_INLINE void dense_dpas_verify_slm_body(sycl::nd_item<1> item,
             }
           }
         }
+        if (per_ch) {
 #pragma unroll
-        for (int r = 0; r < 4; ++r) acc[r] += grp[r] * sf;
+          for (int r = 0; r < 4; ++r) acc[r] += grp[r];
+        } else {
+          const auto sf = fp4::decode_ue8m0_to_f32(esimd::block_load<uint8_t, 16>(
+              s_tile + static_cast<size_t>(kg) * Policy::kScalesPerBlk, kScale16Props));
+#pragma unroll
+          for (int r = 0; r < 4; ++r) acc[r] += grp[r] * sf;
+        }
       }
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
@@ -570,7 +594,8 @@ ESIMD_INLINE void dense_dpas_verify_slm_body(sycl::nd_item<1> item,
         };
         Policy::template dpas_kgroup_accum<MB>(
             w_tile + static_cast<size_t>(kg) * Policy::kU32PerBlk,
-            s_tile + static_cast<size_t>(kg) * Policy::kScalesPerBlk, load_a, C0, C1);
+            per_ch ? nullptr : (s_tile + static_cast<size_t>(kg) * Policy::kScalesPerBlk), load_a,
+            C0, C1);
       }
     }
   }
@@ -580,6 +605,9 @@ ESIMD_INLINE void dense_dpas_verify_slm_body(sycl::nd_item<1> item,
   moe_detail::slm_reduce_dpas_rows<MB, SPLIT_K>(
       tr.lid, tr.local_nt, tr.split_id, tr.nt < p.num_n_tiles, active_m, C0, C1,
       [&](int r, esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA {
+        if constexpr (std::is_same_v<Policy, MxFp8G32Policy>) {
+          if (per_ch) sum *= load_fp8_row_scale16(p.scales, tr.nt);
+        }
         store_dense_tile16(sum, bias_p, res_p, p.y, static_cast<size_t>(r) * p.n,
                            static_cast<size_t>(tr.nt) * 16u, p.flags);
       });
@@ -651,12 +679,15 @@ ESIMD_INLINE void dense_dpas_prefill_128x128_mxfp8(sycl::nd_item<1> item,
                                                    const ::xedeek::DenseQuantLinearParams& p) {
   const int num_m_wgs = (p.m + 127) / 128;
   const int num_n_wgs = (p.num_n_tiles + 7) / 8;
+  const bool per_ch = (p.flags & kFlagFp8PerChannel) != 0u;
   const auto* bias_p = static_cast<const sycl::half*>(p.bias);
   const auto* res_p = static_cast<const sycl::half*>(p.residual_add);
   esimd_quant::dpas_prefill_slm_128x128_kernel<MxFp8PrefillSlmTrait>(
       item, num_m_wgs, num_n_wgs, p.num_n_tiles, p.m, p.k, p.num_k_groups, p.num_k_groups,
-      static_cast<const sycl::half*>(p.x), p.qweight, static_cast<const uint8_t*>(p.scales),
+      static_cast<const sycl::half*>(p.x), p.qweight,
+      per_ch ? nullptr : static_cast<const uint8_t*>(p.scales),
       [&](int row, int my_nt, esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA {
+        if (per_ch) sum *= load_fp8_row_scale16(p.scales, my_nt);
         store_dense_tile16(sum, bias_p, res_p, p.y, static_cast<size_t>(row) * p.n,
                            static_cast<size_t>(my_nt) * 16u, p.flags);
       });
@@ -683,6 +714,8 @@ ESIMD_INLINE void dense_gate_up_dpas_body(sycl::nd_item<2> item,
   const auto* x_p = static_cast<const sycl::half*>(p.x);
   const auto* gs_p = static_cast<const uint8_t*>(p.scales);
   const auto* us_p = static_cast<const uint8_t*>(p.up_scales);
+  const bool per_ch =
+      std::is_same_v<Policy, MxFp8G32Policy> && ((p.flags & kFlagFp8PerChannel) != 0u);
 
   esimd::simd<float, 64> G0 = 0.0f, G1 = 0.0f, U0 = 0.0f, U1 = 0.0f;
 #pragma nounroll
@@ -717,8 +750,10 @@ ESIMD_INLINE void dense_gate_up_dpas_body(sycl::nd_item<2> item,
         };
         const size_t w_off = w_base + static_cast<size_t>(kg0 + g) * Policy::kU32PerBlk;
         const size_t s_off = s_base + static_cast<size_t>(kg0 + g) * Policy::kScalesPerBlk;
-        Policy::template dpas_kgroup_accum<8>(p.qweight + w_off, gs_p + s_off, load_a, G0, G1);
-        Policy::template dpas_kgroup_accum<8>(p.up_qweight + w_off, us_p + s_off, load_a, U0, U1);
+        Policy::template dpas_kgroup_accum<8>(p.qweight + w_off, per_ch ? nullptr : (gs_p + s_off),
+                                              load_a, G0, G1);
+        Policy::template dpas_kgroup_accum<8>(p.up_qweight + w_off,
+                                              per_ch ? nullptr : (us_p + s_off), load_a, U0, U1);
       }
     }
     esimd::barrier();
@@ -727,8 +762,14 @@ ESIMD_INLINE void dense_gate_up_dpas_body(sycl::nd_item<2> item,
   if (valid_nt) {
     const int valid_m = ((p.m - m_base) < 8) ? (p.m - m_base) : 8;
     for (int r = 0; r < valid_m; ++r) {
-      const auto gv = moe_detail::join_dpas_row16(G0, G1, r);
-      const auto uv = moe_detail::join_dpas_row16(U0, U1, r);
+      auto gv = moe_detail::join_dpas_row16(G0, G1, r);
+      auto uv = moe_detail::join_dpas_row16(U0, U1, r);
+      if constexpr (std::is_same_v<Policy, MxFp8G32Policy>) {
+        if (per_ch) {
+          gv *= load_fp8_row_scale16(p.scales, nt);
+          uv *= load_fp8_row_scale16(p.up_scales, nt);
+        }
+      }
       const auto gc = esimd::min(esimd::max(gv, -60.0f), 60.0f);
       const auto y = (gv / (1.0f + esimd::exp(-gc))) * uv;
       esimd::block_store<sycl::half, kTileN>(static_cast<sycl::half*>(p.y) +
@@ -761,6 +802,8 @@ ESIMD_INLINE void dense_gate_up_silu_body(sycl::nd_item<2> item,
   const auto* x_row = static_cast<const sycl::half*>(p.x) + static_cast<size_t>(row_m) * p.k;
   const auto* gs_p = static_cast<const uint8_t*>(p.scales);
   const auto* us_p = static_cast<const uint8_t*>(p.up_scales);
+  const bool per_ch =
+      std::is_same_v<Policy, MxFp8G32Policy> && ((p.flags & kFlagFp8PerChannel) != 0u);
   esimd::simd<float, kTileN> gate_acc = 0.0f, up_acc = 0.0f;
 
   if (nt < p.num_n_tiles && kg_begin < kg_end) {
@@ -770,8 +813,8 @@ ESIMD_INLINE void dense_gate_up_silu_body(sycl::nd_item<2> item,
       const sycl::half* x_kg = x_row + static_cast<size_t>(kg) * Policy::kGroupSize;
       const size_t w_off = tile_w_base + static_cast<size_t>(kg) * Policy::kU32PerBlk;
       const size_t s_off = tile_s_base + static_cast<size_t>(kg) * Policy::kScalesPerBlk;
-      gate_acc += Policy::kgroup_dot16(x_kg, p.qweight + w_off, gs_p + s_off);
-      up_acc += Policy::kgroup_dot16(x_kg, p.up_qweight + w_off, us_p + s_off);
+      gate_acc += Policy::kgroup_dot16(x_kg, p.qweight + w_off, per_ch ? nullptr : (gs_p + s_off));
+      up_acc += Policy::kgroup_dot16(x_kg, p.up_qweight + w_off, per_ch ? nullptr : (us_p + s_off));
     }
   }
 
@@ -793,6 +836,12 @@ ESIMD_INLINE void dense_gate_up_silu_body(sycl::nd_item<2> item,
   }
 
   if (nt < p.num_n_tiles) {
+    if constexpr (std::is_same_v<Policy, MxFp8G32Policy>) {
+      if (per_ch) {
+        gate_acc *= load_fp8_row_scale16(p.scales, nt);
+        up_acc *= load_fp8_row_scale16(p.up_scales, nt);
+      }
+    }
     const auto gc = esimd::min(esimd::max(gate_acc, -60.0f), 60.0f);
     const auto y = (gate_acc / (1.0f + esimd::exp(-gc))) * up_acc;
     esimd::block_store<sycl::half, kTileN>(

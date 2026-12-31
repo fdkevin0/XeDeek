@@ -78,6 +78,8 @@ pub(crate) struct ResidencySnapshot<'a> {
     /// Optional per-expert swap eligibility mask (`true` = eligible, `false` = cooled-down/in-flight).
     /// Empty means every expert is eligible.
     pub(crate) eligible: &'a [bool],
+    /// Optional per-expert non-streamable mask (`true` = CPU-only novice, never queued for PCIe waves).
+    pub(crate) non_streamable: &'a [bool],
     /// Multiplicative TinyLFU hysteresis ratio (`>= 1.0`, default `1.5`).
     pub(crate) hysteresis_ratio: f32,
     /// Additive TinyLFU minimum frequency margin (default `5`).
@@ -101,6 +103,7 @@ impl<'a> ResidencySnapshot<'a> {
             slots,
             freqs: &[],
             eligible: &[],
+            non_streamable: &[],
             hysteresis_ratio: 1.5,
             min_freq_margin: 5,
         }
@@ -120,6 +123,14 @@ impl<'a> ResidencySnapshot<'a> {
         self.eligible = eligible;
         self.hysteresis_ratio = hysteresis_ratio;
         self.min_freq_margin = min_freq_margin;
+        self
+    }
+
+    /// Attaches a per-expert non-streamable mask (e.g. MoNE novices pinned to CPU).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_non_streamable(mut self, non_streamable: &'a [bool]) -> Self {
+        self.non_streamable = non_streamable;
         self
     }
 
@@ -214,7 +225,7 @@ impl EplbPacing {
 
     pub(super) fn snapshot<'a>(
         &'a mut self,
-        residency: &ExpertResidencyTracker,
+        residency: &'a ExpertResidencyTracker,
         layer: usize,
         hot_cap: usize,
         has_hot_pool: bool,
@@ -246,20 +257,16 @@ impl EplbPacing {
                         || e == p.evict_expert as usize
                         || (self.slots_buf[e] >= 0 && self.slots_buf[e] == p.vram_slot)
                 });
-                self.eligible_buf[e] = cooled && !in_flight;
+                self.eligible_buf[e] =
+                    cooled && !in_flight && !residency.is_non_promotable(layer as u32, e);
             }
             (&self.freqs_buf[..ne], &self.eligible_buf[..ne])
         } else {
             (&[], &[])
         };
-        Ok(
-            ResidencySnapshot::new(layer, ne, eff_cap, slots).with_tinylfu(
-                freqs,
-                eligible,
-                EPLB_HYSTERESIS_RATIO,
-                EPLB_MIN_FREQ_MARGIN,
-            ),
-        )
+        Ok(ResidencySnapshot::new(layer, ne, eff_cap, slots)
+            .with_tinylfu(freqs, eligible, EPLB_HYSTERESIS_RATIO, EPLB_MIN_FREQ_MARGIN)
+            .with_non_streamable(residency.non_promotable_slice(layer as u32)))
     }
 
     #[expect(
@@ -880,13 +887,65 @@ fn select_gpu_cold_flags(
     }
 }
 
+fn build_wave_subchunks(
+    experts: &[WaveExpertPlan],
+    total_m: usize,
+    accumulate_residual: bool,
+    cfg: WavePlanConfig,
+    meta_cur: &mut usize,
+) -> Vec<WaveSubchunkPlan> {
+    let n = experts.len();
+    let (mut cur, mut next_cur, mut cand) = (vec![0; n], vec![0; n], vec![0; n]);
+    let (mut wait_dma, mut tok_lo) = (true, 0usize);
+    let mut subchunks = Vec::new();
+    while tok_lo < total_m {
+        let tok_hi = find_wave_tok_hi(
+            experts,
+            &cur,
+            (
+                tok_lo,
+                total_m,
+                cfg.wave_tok_step,
+                cfg.wave_max_pairs,
+                cfg.wave_max_groups,
+            ),
+            &mut next_cur,
+            &mut cand,
+        );
+        let meta_bank = *meta_cur & 1;
+        *meta_cur += 1;
+        let mut expert_ranges = Vec::with_capacity(n);
+        let mut num_groups = 0usize;
+        for i in 0..n {
+            let (lo, hi) = (cur[i], next_cur[i]);
+            num_groups += (hi - lo).div_ceil(PREFILL_META_GROUP_STRIDE);
+            expert_ranges.push((lo, hi));
+            cur[i] = hi;
+        }
+        subchunks.push(WaveSubchunkPlan {
+            tok_lo,
+            tok_hi,
+            expert_ranges,
+            num_groups,
+            wait_dma,
+            meta_bank,
+            accumulate_residual,
+        });
+        wait_dma = false;
+        tok_lo = tok_hi;
+    }
+    subchunks
+}
+
 /// Partitions cold CSR work items between 2-bank PCIe GPU waves and the CPU sparse tail,
 /// then builds the concrete ping-pong wave and token-subchunk schedule.
+/// Experts flagged `true` in `non_streamable` (e.g. MoNE novices) are always pinned to `cpu_tail`.
 pub(crate) fn plan_pcie_waves(
     cold_items: Vec<ColdCpuWorkItem>,
     total_m: usize,
     prior_init: bool,
     cfg: WavePlanConfig,
+    non_streamable: &[bool],
 ) -> Result<(PcieWaveSchedule, Vec<ColdCpuWorkItem>), EngineError> {
     if cold_items.is_empty()
         || !cfg.can_stream
@@ -897,11 +956,17 @@ pub(crate) fn plan_pcie_waves(
     {
         return Ok((PcieWaveSchedule::default(), cold_items));
     }
+    let (streamable, mut cpu_tail): (Vec<_>, Vec<_>) = cold_items
+        .into_iter()
+        .partition(|it| !non_streamable.get(it.expert_id).copied().unwrap_or(false));
+    if streamable.is_empty() {
+        return Ok((PcieWaveSchedule::default(), cpu_tail));
+    }
     let bank_exp = (cfg.pcie_miss_cap / 2).max(1);
-    let gpu_flags = select_gpu_cold_flags(&cold_items, bank_exp, cfg)?;
+    let gpu_flags = select_gpu_cold_flags(&streamable, bank_exp, cfg)?;
 
-    let (mut gpu_items, mut cpu_tail) = (Vec::new(), Vec::new());
-    for (item, on_gpu) in cold_items.into_iter().zip(gpu_flags) {
+    let mut gpu_items = Vec::new();
+    for (item, on_gpu) in streamable.into_iter().zip(gpu_flags) {
         if on_gpu {
             gpu_items.push(item);
         } else {
@@ -933,47 +998,8 @@ pub(crate) fn plan_pcie_waves(
         if experts.is_empty() {
             break;
         }
-        let n = experts.len();
-        let (mut cur, mut next_cur, mut cand) = (vec![0; n], vec![0; n], vec![0; n]);
-        let accumulate_residual = wi > 0 || prior_init;
-        let (mut wait_dma, mut tok_lo) = (true, 0usize);
-        let mut subchunks = Vec::new();
-        while tok_lo < total_m {
-            let tok_hi = find_wave_tok_hi(
-                &experts,
-                &cur,
-                (
-                    tok_lo,
-                    total_m,
-                    cfg.wave_tok_step,
-                    cfg.wave_max_pairs,
-                    cfg.wave_max_groups,
-                ),
-                &mut next_cur,
-                &mut cand,
-            );
-            let meta_bank = meta_cur & 1;
-            meta_cur += 1;
-            let mut expert_ranges = Vec::with_capacity(n);
-            let mut num_groups = 0usize;
-            for i in 0..n {
-                let (lo, hi) = (cur[i], next_cur[i]);
-                num_groups += (hi - lo).div_ceil(PREFILL_META_GROUP_STRIDE);
-                expert_ranges.push((lo, hi));
-                cur[i] = hi;
-            }
-            subchunks.push(WaveSubchunkPlan {
-                tok_lo,
-                tok_hi,
-                expert_ranges,
-                num_groups,
-                wait_dma,
-                meta_bank,
-                accumulate_residual,
-            });
-            wait_dma = false;
-            tok_lo = tok_hi;
-        }
+        let subchunks =
+            build_wave_subchunks(&experts, total_m, wi > 0 || prior_init, cfg, &mut meta_cur);
         waves.push(PcieWavePlan {
             wave_index: wi,
             bank,
@@ -1206,7 +1232,13 @@ pub(crate) fn plan_moe_step(
             if wave_cfg.ready_gpu_us.is_none() {
                 wave_cfg.ready_gpu_us = Some((hot_groups as f64) * 1.5);
             }
-            plan_pcie_waves(cold_items, routes.m, hot_groups > 0, wave_cfg)?
+            plan_pcie_waves(
+                cold_items,
+                routes.m,
+                hot_groups > 0,
+                wave_cfg,
+                residency_snapshot.non_streamable,
+            )?
         }
     };
     let bcs_swaps = plan_tinylfu_swaps(residency_snapshot, swap_budget);
@@ -1588,6 +1620,74 @@ mod tests {
             (b5.bcs_swaps[2].promote_expert, b5.bcs_swaps[2].evict_expert),
             (5, 2)
         );
+    }
+
+    #[test]
+    fn mone_non_promotable_blocks_hot_slots_eplb_and_pcie_waves() {
+        use super::{plan_pcie_waves, EplbPacing};
+        use crate::policy::hot_order::seed_layer_hot_order;
+        use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
+
+        // 6 experts: pruned novices [0, 2], retained [1, 3, 4, 5], hot_capacity = 2.
+        let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
+            num_layers: 1,
+            num_experts: 6,
+            hot_capacity: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        residency.set_non_promotable(0, &[0, 2]).unwrap();
+        // Give novices the highest router bias; seed_layer_hot_order must still keep them cold.
+        let bias = [100.0f32, 2.0, 90.0, 5.0, 1.0, 4.0];
+        seed_layer_hot_order(&mut residency, 0, 6, 4, &[], Some(&bias), None).unwrap();
+        assert_eq!(residency.slot_of(0, 0).unwrap(), -1);
+        assert_eq!(residency.slot_of(0, 2).unwrap(), -1);
+        assert!(residency.slot_of(0, 3).unwrap() >= 0);
+        assert!(residency.slot_of(0, 5).unwrap() >= 0);
+
+        // Even if novice 0 is routed repeatedly, EPLB must never promote it into VRAM.
+        let mut pacing = EplbPacing::new(1, 6);
+        (0..20).for_each(|_| {
+            residency.record_decode_round(0, &[0, 2], 1, 2).unwrap();
+            pacing.record_decode_step(0);
+        });
+        let mut tracker_swaps = Vec::new();
+        residency.plan_rebalance(0, &mut tracker_swaps).unwrap();
+        assert_eq!(tracker_swaps, []);
+
+        let plan = pacing
+            .plan_step(
+                &residency,
+                None,
+                MoeRoutes::new(1, 2, &[0, 2], &[0.5, 0.5], None),
+                0,
+                (2, true),
+                (true, 2),
+                MoeStepConfig::device_cpu_only(true),
+            )
+            .unwrap();
+        assert_eq!(plan.bcs_swaps, []);
+
+        // PCIe wave planner pins novices (0, 2) to cpu_tail and streams only retained cold (1, 4).
+        let items = [0usize, 1, 2, 4]
+            .into_iter()
+            .map(|expert_id| ColdCpuWorkItem {
+                expert_id,
+                token_indices: (0..12).collect(),
+                route_weights: vec![0.25; 12],
+            })
+            .collect();
+        let (sched, cpu_tail) = plan_pcie_waves(
+            items,
+            12,
+            false,
+            wave_cfg(4, true, 1, 32, 64, 12),
+            residency.non_promotable_slice(0),
+        )
+        .unwrap();
+        assert_eq!(sched.total_gpu_experts(), 2);
+        let cpu_eids: Vec<usize> = cpu_tail.iter().map(|it| it.expert_id).collect();
+        assert_eq!(cpu_eids, vec![0, 2]);
     }
 
     #[test]

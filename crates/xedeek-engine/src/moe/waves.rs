@@ -16,7 +16,7 @@ use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
 use super::cold::{
-    ColdMoeSpec, HostColdLayerSource, HostLayerColdExperts, HotExpertSlices, PreparedColdPrefill,
+    ColdMoeSpec, HostLayerColdExperts, HotExpertSlices, MoneLayerCold, PreparedColdPrefill,
 };
 use super::kernels::{
     dispatch_grouped_moe_pair, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs, PackedMoeIo,
@@ -432,6 +432,7 @@ struct ColdWaveGeom {
 pub(super) fn stage_wave_bytes(
     stage: &mut [u8],
     host: &HostLayerColdExperts,
+    mone: Option<&MoneLayerCold>,
     lens: ExpertByteLens,
     lgs: (&[f32], &[f32]),
     wave: &[WaveExpertPlan],
@@ -444,18 +445,17 @@ pub(super) fn stage_wave_bytes(
     }
     let gu_stride = eb[2] / 4;
     for (i, ge) in wave.iter().enumerate() {
-        let raws = host.view_raw_bytes(ge.expert_id, lens)?;
+        let bank_idx = match mone {
+            Some(m) => m.compact_of(ge.expert_id)?,
+            None => ge.expert_id,
+        };
+        let raws = host.view_raw_bytes(bank_idx, lens)?;
         let gg: &[u8] = if eb[2] > 0 {
-            cast_slice(&lgs.0[gu_stride * ge.expert_id..gu_stride * (ge.expert_id + 1)])
+            cast_slice(&lgs.0[gu_stride * bank_idx..gu_stride * (bank_idx + 1)])
         } else {
             &[]
         };
-        let dg_b = lgs
-            .1
-            .get(ge.expert_id)
-            .copied()
-            .unwrap_or(0.0)
-            .to_le_bytes();
+        let dg_b = lgs.1.get(bank_idx).copied().unwrap_or(0.0).to_le_bytes();
         let dg = if eb[4] > 0 { &dg_b[..] } else { &[] };
         for (p, src) in [raws[0], raws[1], gg, raws[2], dg, raws[3]]
             .into_iter()
@@ -684,7 +684,11 @@ impl ColdWaveOps for LiveWaveOps<'_, '_, '_> {
 
 fn execute_gpu_cold_waves<O: ColdWaveOps>(
     ops: &mut O,
-    (host, lgs): (&HostLayerColdExperts, (&[f32], &[f32])),
+    (host, mone, lgs): (
+        &HostLayerColdExperts,
+        Option<&MoneLayerCold>,
+        (&[f32], &[f32]),
+    ),
     schedule: &PcieWaveSchedule,
     (lens, spec, geom): (ExpertByteLens, ColdMoeSpec, &ColdWaveGeom),
 ) -> Result<(), EngineError> {
@@ -704,6 +708,7 @@ fn execute_gpu_cold_waves<O: ColdWaveOps>(
         let offs = stage_wave_bytes(
             ops.stage_buf_mut(),
             host,
+            mone,
             lens,
             lgs,
             &wave.experts,
@@ -768,7 +773,11 @@ fn run_gpu_cold_waves(
     env: &mut ColdWaveEnv<'_, '_>,
     d_meta: Result<&mut DeviceBuffer, DevSlice>,
     lbl_meta: Option<&mut [PinnedHostBuffer; 2]>,
-    (host, lgs): (&HostLayerColdExperts, (&[f32], &[f32])),
+    (host, mone, lgs): (
+        &HostLayerColdExperts,
+        Option<&MoneLayerCold>,
+        (&[f32], &[f32]),
+    ),
     schedule: &PcieWaveSchedule,
     (bank_exp, geom, x_buf, hot_buf): (
         usize,
@@ -794,7 +803,7 @@ fn run_gpu_cold_waves(
         bank_exp,
         hot_buf,
     };
-    execute_gpu_cold_waves(&mut ops, (host, lgs), schedule, (lens, spec, geom))
+    execute_gpu_cold_waves(&mut ops, (host, mone, lgs), schedule, (lens, spec, geom))
 }
 
 fn build_lbl_wave_geom(
@@ -891,8 +900,8 @@ pub(crate) fn run_cold_waves(
     let Some(owned) = owned else {
         return Ok((false, false));
     };
-    let (host, lgs, spec) = (owned.host(), owned.nvfp4_scales(), env.spec);
-    let source = HostColdLayerSource::new(host, env.lens, lgs.0, lgs.1);
+    let (host, mone, lgs, spec) = (owned.host(), owned.mone(), owned.nvfp4_scales(), env.spec);
+    let source = owned.source(env.lens);
     let cpu_g = PreparedColdPrefill::build(
         &source,
         spec,
@@ -924,7 +933,7 @@ pub(crate) fn run_cold_waves(
             env,
             d_meta,
             lbl_meta,
-            (host, lgs),
+            (host, mone, lgs),
             schedule,
             (bank_exp, &geom, x_buf, hot_buf),
         );
@@ -1095,7 +1104,13 @@ pub(crate) fn lbl_phase_b(
         )
         .collect();
     let wave_cfg = lbl_wave_plan_config(env, win_m, cap, any_hot);
-    let (schedule, cpu_tail) = plan_pcie_waves(window_items, win_m, any_hot, wave_cfg)?;
+    let (schedule, cpu_tail) = plan_pcie_waves(
+        window_items,
+        win_m,
+        any_hot,
+        wave_cfg,
+        residency.non_promotable_slice(layer as u32),
+    )?;
     let mode = ColdWaveMode::Lbl {
         lbl_ws,
         win_m,
@@ -1670,6 +1685,7 @@ mod tests {
                 wave_max_groups,
                 wave_tok_step: m,
             },
+            &[],
         )
         .unwrap();
         let mut ops = MockMxfp4WaveOps::open(
@@ -1683,7 +1699,7 @@ mod tests {
         if !schedule.is_empty() {
             execute_gpu_cold_waves(
                 &mut ops,
-                (&host, (&[], &[])),
+                (&host, None, (&[], &[])),
                 &schedule,
                 (lens, spec, &geom),
             )
@@ -1759,6 +1775,7 @@ mod tests {
                 wave_max_groups,
                 wave_tok_step: m,
             },
+            &[],
         )
         .unwrap();
         let mut ops = MockMxfp4WaveOps::open(
@@ -1771,7 +1788,7 @@ mod tests {
         let geom = ops.geom(m, false);
         execute_gpu_cold_waves(
             &mut ops,
-            (&host, (&[], &[])),
+            (&host, None, (&[], &[])),
             &schedule,
             (lens, spec, &geom),
         )
@@ -1779,7 +1796,7 @@ mod tests {
         let second_start = ops.trace.len();
         execute_gpu_cold_waves(
             &mut ops,
-            (&host, (&[], &[])),
+            (&host, None, (&[], &[])),
             &schedule,
             (lens, spec, &geom),
         )
@@ -1940,6 +1957,7 @@ mod tests {
                 wave_max_groups: 16,
                 wave_tok_step: 16,
             },
+            &[],
         )
         .unwrap();
         assert!(no_stream_sched.is_empty());

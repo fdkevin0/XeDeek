@@ -821,6 +821,7 @@ mod tests {
             layer_dhc,
             layer_mlp_dhc,
             final_dhc: Some(final_q8),
+            mone_retained: None,
             total_safetensors_bytes: 0,
             draft_reserve_bytes: 0,
             fingerprint: String::new(),

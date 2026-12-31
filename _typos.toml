@@ -26,6 +26,8 @@ aks = "aks"
 ratatui = "ratatui"
 # Intel Mesa GenXML `XY_BLOCK_COPY_BLT` Level-of-Detail (`LOD`) fields.
 lod = "lod"
+# MoNE (Mixture of Novices and Experts) sparse MoE retained-expert mapping.
+mone = "mone"
 
 [type.cpp.extend-words]
 # ESIMD C++ comments and constants refer to `sycl::half` elements as "halfs" (kScaleHalfs, 32 halfs).

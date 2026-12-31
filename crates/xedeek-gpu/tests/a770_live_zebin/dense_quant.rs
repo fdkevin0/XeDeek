@@ -4,7 +4,9 @@
 
 use half::f16;
 use xedeek_core::quant::f32_to_f16_bits;
-use xedeek_core::quant::mxfp8::{pack_mxfp8_g32_from_raw, ref_gemm_mxfp8_g32};
+use xedeek_core::quant::mxfp8::{
+    pack_fp8_e4m3_from_raw, pack_mxfp8_g32_from_raw, ref_gemm_fp8_e4m3, ref_gemm_mxfp8_g32,
+};
 use xedeek_core::quant::q5_k::{pack_q5_k_from_gguf_rows, ref_gemm_q5_k};
 use xedeek_core::quant::q6_k::{pack_q6_k_from_gguf_rows, ref_gemm_q6_k};
 use xedeek_gpu::{DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, DenseQuantLinearArgs};
@@ -66,9 +68,33 @@ fn make_q5_k_weights(n: usize, k: usize, seed: usize) -> (Vec<u32>, Vec<u8>) {
     pack_q5_k_from_gguf_rows(&raw, n, k).unwrap()
 }
 
+fn make_fp8_e4m3_weights(n: usize, k: usize, seed: usize) -> (Vec<u32>, Vec<u8>) {
+    let mut raw_w: Vec<u8> = (0..(n * k))
+        .map(|i| {
+            let mag = (((i.wrapping_mul(37) + seed * 13 + 5) % 112) as u8) & 0x7F;
+            let sign = (((i.wrapping_mul(7) + seed) & 1) as u8) << 7;
+            sign | mag
+        })
+        .collect();
+    let edge_bytes: [u8; 18] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86,
+        0x87, 0x7F, 0xFF,
+    ];
+    for (dst, &src) in raw_w.iter_mut().zip(edge_bytes.iter()) {
+        *dst = src;
+    }
+    let scales: Vec<f32> = (0..n)
+        .map(|r| 0.00125 * (1.0 + ((r.wrapping_mul(5) + seed) % 9) as f32 * 0.25))
+        .collect();
+    let (qw, sc) = pack_fp8_e4m3_from_raw(&raw_w, &scales, n, k).unwrap();
+    let sc_bytes = sc.into_iter().flat_map(f32::to_le_bytes).collect();
+    (qw, sc_bytes)
+}
+
 fn make_weights(fmt: DenseQuantFormat, n: usize, k: usize, seed: usize) -> (Vec<u32>, Vec<u8>) {
     match fmt {
         DenseQuantFormat::Mxfp8G32 => make_mxfp8_weights(n, k, seed),
+        DenseQuantFormat::Fp8E4M3 => make_fp8_e4m3_weights(n, k, seed),
         DenseQuantFormat::Q6K => make_q6_k_weights(n, k, seed),
         DenseQuantFormat::Q5K => make_q5_k_weights(n, k, seed),
     }
@@ -85,6 +111,16 @@ fn ref_gemm(
 ) -> Vec<f32> {
     match fmt {
         DenseQuantFormat::Mxfp8G32 => ref_gemm_mxfp8_g32(xb, qw, sc, m, n, k).unwrap(),
+        DenseQuantFormat::Fp8E4M3 => {
+            let sc_f32: Vec<f32> = sc
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect();
+            ref_gemm_fp8_e4m3(xb, qw, &sc_f32, m, n, k).unwrap()
+        }
         DenseQuantFormat::Q6K => ref_gemm_q6_k(xb, qw, sc, m, n, k).unwrap(),
         DenseQuantFormat::Q5K => ref_gemm_q5_k(xb, qw, sc, m, n, k).unwrap(),
     }
@@ -219,6 +255,12 @@ fn run_dense_quant_suite(fmt: DenseQuantFormat, k_small: usize, k_large: usize) 
 #[ignore = "requires an A770 and compiled DenseQuant kernel pack"]
 fn mxfp8_g32_dense_and_lm_head_live_parity() {
     run_dense_quant_suite(DenseQuantFormat::Mxfp8G32, 64, 512);
+}
+
+#[test]
+#[ignore = "requires an A770 and compiled DenseQuant kernel pack"]
+fn fp8_e4m3_dense_and_lm_head_live_parity() {
+    run_dense_quant_suite(DenseQuantFormat::Fp8E4M3, 64, 512);
 }
 
 #[test]

@@ -4,6 +4,8 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use xedeek_core::quant::mxfp8::Mxfp8G32Spec;
+use xedeek_core::quant::nvfp4::fp8_e4m3fn_lut;
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_core::ScaleKind;
 use xedeek_sys::{InferenceActiveGuard, SpinPool, SyncMutPtr};
@@ -28,6 +30,8 @@ pub trait QuantStorage {
     type U16: AsRef<[u16]> + Clone + fmt::Debug;
     /// 8-bit (`u8`) group scale storage (`Vec<u8>` or `&[u8]`).
     type U8: AsRef<[u8]> + Clone + fmt::Debug;
+    /// FP32 (`f32`) per-channel scale storage (`Vec<f32>` or `&[f32]`).
+    type F32: AsRef<[f32]> + Clone + fmt::Debug;
 }
 
 /// Owned host-RAM `Vec`-backed storage marker.
@@ -37,6 +41,7 @@ impl QuantStorage for Owned {
     type U32 = Vec<u32>;
     type U16 = Vec<u16>;
     type U8 = Vec<u8>;
+    type F32 = Vec<f32>;
 }
 
 /// Zero-copy borrowed slice storage marker.
@@ -46,15 +51,18 @@ impl<'a> QuantStorage for Borrowed<'a> {
     type U32 = &'a [u32];
     type U16 = &'a [u16];
     type U8 = &'a [u8];
+    type F32 = &'a [f32];
 }
 
-/// Group-scale buffer typed by storage family (`F16` vs `U8`).
+/// Group or per-channel scale buffer typed by storage family (`F16`, `U8`, or `F32`).
 #[derive(Debug, Clone)]
 pub enum QuantScales<S: QuantStorage> {
     /// FP16 (`u16`) group scales (`W4A16_G128`, `W4A16_G32_ASYM`, `W3A16_G64`, `Q8_0_G128`).
     F16(S::U16),
     /// 8-bit (`u8`) group scales (`MXFP4_G32`, `NVFP4_G16`).
     U8(S::U8),
+    /// FP32 (`f32`) per-channel scales (`FP8_E4M3`).
+    F32(S::F32),
 }
 impl Copy for QuantScales<Borrowed<'_>> {}
 
@@ -65,6 +73,7 @@ impl<S: QuantStorage> QuantScales<S> {
         match self {
             Self::F16(sc) => QuantScales::F16(sc.as_ref()),
             Self::U8(sc) => QuantScales::U8(sc.as_ref()),
+            Self::F32(sc) => QuantScales::F32(sc.as_ref()),
         }
     }
     /// Total scale payload size in bytes.
@@ -73,6 +82,7 @@ impl<S: QuantStorage> QuantScales<S> {
         match self {
             Self::F16(sc) => core::mem::size_of_val(sc.as_ref()),
             Self::U8(sc) => sc.as_ref().len(),
+            Self::F32(sc) => core::mem::size_of_val(sc.as_ref()),
         }
     }
 }
@@ -174,6 +184,9 @@ impl<S: QuantStorage> QuantMatrix<S> {
             }
             (ScaleKind::U8, QuantScales::U8(s)) => {
                 check("scales", spec.scale_u8_count(n, k), s.as_ref().len())
+            }
+            (ScaleKind::F32PerChannel, QuantScales::F32(s)) => {
+                check("scales", spec.scale_f32_count(n, k), s.as_ref().len())
             }
             _ => Err(CpuMoeError::InvalidArgument(
                 "scale buffer type mismatches quantization format",
@@ -408,6 +421,67 @@ fn eval_fp4_linear_f32<K: TileDotKernel>(
     });
 }
 
+fn eval_fp8_e4m3_linear_f32(
+    pool: &mut SpinPool,
+    sc: &mut ScratchBuffers,
+    (qw, scales): (&[u32], &[f32]),
+    x_f16: &[u16],
+    (m, n, k): (usize, usize, usize),
+    y_out: &mut [f32],
+) {
+    ensure_zeroed(&mut sc.x_f32, m * k);
+    for (dst, &bits) in sc.x_f32[..m * k].iter_mut().zip(&x_f16[..m * k]) {
+        *dst = f16_bits_to_f32(bits);
+    }
+    let x_f32 = &sc.x_f32[..m * k];
+    let lut = fp8_e4m3fn_lut();
+    let (num_kg, tiles) = (k / Mxfp8G32Spec::GROUP_SIZE, n / Mxfp8G32Spec::TILE_N);
+    let tile_u32 = num_kg * Mxfp8G32Spec::U32_PER_TILE_GROUP;
+    let y_ptr = SyncMutPtr::new(y_out.as_mut_ptr());
+    pool.run(|tid, nt| {
+        let (tb, te) = ((tiles * tid) / nt, (tiles * (tid + 1)) / nt);
+        for tile in tb..te {
+            let w_tile = &qw[tile * tile_u32..(tile + 1) * tile_u32];
+            let s_tile = &scales[tile * 16..(tile + 1) * 16];
+            for row in 0..m {
+                let xr = &x_f32[row * k..(row + 1) * k];
+                let mut acc = [0.0f32; 16];
+                for kg in 0..num_kg {
+                    let kg_w = &w_tile[kg * Mxfp8G32Spec::U32_PER_TILE_GROUP..];
+                    let kg_x = &xr[kg * Mxfp8G32Spec::GROUP_SIZE..];
+                    for sub in 0..Mxfp8G32Spec::SUBS_PER_GROUP {
+                        let sub_w = &kg_w[sub * 16..(sub + 1) * 16];
+                        let (x0, x1, x2, x3) = (
+                            kg_x[sub * 4],
+                            kg_x[sub * 4 + 1],
+                            kg_x[sub * 4 + 2],
+                            kg_x[sub * 4 + 3],
+                        );
+                        for lane in 0..16 {
+                            let b = sub_w[lane].to_le_bytes();
+                            acc[lane] += lut[usize::from(b[0])] * x0
+                                + lut[usize::from(b[1])] * x1
+                                + lut[usize::from(b[2])] * x2
+                                + lut[usize::from(b[3])] * x3;
+                        }
+                    }
+                }
+                for lane in 0..16 {
+                    acc[lane] *= s_tile[lane];
+                }
+                // SAFETY: `tile` owns strictly disjoint 16-float column slices per worker `tid`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        acc.as_ptr(),
+                        y_ptr.ptr().add(row * n + tile * 16),
+                        16,
+                    );
+                }
+            }
+        }
+    });
+}
+
 /// Executes a single-matrix quantized Dense linear projection `Y_f32[m, n] = X_f16[m, k] * W^T`.
 pub(crate) fn eval_dense_linear_f32_core(
     pool: &mut SpinPool,
@@ -442,6 +516,9 @@ pub(crate) fn eval_dense_linear_f32_core(
                 dims,
                 y,
             );
+        }
+        (MoeWeightFormat::Fp8E4M3, QuantScales::F32(s)) => {
+            eval_fp8_e4m3_linear_f32(pool, sc, (w.qweight, s), x, dims, y);
         }
         _ => unreachable!("QuantMatrix::validate ensures scale kind matches format"),
     }
@@ -580,7 +657,7 @@ pub(crate) fn eval_dense_gate_up_swiglu_f32_core(
         QuantScales::F16(s) => {
             eval_u16_gate_up_swiglu_f32(pool, sc, isa, (w.fmt, w.qweight, s), x_f16, args, y_out);
         }
-        QuantScales::U8(_) => {
+        QuantScales::U8(_) | QuantScales::F32(_) => {
             let mut gu = vec![0.0f32; m * 2 * inter];
             eval_dense_linear_f32_core(
                 pool,

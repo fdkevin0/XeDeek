@@ -89,6 +89,7 @@ fn quantize_matrix(fmt: MoeWeightFormat, w: &[f32], n: usize, k: usize) -> (Vec<
         MoeWeightFormat::Q8G128 => quantize_pack_q8_g128(w, n, k).unwrap(),
         MoeWeightFormat::Mxfp4G32
         | MoeWeightFormat::Nvfp4G16
+        | MoeWeightFormat::Fp8E4M3
         | MoeWeightFormat::Iq4Xs
         | MoeWeightFormat::Q3K
         | MoeWeightFormat::Iq3Xxs
@@ -145,6 +146,7 @@ fn ref_linear_m1(
         MoeWeightFormat::Q8G128 => ref_gemm_q8_g128(x, qw, sc, 1, n, k).unwrap(),
         MoeWeightFormat::Mxfp4G32
         | MoeWeightFormat::Nvfp4G16
+        | MoeWeightFormat::Fp8E4M3
         | MoeWeightFormat::Iq4Xs
         | MoeWeightFormat::Q3K
         | MoeWeightFormat::Iq3Xxs

@@ -213,6 +213,7 @@ struct LayerState {
     slot_hits_since_promo: Vec<u32>,
     slot_was_promoted: Vec<u8>,
     expert_in_flight: Vec<u8>,
+    non_promotable: Vec<bool>,
     total_expert_hits: Vec<u32>,
     lifetime_expert_hits: Vec<u64>,
     prefill_window_hits: Vec<u16>,
@@ -246,6 +247,7 @@ impl LayerState {
             slot_hits_since_promo: vec![0; cap],
             slot_was_promoted: vec![0; cap],
             expert_in_flight: vec![0; num_experts],
+            non_promotable: vec![false; num_experts],
             total_expert_hits: vec![0; num_experts],
             lifetime_expert_hits: vec![0; num_experts],
             prefill_window_hits: vec![0; num_experts],
@@ -375,7 +377,10 @@ fn for_each_candidate(
         }
     );
     for e in 0..(cfg.num_experts as usize) {
-        if (check_cd && st.step_count < st.cooldown_until[e]) || st.expert_in_flight[e] != 0 {
+        if (check_cd && st.step_count < st.cooldown_until[e])
+            || st.expert_in_flight[e] != 0
+            || st.non_promotable[e]
+        {
             continue;
         }
         let slot = st.slot_table[e];
@@ -599,6 +604,43 @@ impl ExpertResidencyTracker {
         self.cfg.num_experts
     }
 
+    /// Marks `expert_ids` in `layer_idx` as permanently non-promotable (e.g. MoNE pruned novices).
+    pub fn set_non_promotable(
+        &mut self,
+        layer_idx: u32,
+        expert_ids: &[u32],
+    ) -> Result<(), PolicyError> {
+        let num_experts = self.cfg.num_experts;
+        let st = self.layer_mut(layer_idx)?;
+        st.non_promotable.fill(false);
+        for &e in expert_ids {
+            if e >= num_experts {
+                return Err(PolicyError::OutOfRange("expert_id out of range"));
+            }
+            st.non_promotable[e as usize] = true;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `expert_id` in `layer_idx` is permanently non-promotable.
+    #[must_use]
+    pub fn is_non_promotable(&self, layer_idx: u32, expert_id: usize) -> bool {
+        self.layers
+            .get(layer_idx as usize)
+            .and_then(|st| st.non_promotable.get(expert_id))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Returns the per-expert non-promotable mask for `layer_idx` (empty if no experts are masked).
+    #[must_use]
+    pub fn non_promotable_slice(&self, layer_idx: u32) -> &[bool] {
+        self.layers
+            .get(layer_idx as usize)
+            .filter(|st| st.non_promotable.iter().any(|&v| v))
+            .map_or(&[], |st| st.non_promotable.as_slice())
+    }
+
     /// Seeds initial VRAM slot mapping from `hot_order` with gentle `[9..16]` empirical priors.
     pub fn init_hot_order(&mut self, layer_idx: u32, hot_order: &[u32]) -> Result<(), PolicyError> {
         self.init_hot_order_inner(layer_idx, hot_order, true)
@@ -629,9 +671,9 @@ impl ExpertResidencyTracker {
         }
         let mut seen = [false; MAX_EXPERTS];
         for &e in &hot_order[..cap] {
-            if e >= num_experts || seen[e as usize] {
+            if e >= num_experts || seen[e as usize] || st.non_promotable[e as usize] {
                 return Err(PolicyError::InvalidArgument(
-                    "invalid or duplicate expert ID in hot_order",
+                    "invalid, duplicate, or non-promotable expert ID in hot_order",
                 ));
             }
             seen[e as usize] = true;
@@ -889,6 +931,7 @@ impl ExpertResidencyTracker {
             || st.slot_table[pe] != -1
             || st.slot_in_flight[slot] != 0
             || st.expert_in_flight[pe] != 0
+            || st.non_promotable[pe]
         {
             return Err(PolicyError::InvalidState(
                 "stale or conflicting SwapDecision",

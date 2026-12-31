@@ -1858,7 +1858,8 @@ impl MoeExecutor {
         let sr = &self.h_slot_table[s.layer * num_e..(s.layer + 1) * num_e];
         let plan = plan_moe_step(
             MoeRoutes::new(s.m, tk, ids, wts, Some(keff)),
-            ResidencySnapshot::new(s.layer, num_e, lcap, sr),
+            ResidencySnapshot::new(s.layer, num_e, lcap, sr)
+                .with_non_streamable(self.residency.non_promotable_slice(s.layer as u32)),
             0,
             MoeStepConfig::prefill(Some(wave_cfg)),
         )?;

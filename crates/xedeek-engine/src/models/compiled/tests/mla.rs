@@ -672,6 +672,7 @@ fn verify_dense_quant_sink_roundtrip(q: WeightQuant, expected_sub: &str) {
 #[test]
 fn dense_quant_and_f16_bias_dispatch_pass_strict_sink() {
     verify_dense_quant_sink_roundtrip(WeightQuant::Mxfp8G32, "MxFp8G32Policy");
+    verify_dense_quant_sink_roundtrip(WeightQuant::Fp8E4M3, "MxFp8G32Policy");
     verify_dense_quant_sink_roundtrip(WeightQuant::Q6K, "Q6KPolicy");
     verify_dense_quant_sink_roundtrip(WeightQuant::Q5K, "Q5KPolicy");
     verify_dense_quant_sink_roundtrip(WeightQuant::F16, "launch_dense_f16");

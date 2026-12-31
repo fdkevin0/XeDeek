@@ -27,9 +27,10 @@ use self::manifest::{
     raw_rope_theta, raw_rope_yarn, raw_text, raw_top_k, read_config_json, req_u32,
     sum_safetensors_bytes, BoolOrU32, EosTokenId, RawHfConfig,
 };
+use crate::mone::load_mone_retained_map;
 use crate::prequant::{
-    detect_prequant_format, infer_prequant_moe_mode, loader_has_mxfp8, loader_has_nvfp4,
-    loader_has_prequant, MoeQuantMode, PreQuantFormat,
+    detect_prequant_format, infer_prequant_moe_mode, loader_has_fp8_per_channel, loader_has_mxfp8,
+    loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PreQuantFormat,
 };
 use crate::quant_ext::align_up_u64;
 use crate::safetensors::SafetensorsLoader;
@@ -190,6 +191,7 @@ pub fn inspect_gguf(
         layer_dhc: extras.layer_dhc,
         layer_mlp_dhc: extras.layer_mlp_dhc,
         final_dhc: extras.final_dhc,
+        mone_retained: None,
         total_safetensors_bytes: gguf.total_bytes(),
         draft_reserve_bytes,
         fingerprint,
@@ -322,6 +324,13 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         _ => 0,
     };
 
+    let mone_retained = load_mone_retained_map(
+        hf_dir,
+        &parsed.layer_prefix,
+        parsed.config.num_hidden_layers as usize,
+        parsed.config.moe.num_experts as usize,
+    )?;
+
     Ok(HfDirManifest {
         model_dir: hf_dir.to_path_buf(),
         config: parsed.config,
@@ -343,6 +352,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         layer_dhc: parsed.layer_dhc,
         layer_mlp_dhc: parsed.layer_mlp_dhc,
         final_dhc: parsed.final_dhc,
+        mone_retained,
         total_safetensors_bytes,
         draft_reserve_bytes,
         fingerprint,
@@ -552,6 +562,8 @@ fn probe_lm_head_dtype(
         TensorDType::W4A16G128
     } else if loader_has_mxfp8(loader, "lm_head") {
         TensorDType::Mxfp8G32
+    } else if loader_has_fp8_per_channel(loader, "lm_head") {
+        TensorDType::Fp8E4M3
     } else {
         fallback
     }

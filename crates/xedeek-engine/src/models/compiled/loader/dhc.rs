@@ -14,9 +14,10 @@ use xedeek_gpu::{
     PinnedHostBuffer,
 };
 use xedeek_model_io::{
-    concat_packed_linears, load_deinterleaved_q_gate, load_linear, loader_has_mxfp8,
-    loader_has_nvfp4, loader_has_prequant, probe_linear_dtype, require_packed_experts,
-    CheckpointSource, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
+    concat_packed_linears, load_deinterleaved_q_gate, load_linear, loader_has_fp8_per_channel,
+    loader_has_mxfp8, loader_has_nvfp4, loader_has_prequant, probe_linear_dtype,
+    require_packed_experts_with_mone, CheckpointSource, HfDirManifest, HfDynamicHcMeta,
+    SafetensorsLoader,
 };
 use xedeek_sys::{fs_available_bytes, host_mem_available_bytes};
 
@@ -537,14 +538,35 @@ pub(crate) fn format_dhc_weight_precision(
                 &format!("{}0.linear_attn.in_proj_qkv", man.layer_prefix),
             )
     });
+    let has_fp8 = src.as_safetensors().is_some_and(|loader| {
+        loader_has_fp8_per_channel(loader, lm_prefix)
+            || loader_has_fp8_per_channel(
+                loader,
+                &format!("{}0.mlp.shared_expert.gate_proj", man.layer_prefix),
+            )
+            || loader_has_fp8_per_channel(
+                loader,
+                &format!("{}0.linear_attn.in_proj_qkv", man.layer_prefix),
+            )
+            || loader_has_fp8_per_channel(
+                loader,
+                &format!("{}0.self_attn.o_proj", man.layer_prefix),
+            )
+    });
     let tag = match (man.gu_dtype, man.dn_dtype) {
         (TensorDType::W3A16G64, TensorDType::W4A16G128) => "W3A16/W4A16",
         (TensorDType::W3A16G64, TensorDType::W3A16G64) => "W3A16_G64",
         (TensorDType::Nvfp4G16, _) if has_mxfp8 => "NVFP4_G16+MXFP8",
+        (TensorDType::Nvfp4G16, _) if has_fp8 => "NVFP4_G16+FP8",
         (TensorDType::Nvfp4G16, _) => "NVFP4_G16",
         _ => "W4A16_G128",
     };
-    format!("native ({tag})")
+    let mone_suffix = if man.mone_retained.is_some() {
+        "+MoNE"
+    } else {
+        ""
+    };
+    format!("native ({tag}{mone_suffix})")
 }
 
 pub(crate) fn prepare_native_manifest(
@@ -563,10 +585,19 @@ pub(crate) fn prepare_native_manifest(
         man.config.num_hidden_layers as usize,
         man.config.moe.num_experts as usize,
     );
-    require_packed_experts(loader, &man.layer_prefix, nl, num_e)?;
+    require_packed_experts_with_mone(
+        loader,
+        &man.layer_prefix,
+        0,
+        nl,
+        num_e,
+        man.mone_retained.as_ref(),
+    )?;
     if man.lm_head_dtype == TensorDType::Q8_0 {
         man.lm_head_dtype = if loader_has_mxfp8(loader, "lm_head") {
             TensorDType::Mxfp8G32
+        } else if loader_has_fp8_per_channel(loader, "lm_head") {
+            TensorDType::Fp8E4M3
         } else {
             TensorDType::F16
         };
@@ -650,9 +681,16 @@ pub(super) fn load_dhc_parts(
         lc.opts.vram_cap_bytes,
         lc.opts.vram_extra_reserve_bytes,
     );
+    let mone = man.mone_retained.as_ref();
+    let retained_cnt = |l: usize| -> usize {
+        mone.and_then(|m| m.layer(l))
+            .map_or(num_e, xedeek_model_io::MoneLayerMap::retained_count)
+    };
+    let max_retained = (0..nl).map(retained_cnt).max().unwrap_or(num_e);
+    let total_retained: usize = (0..nl).map(retained_cnt).sum();
     let num_qsa = nl - (0..nl).filter(|&l| cfg.is_gdn_layer(l as u32)).count();
     let hot_cap = if let Some(c) = lc.opts.hot_experts_per_layer {
-        c.min(num_e)
+        c.min(max_retained)
     } else {
         let bp = args!(VramBudgetParams; max_ctx: lc.max_ctx, lm_head_quant: lm_q,
             gu_dtype: man.gu_dtype, dn_dtype: man.dn_dtype, has_dynamic_hc: dhc_sum.has_dynamic_hc,
@@ -672,6 +710,7 @@ pub(super) fn load_dhc_parts(
             (!man.layer_moe_quants.is_empty()).then_some((lens, per_slot_sum)),
         )?
         .recommended_hot_cap
+        .min(max_retained)
     };
     let hot_order_path = lc
         .opts
@@ -682,8 +721,16 @@ pub(super) fn load_dhc_parts(
         .as_deref()
         .and_then(|p| try_load_persisted_hot_order(p, nl, num_e));
     let persisted_counts = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref());
-    let layer_hot_caps =
-        plan_nonuniform_hot_caps(cfg, hot_cap, lc.opts.nonuniform_slots, persisted_counts)?;
+    let mut layer_hot_caps = if mone.is_some() && hot_cap.saturating_mul(nl) >= total_retained {
+        (0..nl).map(|l| retained_cnt(l) as u32).collect()
+    } else {
+        plan_nonuniform_hot_caps(cfg, hot_cap, lc.opts.nonuniform_slots, persisted_counts)?
+    };
+    if mone.is_some() {
+        for (l, cap) in layer_hot_caps.iter_mut().enumerate() {
+            *cap = (*cap).min(retained_cnt(l) as u32);
+        }
+    }
     let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
         num_layers: nl as u32,
         num_experts: cfg.moe.num_experts,
@@ -704,7 +751,9 @@ pub(super) fn load_dhc_parts(
         .cold_expert_spill_dir
         .clone()
         .unwrap_or_else(std::env::temp_dir);
-    let tot_cold = (num_e as u64).saturating_mul(per_slot_sum as u64);
+    let tot_cold: u64 = (0..nl)
+        .map(|l| (retained_cnt(l) as u64).saturating_mul(layer_lens[l].total_bytes() as u64))
+        .sum();
     let (ple_b, ple_dim, ple_rows) = man.ple_meta.as_ref().map_or((0, 0, 0), |pm| {
         (
             pm.shards
@@ -721,7 +770,8 @@ pub(super) fn load_dhc_parts(
         cold_backing_override: lc.opts.cold_expert_backing));
     let cold_spill =
         (host_plan.cold_backing == ColdExpertBacking::TmpFileMmap).then_some(spill_dir.as_path());
-    let indirect = man.has_embedded_mtp
+    let indirect = mone.is_none()
+        && man.has_embedded_mtp
         && gu_q == ExpertQuant::W3A16G64
         && dn_q == ExpertQuant::W4A16G128
         && cold_spill.is_none()
@@ -844,10 +894,23 @@ pub(super) fn load_dhc_parts(
                         p.f32_and_keep_if(has_rb, "mlp.gate.e_score_correction_bias", num_e)?;
                     Ok((ahc, mhc, tm, sh, rw, rb, rw_b, rb_v))
                 })?;
+                let mone_layer = mone.and_then(|m| m.layer(l));
+                let novices = if p.is_upload() {
+                    mone_layer
+                        .map(|ml| {
+                            lc.src
+                                .load_mone_novices_f32(&man.layer_prefix, l, ml.pruned_count(), h)
+                        })
+                        .transpose()?
+                        .flatten()
+                } else {
+                    None
+                };
                 let spec = RoutedExpertPassSpec {
                     spill_dir: cold_spill,
                     indirect_ctx: indirect.then_some(lc.ctx),
                     retain_cold_when_full: true,
+                    mone: mone_layer.map(|ml| (ml, novices.as_deref())),
                     ..RoutedExpertPassSpec::new(
                         num_e,
                         h,
@@ -860,7 +923,7 @@ pub(super) fn load_dhc_parts(
                 router_w_f16: &rw_b, router_bias: rb_v.as_deref(), persisted: persisted.as_ref(), identity_if_full: false);
                 let (hot, bank) =
                     load_routed_experts_pass(p, &spec, seed, Some(&mut slots), || {
-                        Ok(lc.src.load_moe_experts_layer(
+                        Ok(lc.src.load_moe_experts_layer_with_mone(
                             &man.layer_prefix,
                             l,
                             num_e,
@@ -868,6 +931,7 @@ pub(super) fn load_dhc_parts(
                             h,
                             man.moe_quant,
                             man.fp8_block_size,
+                            mone_layer,
                         )?)
                     })?;
                 banks.extend(bank);
@@ -902,7 +966,12 @@ pub(super) fn load_dhc_parts(
     if prefill_plan == PrefillPlan::PageTail && batch_scratch.is_none() {
         batch_scratch = Some(BatchDecodeScratch::alloc(lc.ctx, GPU_VERIFY_TOPK * 4)?);
     }
-    let pcie_miss_cap = if indirect || layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
+    let pcie_miss_cap = if indirect
+        || layer_hot_caps
+            .iter()
+            .enumerate()
+            .all(|(l, &c)| (c as usize) >= retained_cnt(l))
+    {
         0
     } else {
         lc.opts.pcie_miss_cap

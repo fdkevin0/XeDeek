@@ -29,6 +29,7 @@ const fn is_supported_lm_head_dtype(dtype: TensorDType) -> bool {
             | TensorDType::Q8_0
             | TensorDType::Nvfp4G16
             | TensorDType::Mxfp8G32
+            | TensorDType::Fp8E4M3
             | TensorDType::Q6K
             | TensorDType::Q5K
             | TensorDType::Iq4Xs
@@ -259,6 +260,7 @@ impl LmHeadDevice {
             TensorDType::F16
             | TensorDType::Q8_0
             | TensorDType::Mxfp8G32
+            | TensorDType::Fp8E4M3
             | TensorDType::Q6K
             | TensorDType::Q5K
             | TensorDType::Iq4Xs
@@ -666,6 +668,7 @@ const fn is_f32_logits_quant(quant: WeightQuant) -> bool {
         WeightQuant::F16
             | WeightQuant::Q8G128
             | WeightQuant::Mxfp8G32
+            | WeightQuant::Fp8E4M3
             | WeightQuant::Q6K
             | WeightQuant::Q5K
             | WeightQuant::Iq4Xs

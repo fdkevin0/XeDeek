@@ -982,7 +982,7 @@ impl CompiledLayerWeights {
         qs.iter().any(|q| {
             matches!(
                 q,
-                WeightQuant::Mxfp8G32 | WeightQuant::Q6K | WeightQuant::Q5K
+                WeightQuant::Mxfp8G32 | WeightQuant::Fp8E4M3 | WeightQuant::Q6K | WeightQuant::Q5K
             )
         })
     }
