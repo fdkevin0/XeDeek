@@ -17,7 +17,7 @@ use crate::telemetry::op_profiler::{
 use crate::EngineError;
 
 use super::super::{
-    args, ws_slot, CompiledDispatchCtx, CompiledLayerWeights, ExecBatch, TokenMixerWeights, WsSlot,
+    args, ws_slot, CompiledDispatchCtx, CompiledLayerWeights, TokenMixerWeights, WsSlot,
     MAX_COMPILED_BATCH_SIZE,
 };
 use super::dhc::{dhc_mixer_fuses_hc, dispatch_linear_or_hc_inject};
@@ -119,22 +119,9 @@ pub(crate) fn dispatch_gdn_recurrent<S: ComputeSink + ?Sized>(
         .gdn_planes
         .ok_or_else(|| EngineError::Runtime("missing GDN StateArena planes".into()))?;
     let (conv_b, rec_b) = gdn_layer_state_bytes(ctx.cfg);
-    let (s_slot, s_pos);
-    let (slots, ps, step_m) = match ctx.batch {
-        ExecBatch::Single {
-            slot, m, pos_start, ..
-        } => {
-            (s_slot, s_pos) = ([slot], [pos_start]);
-            (&s_slot[..], &s_pos[..], m as i32)
-        }
-        ExecBatch::Multi { slots, positions } => (slots, positions, 1),
-    };
-    if slots.len() > MAX_COMPILED_BATCH_SIZE {
-        return Err(EngineError::Runtime(format!(
-            "GDN batch {} > {MAX_COMPILED_BATCH_SIZE}",
-            slots.len()
-        )));
-    }
+    let (mut s_slot, mut s_pos) = ([0usize], [0usize]);
+    let (slots, ps, step_m) =
+        super::resolve_recurrent_batch(ctx.batch, &mut s_slot, &mut s_pos, "GDN")?;
     let (mut cs, mut rs, mut pos) = (
         [0u64; MAX_COMPILED_BATCH_SIZE],
         [0u64; MAX_COMPILED_BATCH_SIZE],

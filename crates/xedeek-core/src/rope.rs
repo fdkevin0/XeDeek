@@ -263,6 +263,10 @@ pub fn compute_rope_inv_freq_with_freqs(
             ));
         }
     }
+    if rope_theta == 0.0 {
+        // NoPE (No Positional Embedding, e.g. Nemotron-H attention): cos=1.0, sin=0.0 identity.
+        return Ok((vec![0.0; half], 1.0));
+    }
     let base = f64::from(rope_theta);
     let mut base_inv = base_rope_inv_freq(rot_dim, base);
     if let Some(freqs) = rope_freqs {

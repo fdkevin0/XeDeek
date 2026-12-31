@@ -78,6 +78,7 @@ TUS=(
   esimd_nemochonk.cpp
   esimd_dflash2.cpp
   esimd_gated_deltanet.cpp
+  esimd_mamba2.cpp
   esimd_gqa_rope.cpp
   esimd_hc_qsa_ple.cpp
   esimd_dense_quant.cpp

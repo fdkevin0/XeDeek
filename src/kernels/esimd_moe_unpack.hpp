@@ -72,6 +72,17 @@ XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, 16> eval_swiglu16(esimd::simd<float,
   return esimd::simd<sycl::half, 16>((g_sum / (1.0f + esimd::exp(-g_sum))) * u_sum);
 }
 
+// Exact (clamped) squared-ReLU: relu(x)^2 when clamp_scale <= 0, else relu(c*tanh(x/c))^2.
+XEDEEK_ESIMD_INLINE esimd::simd<float, 16> clamped_relu2_16(esimd::simd<float, 16> x,
+                                                            float clamp_scale) {
+  esimd::simd<float, 16> y = esimd::max(x, 0.0f);
+  if (clamp_scale > 0.0f) {
+    const esimd::simd<float, 16> e = esimd::exp((-2.0f / clamp_scale) * y);
+    y = clamp_scale * ((1.0f - e) / (1.0f + e));
+  }
+  return y * y;
+}
+
 XEDEEK_ESIMD_INLINE sycl::half* planar_split3_dst_ptr(const PlanarSplit3& split, int row, int nt) {
   const int col = nt * W4A16G128Spec::kTileN;
   if (col < split.n0) {

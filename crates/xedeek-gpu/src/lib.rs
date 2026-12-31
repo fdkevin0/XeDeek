@@ -43,6 +43,8 @@ mod graph;
 mod loop_ops;
 #[path = "ops/quant/lowbit.rs"]
 mod lowbit_ops;
+#[path = "ops/mamba2.rs"]
+mod mamba2_ops;
 mod memory;
 #[path = "ops/misc.rs"]
 mod misc_ops;
@@ -123,6 +125,7 @@ pub use loop_ops::{
     INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_HIDDEN, INKLING_SCONV_RING_SLOTS,
 };
 pub use lowbit_ops::{LowBitDenseFormat, LowBitKernels};
+pub use mamba2_ops::Mamba2Kernels;
 pub use memory::typed_buf::{
     ArenaAccess, ArenaId, DevBufMut, DevBufRef, SyntheticDeviceRegion, TypedArenaSlice,
 };
@@ -146,15 +149,16 @@ pub use pack::pod_abi::{
     GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params,
     InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
     InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
-    LowBitLinearParams, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams,
-    MlaRouterNoAuxTcParams, MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams,
-    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
-    MoeLowBitGroupedParams, MoeLowBitM1Params, MoeM1DownAccumParams, MoeM1GateUpParams,
-    MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams,
-    MoeW4a16DownMbHcInjectParams, NemoChonkGdpStepParams, NemoChonkRouterParams,
-    Q8G128LinearParams, Q8GateUpSiluParams, QknormPropeKvwriteWithIdxParams,
-    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
-    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    LowBitLinearParams, Mamba2Conv1dParams, Mamba2GatedGroupRmsNormParams, Mamba2SsdScanParams,
+    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeLowBitGroupedParams, MoeLowBitM1Params,
+    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512Stage2Params,
+    MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams,
+    NemoChonkGdpStepParams, NemoChonkRouterParams, Q8G128LinearParams, Q8GateUpSiluParams,
+    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
+    QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams,
+    SwaAttnVerifyParams,
 };
 pub use unit::{
     KernelUnit, BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME, EXPECTED_KERNEL_ABI_SHA256,

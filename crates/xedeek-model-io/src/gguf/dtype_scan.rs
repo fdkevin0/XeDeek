@@ -40,7 +40,9 @@ pub fn dense_ggml_target_dtype_for_family(
         GgmlType::IQ3_S => Ok(TensorDType::Iq3S),
         GgmlType::Q6_K => Ok(TensorDType::Q6K),
         GgmlType::Q5_K => Ok(TensorDType::Q5K),
-        GgmlType::F16 | GgmlType::BF16 if family == ModelFamily::FlashNextMoe => {
+        GgmlType::F16 | GgmlType::BF16
+            if matches!(family, ModelFamily::FlashNextMoe | ModelFamily::NemotronH) =>
+        {
             Ok(TensorDType::F16)
         }
         GgmlType::F32
@@ -164,6 +166,9 @@ pub(super) fn validate_layer_biases(
                 "ffn_gate_up_exps.bias",
                 "ffn_down_exps.bias",
             ] {
+                if bad_suffix == "ssm_conv1d.bias" && family == ModelFamily::NemotronH {
+                    continue;
+                }
                 let bname = format!("blk.{l}.{bad_suffix}");
                 if gguf.has_tensor(&bname) {
                     return Err(HfError::InvalidInput(format!(
@@ -179,7 +184,10 @@ pub(super) fn validate_layer_biases(
         if layer_qkv_b
             && matches!(
                 family,
-                ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe | ModelFamily::MlaMoe
+                ModelFamily::Qwen38Dense
+                    | ModelFamily::FlashNextMoe
+                    | ModelFamily::MlaMoe
+                    | ModelFamily::NemotronH
             )
         {
             return Err(HfError::InvalidInput(format!(
@@ -228,6 +236,11 @@ pub(super) fn probe_gguf_single_moe_layer_dtypes(
             gguf.tensor_info(&gue)?.ggml_type,
             &gue,
         )?);
+    } else if gguf.has_tensor(&ue) {
+        gu_dt = Some(moe_ggml_target_dtype(
+            gguf.tensor_info(&ue)?.ggml_type,
+            &ue,
+        )?);
     } else if gguf.has_tensor(&format!("{pfx}.ffn_gate.0.weight")) {
         let mut acc: Option<TensorDType> = None;
         for e in 0..num_experts {
@@ -237,6 +250,14 @@ pub(super) fn probe_gguf_single_moe_layer_dtypes(
             let u = moe_ggml_target_dtype(gguf.tensor_info(&uk)?.ggml_type, &uk)?;
             let pair = join_gu(g, u);
             acc = Some(acc.map_or(pair, |prev| join_gu(prev, pair)));
+        }
+        gu_dt = acc;
+    } else if gguf.has_tensor(&format!("{pfx}.ffn_up.0.weight")) {
+        let mut acc: Option<TensorDType> = None;
+        for e in 0..num_experts {
+            let uk = format!("{pfx}.ffn_up.{e}.weight");
+            let u = moe_ggml_target_dtype(gguf.tensor_info(&uk)?.ggml_type, &uk)?;
+            acc = Some(acc.map_or(u, |prev| join_gu(prev, u)));
         }
         gu_dt = acc;
     }
@@ -329,6 +350,7 @@ const GGUF_QUANTIZED_DENSE_SUFFIXES: &[&str] = &[
     "attn_k_b.weight",
     "attn_v_b.weight",
     "attn_kv_b.weight",
+    "ssm_in.weight",
     "ssm_out.weight",
     "indexer.q_proj.weight",
     "indexer.k_proj.weight",

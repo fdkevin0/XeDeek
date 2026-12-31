@@ -81,6 +81,10 @@ const MODEL_TYPE_REGISTRY: &[ModelTypeRule] = &[
         action: ModelTypeAction::Direct(ModelFamily::HybridMoe),
     },
     ModelTypeRule {
+        matcher: ModelTypeMatch::Exact("nemotron_h"),
+        action: ModelTypeAction::Direct(ModelFamily::NemotronH),
+    },
+    ModelTypeRule {
         matcher: ModelTypeMatch::Exact("llama"),
         action: ModelTypeAction::DenseOnly,
     },
@@ -437,6 +441,8 @@ mod tests {
             ("deepseek_v2", ModelFamily::MlaMoe),
             ("DeepSeek_V3", ModelFamily::MlaMoe),
             ("minicpm5_moe", ModelFamily::HybridMoe),
+            ("nemotron_h", ModelFamily::NemotronH),
+            ("Nemotron_H", ModelFamily::NemotronH),
         ]);
     }
 

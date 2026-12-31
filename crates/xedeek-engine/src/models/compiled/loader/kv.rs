@@ -19,14 +19,15 @@ use crate::model_loader::{
     embed_and_lm_keys, load_embed_and_lm_head, DenseMlpWeights as FusedDenseMlpWeights, QkvWeight,
 };
 use crate::moe::{
-    load_routed_experts_pass, populate_slot_table, ExpertSeedPolicy, LayerColdBank, MoeExecConfig,
-    MoeExecMode, MoeExecutor, RoutedExpertPassSpec,
+    load_routed_experts_pass, populate_slot_table, ExpertSeedPolicy, LayerColdBank, MoeActivation,
+    MoeExecConfig, MoeExecMode, MoeExecutor, RoutedExpertPassSpec,
 };
 use crate::policy::hot_order::{init_eplb_residency, PersistedHotOrder};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 
 use super::super::budget::{projection_bytes, resolve_vram_budget};
+use super::super::ops::mamba2::{load_mamba2_layer_pass, mamba2_layer_state_bytes};
 use super::super::program::CompiledPlanMeta;
 use super::super::{
     args, pod, ChannelMixerWeights, CompiledAttnWindow, CompiledKvStore, CompiledLayerWeights,
@@ -122,28 +123,32 @@ pub(super) fn probe_paged_layout(
         cfg.moe.num_experts as usize,
         |k: &str| src.probe_linear_dtype(k, pfb),
     );
+    let is_nh = cfg.has_mamba2();
+    let is_relu2 = cfg.moe.mlp_use_relu2;
     for layer in &plan.layers {
         let lp = format!("{}{}", plan.tensor_map.layer_prefix, layer.layer_idx);
+        let sub_attn = if is_nh { "mixer" } else { "self_attn" };
+        let sub_mlp = if is_nh { "mixer" } else { "mlp" };
         match layer.token_mixer {
             TokenMixerSpec::Gqa {
                 interleaved_q_gate, ..
             } => {
                 let (qp, kp, vp) = (
-                    format!("{lp}.self_attn.q_proj"),
-                    format!("{lp}.self_attn.k_proj"),
-                    format!("{lp}.self_attn.v_proj"),
+                    format!("{lp}.{sub_attn}.q_proj"),
+                    format!("{lp}.{sub_attn}.k_proj"),
+                    format!("{lp}.{sub_attn}.v_proj"),
                 );
                 let hb = [&qp, &kp, &vp]
                     .iter()
                     .any(|k| src.has(&format!("{k}.bias")));
-                let gate_p = if src.has(&format!("{lp}.self_attn.attn_gate.weight")) {
-                    format!("{lp}.self_attn.attn_gate")
+                let gate_p = if src.has(&format!("{lp}.{sub_attn}.attn_gate.weight")) {
+                    format!("{lp}.{sub_attn}.attn_gate")
                 } else {
                     qp.clone()
                 };
                 let (qdt, odt) = (
                     src.probe_qkv_dtype(&qp, &kp, &vp, pfb)?,
-                    pdt(&format!("{lp}.self_attn.o_proj"))?,
+                    pdt(&format!("{lp}.{sub_attn}.o_proj"))?,
                 );
                 let gdt = interleaved_q_gate.then(|| pdt(&gate_p)).transpose()?;
                 g32 |= is_g32(qdt) || is_g32(odt) || gdt.is_some_and(is_g32);
@@ -152,8 +157,8 @@ pub(super) fn probe_paged_layout(
                 if meta.num_moe_layers > 0 {
                     extra_proj_b += usize::from(hb) * qkvd * 2
                         + usize::from(
-                            src.has(&format!("{lp}.mlp.gate.bias"))
-                                || src.has(&format!("{lp}.mlp.gate.e_score_correction_bias")),
+                            src.has(&format!("{lp}.{sub_mlp}.gate.bias"))
+                                || src.has(&format!("{lp}.{sub_mlp}.gate.e_score_correction_bias")),
                         ) * ne
                             * 4;
                     if let Some(dt) = gdt {
@@ -178,9 +183,40 @@ pub(super) fn probe_paged_layout(
                 dq |= is_dq(qdt) || is_dq(odt) || zdt.is_some_and(is_dq);
                 lb |= is_lb(qdt) || is_lb(odt) || zdt.is_some_and(is_lb);
             }
+            TokenMixerSpec::Mamba2 { .. } => {
+                let (idt, odt) = (
+                    pdt(&format!("{lp}.mixer.in_proj"))?,
+                    pdt(&format!("{lp}.mixer.out_proj"))?,
+                );
+                g32 |= is_g32(idt) || is_g32(odt);
+                dq |= is_dq(idt) || is_dq(odt);
+                lb |= is_lb(idt) || is_lb(odt);
+                if meta.num_moe_layers > 0 {
+                    let m2 = &cfg.mixer.mamba2;
+                    extra_proj_b += WeightQuant::from_tensor_dtype(idt)?
+                        .total_weight_bytes(m2.in_proj_dim() as usize, h)
+                        + WeightQuant::from_tensor_dtype(odt)?
+                            .total_weight_bytes(h, m2.d_inner() as usize);
+                }
+            }
             _ => {}
         }
         match layer.channel_mixer {
+            ChannelMixerSpec::DenseMlp {
+                intermediate_size, ..
+            } if is_relu2 => {
+                let udt = pdt(&format!("{lp}.{sub_mlp}.up_proj"))?;
+                let ddt = pdt(&format!("{lp}.{sub_mlp}.down_proj"))?;
+                g32 |= is_g32(udt) || is_g32(ddt);
+                dq |= is_dq(udt) || is_dq(ddt);
+                lb |= is_lb(udt) || is_lb(ddt);
+                if meta.num_moe_layers > 0 {
+                    let inter = intermediate_size as usize;
+                    extra_proj_b += WeightQuant::from_tensor_dtype(udt)?
+                        .total_weight_bytes(inter, h)
+                        + WeightQuant::from_tensor_dtype(ddt)?.total_weight_bytes(h, inter);
+                }
+            }
             ChannelMixerSpec::DenseMlp {
                 intermediate_size, ..
             } => {
@@ -199,6 +235,24 @@ pub(super) fn probe_paged_layout(
                     extra_proj_b += WeightQuant::from_tensor_dtype(gdt)?
                         .total_weight_bytes(2 * inter, h)
                         + WeightQuant::from_tensor_dtype(ddt)?.total_weight_bytes(h, inter);
+                }
+            }
+            ChannelMixerSpec::SparseMoe { shared_inter, .. } if shared_inter > 0 && is_relu2 => {
+                let sh_pfx = format!("{lp}.{sub_mlp}.shared_experts");
+                if ["weight", "qweight", "weight_packed"]
+                    .iter()
+                    .any(|s| src.has(&format!("{sh_pfx}.up_proj.{s}")))
+                {
+                    let (su, sd) = (
+                        pdt(&format!("{sh_pfx}.up_proj"))?,
+                        pdt(&format!("{sh_pfx}.down_proj"))?,
+                    );
+                    g32 |= is_g32(su) || is_g32(sd);
+                    dq |= is_dq(su) || is_dq(sd);
+                    lb |= is_lb(su) || is_lb(sd);
+                    let si = shared_inter as usize;
+                    extra_proj_b += WeightQuant::from_tensor_dtype(su)?.total_weight_bytes(si, h)
+                        + WeightQuant::from_tensor_dtype(sd)?.total_weight_bytes(h, si);
                 }
             }
             ChannelMixerSpec::SparseMoe { shared_inter, .. } if shared_inter > 0 => {
@@ -230,10 +284,19 @@ pub(super) fn probe_paged_layout(
         let mut layer_lens = Vec::with_capacity(meta.num_moe_layers);
         let mut total_slot_bytes = 0usize;
         for layer in plan.layers.iter().filter(|l| matches!(l.channel_mixer, ChannelMixerSpec::SparseMoe { .. })) {
-            let (gdt, ddt) = src.probe_expert_dtypes(&plan.tensor_map.layer_prefix, layer.layer_idx as usize, mq)?;
+            let (gdt, ddt) = if is_relu2 {
+                src.probe_relu2_expert_dtypes(&plan.tensor_map.layer_prefix, layer.layer_idx as usize, mq)?
+            } else {
+                src.probe_expert_dtypes(&plan.tensor_map.layer_prefix, layer.layer_idx as usize, mq)?
+            };
             let lq = (ExpertQuant::from_tensor_dtype(gdt)?, ExpertQuant::from_tensor_dtype(ddt)?);
-            let ll = ExpertByteLens::compute(lq.0, lq.1, h, moe_i);
-            let gs = usize::from(lq.0 == ExpertQuant::Nvfp4G16) * 8 + usize::from(lq.1 == ExpertQuant::Nvfp4G16) * 4;
+            let ll = if is_relu2 {
+                ExpertByteLens::compute_non_gated(lq.0, lq.1, h, moe_i)
+            } else {
+                ExpertByteLens::compute(lq.0, lq.1, h, moe_i)
+            };
+            let gu_gs_b = if is_relu2 { 4 } else { 8 };
+            let gs = usize::from(lq.0 == ExpertQuant::Nvfp4G16) * gu_gs_b + usize::from(lq.1 == ExpertQuant::Nvfp4G16) * 4;
             total_slot_bytes += ll.total_bytes() + gs;
             layer_quants.push(lq);
             layer_lens.push(ll);
@@ -266,7 +329,10 @@ pub(super) fn probe_paged_layout(
         (has_gqa128_gate, KernelUnit::Gqa64Sink),
         (meta.num_gdn_layers > 0, KernelUnit::GatedDeltanet),
         (meta.num_gdn_layers > 0, KernelUnit::GqaRope),
+        (meta.num_mamba2_layers > 0, KernelUnit::Mamba2),
+        (is_relu2, KernelUnit::NemoChonk),
         (moe.is_some(), KernelUnit::MoeW4a16),
+        (has_eq(ExpertQuant::Mxfp4G32), KernelUnit::Mxfp4),
         (
             has_eq(ExpertQuant::W4A16G32Asym),
             KernelUnit::MoeW4a16G32Asym,
@@ -329,14 +395,19 @@ fn load_paged_gqa_pass(
         cfg.qkv_dim() as usize,
         DevSlice::null(),
     );
+    let sub_attn = if cfg.has_mamba2() {
+        "mixer"
+    } else {
+        "self_attn"
+    };
     let (qkv, gate) = if interleaved {
         let (qp, kp, vp) = (
-            format!("{lp}.self_attn.q_proj"),
-            format!("{lp}.self_attn.k_proj"),
-            format!("{lp}.self_attn.v_proj"),
+            format!("{lp}.{sub_attn}.q_proj"),
+            format!("{lp}.{sub_attn}.k_proj"),
+            format!("{lp}.{sub_attn}.v_proj"),
         );
-        let gate_probe_k = if src.has(&format!("{lp}.self_attn.attn_gate.weight")) {
-            format!("{lp}.self_attn.attn_gate")
+        let gate_probe_k = if src.has(&format!("{lp}.{sub_attn}.attn_gate.weight")) {
+            format!("{lp}.{sub_attn}.attn_gate")
         } else {
             qp.clone()
         };
@@ -371,8 +442,8 @@ fn load_paged_gqa_pass(
                 src.load_linear_with_target_dtype(&kp, qdt, p.fp8_block())?,
                 src.load_linear_with_target_dtype(&vp, qdt, p.fp8_block())?,
             ])?;
-            check_packed_shape(&format!("{lp}.self_attn.qkv"), &qkv_p, qkvd, h)?;
-            check_packed_shape(&format!("{lp}.self_attn.attn_gate"), &gate_p, qd, h)?;
+            check_packed_shape(&format!("{lp}.{sub_attn}.qkv"), &qkv_p, qkvd, h)?;
+            check_packed_shape(&format!("{lp}.{sub_attn}.attn_gate"), &gate_p, qd, h)?;
             let (quant, _) = p.packed_at(w, s, &qkv_p)?;
             let qgs = qkv_p.qkv_global_scales();
             p.need_qkv_planar |= quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qgs);
@@ -382,13 +453,16 @@ fn load_paged_gqa_pass(
         }
         (qkv, Some(ag))
     } else {
-        (QkvWeight::load_pass(p, lp, qkvd, h, fb)?, None)
+        (
+            QkvWeight::load_pass_at(p, &format!("{lp}.{sub_attn}"), qkvd, h, fb)?,
+            None,
+        )
     };
     Ok(TokenMixerWeights::Gqa(args!(GqaLayerWeights;
         qkv: qkv, qkv_out: qkvd as i32, qkv_in: h as i32, qkv_bias: z,
-        q_norm: p.norm_if(qk_norm, &format!("{lp}.self_attn.q_norm.weight"), add1, hd)?,
-        k_norm: p.norm_if(qk_norm, &format!("{lp}.self_attn.k_norm.weight"), add1, hd)?,
-        gate: gate, gate_type: gt, o_proj: p.linear_probed(&format!("{lp}.self_attn.o_proj"), fb, h, qd)?,
+        q_norm: p.norm_if(qk_norm, &format!("{lp}.{sub_attn}.q_norm.weight"), add1, hd)?,
+        k_norm: p.norm_if(qk_norm, &format!("{lp}.{sub_attn}.k_norm.weight"), add1, hd)?,
+        gate: gate, gate_type: gt, o_proj: p.linear_probed(&format!("{lp}.{sub_attn}.o_proj"), fb, h, qd)?,
         o_bias: z, sinks: z, window: CompiledAttnWindow::Full)))
 }
 
@@ -416,12 +490,22 @@ fn load_paged_layer_pass(
         DevSlice::null(),
         format!("{}{}", lc.layer_prefix, layer.layer_idx),
     );
+    let (is_nh, is_relu2) = (lc.cfg.has_mamba2(), lc.cfg.moe.mlp_use_relu2);
+    let sub_mlp = if is_nh { "mixer" } else { "mlp" };
     let in_ln = p.norm(
-        &format!("{lp}.input_layernorm.weight"),
+        &format!(
+            "{lp}.{}",
+            if is_nh {
+                "norm.weight"
+            } else {
+                "input_layernorm.weight"
+            }
+        ),
         meta.norm_add_one,
         h,
     )?;
     let token_mixer = match layer.token_mixer {
+        TokenMixerSpec::None => TokenMixerWeights::None,
         TokenMixerSpec::Gqa {
             head_dim,
             qk_norm,
@@ -447,18 +531,35 @@ fn load_paged_layer_pass(
             *gdn_seq += 1;
             TokenMixerWeights::Gdn(p.with_prefix(&lp, |p| load_gdn_layer_pass(p, lc.cfg, pfb, gi))?)
         }
+        TokenMixerSpec::Mamba2 { .. } => {
+            TokenMixerWeights::Mamba2(load_mamba2_layer_pass(p, lc.cfg, pfb, &lp)?)
+        }
         ref o => {
             return Err(EngineError::InvalidInput(format!(
                 "unsupported token mixer: {o:?}"
             )))
         }
     };
-    let post_ln = p.norm(
-        &format!("{lp}.post_attention_layernorm.weight"),
-        meta.norm_add_one,
-        h,
-    )?;
+    let post_ln = if is_nh {
+        z
+    } else {
+        p.norm(
+            &format!("{lp}.post_attention_layernorm.weight"),
+            meta.norm_add_one,
+            h,
+        )?
+    };
     let channel_mixer = match layer.channel_mixer {
+        ChannelMixerSpec::None => ChannelMixerWeights::None,
+        ChannelMixerSpec::DenseMlp {
+            intermediate_size, ..
+        } if is_relu2 => {
+            let inter = intermediate_size as usize;
+            ChannelMixerWeights::Dense(DenseMlpWeights::Relu2 {
+                w1: p.linear_probed(&format!("{lp}.{sub_mlp}.up_proj"), pfb, inter, h)?,
+                w2: p.linear_probed(&format!("{lp}.{sub_mlp}.down_proj"), pfb, h, inter)?,
+            })
+        }
         ChannelMixerSpec::DenseMlp {
             intermediate_size, ..
         } => ChannelMixerWeights::Dense(DenseMlpWeights::Fused {
@@ -475,36 +576,50 @@ fn load_paged_layer_pass(
             let ml = ml.ok_or_else(|| EngineError::Runtime("missing probed MoE layout".into()))?;
             let (mi, ne) = (*moe_seq, lc.cfg.moe.num_experts as usize);
             *moe_seq += 1;
-            let (rw, rw_f16) = p.f16_and_keep(&format!("{lp}.mlp.gate.weight"), ne * h)?;
+            let (rw, rw_f16) = p.f16_and_keep(&format!("{lp}.{sub_mlp}.gate.weight"), ne * h)?;
             let (eb_k, gb_k) = (
-                format!("{lp}.mlp.gate.e_score_correction_bias"),
-                format!("{lp}.mlp.gate.bias"),
+                format!("{lp}.{sub_mlp}.gate.e_score_correction_bias"),
+                format!("{lp}.{sub_mlp}.gate.bias"),
             );
             let (rb, rb_v) = if lc.src.has(&eb_k) {
                 p.f32_and_keep_if(true, &eb_k, ne)?
             } else {
                 p.f32_and_keep_if(lc.src.has(&gb_k), &gb_k, ne)?
             };
-            let sh_pfx = format!("{lp}.mlp.shared_experts");
+            let sh_pfx = format!("{lp}.{sub_mlp}.shared_experts");
+            let sh_probe = if is_relu2 { "up_proj" } else { "gate_proj" };
             let sh_ok = shared_inter > 0
                 && ["weight", "qweight", "weight_packed"]
                     .iter()
-                    .any(|s| lc.src.has(&format!("{sh_pfx}.gate_proj.{s}")));
+                    .any(|s| lc.src.has(&format!("{sh_pfx}.{sh_probe}.{s}")));
             let shared_mlp = sh_ok
                 .then(|| -> Result<SeparateMlpWeights, EngineError> {
-                    p.need_mlp_up = true;
                     let si = shared_inter as usize;
-                    Ok(args!(SeparateMlpWeights;
-                        gate: p.linear_probed(&format!("{sh_pfx}.gate_proj"), pfb, si, h)?,
-                        up: p.linear_probed(&format!("{sh_pfx}.up_proj"), pfb, si, h)?,
-                        down: p.linear_probed(&format!("{sh_pfx}.down_proj"), pfb, h, si)?))
+                    if is_relu2 {
+                        Ok(args!(SeparateMlpWeights;
+                            gate: LinearWeight::default(),
+                            up: p.linear_probed(&format!("{sh_pfx}.up_proj"), pfb, si, h)?,
+                            down: p.linear_probed(&format!("{sh_pfx}.down_proj"), pfb, h, si)?))
+                    } else {
+                        p.need_mlp_up = true;
+                        Ok(args!(SeparateMlpWeights;
+                            gate: p.linear_probed(&format!("{sh_pfx}.gate_proj"), pfb, si, h)?,
+                            up: p.linear_probed(&format!("{sh_pfx}.up_proj"), pfb, si, h)?,
+                            down: p.linear_probed(&format!("{sh_pfx}.down_proj"), pfb, h, si)?))
+                    }
                 })
                 .transpose()?;
             let lq = ml.layer_quants.get(mi).copied().unwrap_or(ml.quants);
+            let moe_i = lc.cfg.moe.moe_intermediate_size as usize;
             let ll = ml.layer_lens.get(mi).copied().unwrap_or_else(|| {
-                ExpertByteLens::compute(lq.0, lq.1, h, lc.cfg.moe.moe_intermediate_size as usize)
+                if is_relu2 {
+                    ExpertByteLens::compute_non_gated(lq.0, lq.1, h, moe_i)
+                } else {
+                    ExpertByteLens::compute(lq.0, lq.1, h, moe_i)
+                }
             });
-            let spec = RoutedExpertPassSpec::new(ne, h, hot_cap, lq, ll);
+            let mut spec = RoutedExpertPassSpec::new(ne, h, hot_cap, lq, ll);
+            spec.is_relu2 = is_relu2;
             let seed = if p.is_upload() {
                 ExpertSeedPolicy::Residency {
                     residency: residency
@@ -519,15 +634,27 @@ fn load_paged_layer_pass(
                 ExpertSeedPolicy::Identity
             };
             let (experts, bank) = load_routed_experts_pass(p, &spec, seed, None, || {
-                Ok(lc.src.load_moe_experts_layer(
-                    lc.layer_prefix,
-                    layer.layer_idx as usize,
-                    ne,
-                    lc.cfg.moe.moe_intermediate_size as usize,
-                    h,
-                    lc.moe_quant,
-                    lc.fp8_block,
-                )?)
+                if is_relu2 {
+                    Ok(lc.src.load_relu2_moe_experts_layer(
+                        lc.layer_prefix,
+                        layer.layer_idx as usize,
+                        ne,
+                        moe_i,
+                        h,
+                        lc.moe_quant,
+                        lc.fp8_block,
+                    )?)
+                } else {
+                    Ok(lc.src.load_moe_experts_layer(
+                        lc.layer_prefix,
+                        layer.layer_idx as usize,
+                        ne,
+                        moe_i,
+                        h,
+                        lc.moe_quant,
+                        lc.fp8_block,
+                    )?)
+                }
             })?;
             if p.is_upload() {
                 host_layers.push(bank.unwrap_or_default());
@@ -535,11 +662,6 @@ fn load_paged_layer_pass(
             ChannelMixerWeights::Moe(
                 args!(MoeLayerWeights; router_w: rw, router_bias: rb, quants: lq, experts: experts, experts_gu_bias: z, experts_dn_bias: z, shared_mlp: shared_mlp),
             )
-        }
-        ChannelMixerSpec::None => {
-            return Err(EngineError::InvalidInput(
-                "unsupported ChannelMixerSpec::None".into(),
-            ))
         }
     };
     Ok((
@@ -651,7 +773,15 @@ pub(super) fn load_paged_parts(
             );
             let mc = MoeExecConfig {
                 num_moe_layers: meta.num_moe_layers.max(1),
-                dn_split_k: 1,
+                activation: if cfg.moe.mlp_use_relu2 {
+                    MoeActivation::ClampedRelu2 { clamp_scale: 0.0 }
+                } else {
+                    MoeActivation::SwiGlu {
+                        gate_cap: cfg.moe.swiglu_gate_cap,
+                        up_cap: cfg.moe.swiglu_up_cap,
+                    }
+                },
+                dn_split_k: i32::from(!cfg.moe.mlp_use_relu2),
                 mode: args!(MoeExecMode::Standard; use_dynamic_keff: !cfg.moe.router_use_sigmoid, enable_verify_batch: true),
                 ..MoeExecConfig::from_model_cfg(
                     cfg,
@@ -684,6 +814,12 @@ pub(super) fn load_paged_parts(
         (meta.num_gdn_layers * c1)
             .min(NVME_STAGE_CAP_BYTES)
             .max((meta.num_gdn_layers * r1).min(NVME_STAGE_CAP_BYTES))
+            .max(64 * 1024)
+    } else if meta.num_mamba2_layers > 0 {
+        let (c1, s1) = mamba2_layer_state_bytes(cfg);
+        (meta.num_mamba2_layers * c1)
+            .min(NVME_STAGE_CAP_BYTES)
+            .max((meta.num_mamba2_layers * s1).min(NVME_STAGE_CAP_BYTES))
             .max(64 * 1024)
     } else {
         NVME_STAGE_CAP_BYTES
@@ -772,9 +908,23 @@ pub(super) fn enrich_plan_tensor_map(
         ),
     };
     let nc = if man.layer_prefix.starts_with("model.language_model.") {
-        ["model.language_model.norm.weight", "model.norm.weight"]
+        [
+            "model.language_model.norm.weight",
+            "model.norm.weight",
+            "backbone.norm_f.weight",
+        ]
+    } else if man.layer_prefix.starts_with("backbone.") {
+        [
+            "backbone.norm_f.weight",
+            "model.norm.weight",
+            "model.language_model.norm.weight",
+        ]
     } else {
-        ["model.norm.weight", "model.language_model.norm.weight"]
+        [
+            "model.norm.weight",
+            "model.language_model.norm.weight",
+            "backbone.norm_f.weight",
+        ]
     };
     plan.tensor_map.final_norm_key = src
         .find_first(&nc)

@@ -666,8 +666,14 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
         (Q::W4A16G32Asym, A::SwiGlu { .. }) => {
             mk.moe_w4a16_g32_asym_gate_up_swiglu(sink, &p, (na, h), 0, None, &[])
         }
+        (Q::W4A16G32Asym, A::ClampedRelu2 { .. }) => {
+            mk.moe_w4a16_g32_asym_up_relu2(sink, &p, (na, h), 0, None, &[])
+        }
         (Q::Nvfp4G16, A::SwiGlu { .. }) => {
             nk.moe_nvfp4_gate_up_swiglu(sink, &p, (na, h), 0, None, &[])
+        }
+        (Q::Nvfp4G16, A::ClampedRelu2 { .. }) => {
+            nk.moe_nvfp4_up_relu2(sink, &p, (na, h), 0, None, &[])
         }
         (Q::Mxfp4G32, A::GptOssSwiGlu { .. }) => {
             xk.moe_mxfp4_gate_up_swiglu(sink, &p, na, h, None, &[])
@@ -725,8 +731,12 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
     }
     match (d.quants.0, d.activation) {
         (Q::Nvfp4G16, A::SwiGlu { .. }) => nk.moe_nvfp4_gate_up_swiglu_grouped(sink, &p, None, &[]),
+        (Q::Nvfp4G16, A::ClampedRelu2 { .. }) => nk.moe_nvfp4_up_relu2_grouped(sink, &p, None, &[]),
         (Q::W4A16G32Asym, A::SwiGlu { .. }) => {
             mk.moe_w4a16_g32_asym_gate_up_swiglu_grouped(sink, &p, None, &[])
+        }
+        (Q::W4A16G32Asym, A::ClampedRelu2 { .. }) => {
+            mk.moe_w4a16_g32_asym_up_relu2_grouped(sink, &p, None, &[])
         }
         (Q::W3A16G64 | Q::W4A16G128, A::SwiGlu { .. }) => {
             mk.moe_gate_up_swiglu_grouped(sink, d.quants.0 == Q::W3A16G64, &p)

@@ -108,6 +108,8 @@ define_kernel_units! {
     LowBitDense = 20 => "esimd_lowbit_dense.cpp.o",
     /// Native zero-float low-bit (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`, `Q2_K`/`Q2_0`, `IQ2_XXS/XS/S`) MoE kernels.
     MoeLowBit = 21 => "esimd_moe_lowbit.cpp.o",
+    /// Mamba-2 selective state-space (SSD) strided conv1d+SiLU, recurrent/prefill scan, and gated group RMSNorm kernels.
+    Mamba2 = 22 => "esimd_mamba2.cpp.o",
 }
 
 impl KernelUnit {

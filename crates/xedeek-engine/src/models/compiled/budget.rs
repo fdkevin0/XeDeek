@@ -171,14 +171,34 @@ pub(crate) fn resolve_vram_budget(
         PagedKvConfig::from_qwen3_config(cfg, max_ctx, opts.kv_quant)?.validate()?;
     let (min_shared_pages, max_shared_pages) =
         (per_slot_pages, per_slot_pages.saturating_mul(max_slots));
-    let page_bytes = n_layers * (k_pd + k_ps + v_pd + v_ps);
+    let num_kv_layers = cfg.num_full_attn_layers().max(1) as usize;
+    let (num_moe_layers, mamba_state_bytes) = if cfg.has_mamba2() {
+        let pat = &cfg.mixer.mamba2.pattern[..cfg.mixer.mamba2.num_pattern_layers as usize];
+        let nm = pat
+            .iter()
+            .filter(|&&k| k == xedeek_core::NemotronHLayerKind::Moe)
+            .count()
+            .max(1);
+        let n_mamba = pat
+            .iter()
+            .filter(|&&k| k == xedeek_core::NemotronHLayerKind::Mamba)
+            .count();
+        let (cb, sb) = super::mamba2_layer_state_bytes(cfg);
+        (nm, n_mamba * (cb + sb) * max_slots)
+    } else {
+        (
+            n_layers
+                .saturating_sub(cfg.moe.first_k_dense_replace as usize)
+                .max(1),
+            0,
+        )
+    };
+    let page_bytes = num_kv_layers * (k_pd + k_ps + v_pd + v_ps);
     let non_kv_fixed = projection_bytes
-        .saturating_add(n_layers * per_layer_non_exp)
+        .saturating_add(num_moe_layers * per_layer_non_exp)
+        .saturating_add(mamba_state_bytes)
         .saturating_add(max_slots * per_slot_pages * 4)
         .saturating_add(WORKSPACE_BUDGET_MARGIN_BYTES);
-    let num_moe_layers = n_layers
-        .saturating_sub(cfg.moe.first_k_dense_replace as usize)
-        .max(1);
     let slot_all = num_moe_layers * expert_bytes;
     let base_fixed = non_kv_fixed.saturating_add(min_shared_pages.saturating_mul(page_bytes));
     let hot_cap = opts.hot_experts_per_layer.map_or_else(

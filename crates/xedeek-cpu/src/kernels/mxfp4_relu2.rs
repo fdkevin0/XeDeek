@@ -180,9 +180,9 @@ pub(crate) fn eval_mxfp4_relu2_core(
         y_out_f16[..total_elems].fill(0);
         return Ok(());
     }
-    if !req.clamp_scale.is_finite() || req.clamp_scale <= 0.0 {
+    if !req.clamp_scale.is_finite() || req.clamp_scale < 0.0 {
         return Err(CpuMoeError::InvalidArgument(
-            "clamp_scale must be finite and > 0",
+            "clamp_scale must be finite and >= 0",
         ));
     }
     if req.latent == 0

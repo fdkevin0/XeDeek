@@ -348,7 +348,7 @@ impl MoeExecutor {
         let lens: Vec<ExpertByteLens> = quants
             .iter()
             .map(|&(gq, dq)| {
-                let l = ExpertByteLens::compute(gq, dq, self.cfg.hidden, self.cfg.inter);
+                let l = self.cfg.lens_for(gq, dq);
                 max_l.gu_qw = max_l.gu_qw.max(l.gu_qw);
                 max_l.gu_sc = max_l.gu_sc.max(l.gu_sc);
                 max_l.dn_qw = max_l.dn_qw.max(l.dn_qw);
@@ -558,13 +558,13 @@ impl MoeExecutor {
             gpu.zero(s.io.moe_out, s.m * h * 2)?;
         } else {
             let (gq, dq) = s.quants;
-            let lens = ExpertByteLens::compute(gq, dq, h, inter);
+            let lens = self.cfg.lens_for(gq, dq);
             let spec = ColdMoeSpec {
                 gu_quant: gq,
                 dn_quant: dq,
                 hidden: h,
                 inter,
-                ..Default::default()
+                activation: self.cfg.activation,
             };
             run_cold_work(
                 (&self.cpu_engine, &self.h_x_norm, &mut self.h_y_cpu),

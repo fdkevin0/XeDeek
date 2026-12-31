@@ -391,7 +391,7 @@ impl CompiledEngine {
             paged_meta.is_some(),
         );
         if let Some(m) = paged_meta {
-            if m.num_moe_layers > 0 {
+            if m.num_moe_layers > 0 && !cfg.has_mamba2() {
                 if let Some(ld) = src.as_safetensors() {
                     xedeek_model_io::require_packed_experts_from(
                         ld,
@@ -447,9 +447,10 @@ impl CompiledEngine {
         } else {
             paged_meta.as_ref().map_or(0, |m| m.num_gdn_layers)
         };
+        let num_mamba2 = paged_meta.as_ref().map_or(0, |m| m.num_mamba2_layers);
         let slot_cap = if is_wide {
             1
-        } else if num_gdn > 0 && !is_dhc {
+        } else if (num_gdn > 0 || num_mamba2 > 0) && !is_dhc {
             MAX_GDN_BATCH_SIZE
         } else {
             MAX_COMPILED_BATCH_SIZE
@@ -497,7 +498,7 @@ impl CompiledEngine {
         let mut state_arena = sb.layout.materialize(&ctx)?;
         if is_wide || is_dhc {
             state_arena.zero_all_slabs(runtime.compute()?)?;
-        } else if sb.gdn_planes.is_some() || is_ar {
+        } else if sb.gdn_planes.is_some() || sb.mamba2_planes.is_some() || is_ar {
             let list = runtime.compute()?;
             for s in 0..max_slots {
                 state_arena.zero_slot_recurrent(list, s)?;
@@ -723,7 +724,7 @@ impl CompiledEngine {
             norm_weights: parts.norm_weights, wide_conns: parts.wide_conns, wide_readout_w: parts.wide_readout_w,
             dhc_hc: parts.dhc_hc, dhc_final: parts.dhc_final, ple: parts.ple,
             lm_head: parts.lm_head, layers: parts.layers, kv_store: parts.kv_store,
-            planes: args!(CompiledStatePlanes; gdn: sb.gdn_planes, ple: sb.ple_plane, qsa_k_idx: sb.qsa_k_idx_planes, gdp: sb.gdp_planes, dsa: sb.dsa_planes, mtp_dsa: sb.mtp_dsa_plane),
+            planes: args!(CompiledStatePlanes; gdn: sb.gdn_planes, mamba2: sb.mamba2_planes, ple: sb.ple_plane, qsa_k_idx: sb.qsa_k_idx_planes, gdp: sb.gdp_planes, dsa: sb.dsa_planes, mtp_dsa: sb.mtp_dsa_plane),
             ws: ws, nvfp4_seq: parts.nvfp4_seq, static_bufs: parts.static_bufs, h_embed_stage: h_embed_stage,
             h_ple_emb: h_ple_emb, h_out_tok: h_out_tok, h_logits: h_logits, lbl_ws: None,
             batch_scratch: parts.batch_scratch, gdn_rec_alt: None, gdn_rec_swapped: false,

@@ -562,4 +562,58 @@ ESIMD_INLINE void gdn_ab_proj_dot_slm(const sycl::half* wa_row, const sycl::half
   }
 }
 
+// Shared causal depthwise conv1d (k=4) + optional bias + SiLU + 4-slot ring update for 64 channels.
+// Supports strided inputs (`in_stride`, `in_col_off`) for Mamba-2 and contiguous inputs for GDN.
+template <int kFixedM>
+ESIMD_INLINE void conv4_silu_ring_chunk(int cid, int m, int channels, size_t in_stride,
+                                        size_t in_col_off, int pos0, const sycl::half* x_in,
+                                        const float* conv_w, const float* conv_bias,
+                                        sycl::half* conv_state, sycl::half* x_out) {
+  const size_t c_off = static_cast<size_t>(cid) * 64u;
+  const size_t c_stride = static_cast<size_t>(channels);
+  constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
+  constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream64;
+
+  const esimd::simd<float, 64> w0 =
+      esimd::block_load<float, 64>(conv_w + 0u * c_stride + c_off, kLoadProps);
+  const esimd::simd<float, 64> w1 =
+      esimd::block_load<float, 64>(conv_w + 1u * c_stride + c_off, kLoadProps);
+  const esimd::simd<float, 64> w2 =
+      esimd::block_load<float, 64>(conv_w + 2u * c_stride + c_off, kLoadProps);
+  const esimd::simd<float, 64> w3 =
+      esimd::block_load<float, 64>(conv_w + 3u * c_stride + c_off, kLoadProps);
+  esimd::simd<sycl::half, 64> s0 = esimd::block_load<sycl::half, 64>(
+      conv_state + static_cast<size_t>((pos0 - 3) & 3) * c_stride + c_off, kLoadProps);
+  esimd::simd<sycl::half, 64> s1 = esimd::block_load<sycl::half, 64>(
+      conv_state + static_cast<size_t>((pos0 - 2) & 3) * c_stride + c_off, kLoadProps);
+  esimd::simd<sycl::half, 64> s2 = esimd::block_load<sycl::half, 64>(
+      conv_state + static_cast<size_t>((pos0 - 1) & 3) * c_stride + c_off, kLoadProps);
+
+  const bool has_bias = (conv_bias != nullptr);
+  esimd::simd<float, 64> bf = 0.0f;
+  if (has_bias) {
+    bf = esimd::block_load<float, 64>(conv_bias + c_off, kLoadProps);
+  }
+
+  const int n_tok = (kFixedM > 0) ? kFixedM : m;
+  for (int tok = 0; tok < n_tok; ++tok) {
+    const esimd::simd<sycl::half, 64> xh = esimd::block_load<sycl::half, 64>(
+        x_in + static_cast<size_t>(tok) * in_stride + in_col_off + c_off, kLoadProps);
+    if (kFixedM > 0 || tok >= m - 4) {
+      const int slot_cur = (pos0 + tok) & 3;
+      esimd::block_store<sycl::half, 64>(
+          conv_state + static_cast<size_t>(slot_cur) * c_stride + c_off, xh, kStoreProps);
+    }
+    esimd::simd<float, 64> acc = w0 * esimd::simd<float, 64>(s0) + w1 * esimd::simd<float, 64>(s1) +
+                                 w2 * esimd::simd<float, 64>(s2) + w3 * esimd::simd<float, 64>(xh);
+    if (has_bias) acc += bf;
+    const esimd::simd<float, 64> y = acc / (1.0f + esimd::exp(-acc));
+    esimd::block_store<sycl::half, 64>(x_out + static_cast<size_t>(tok) * c_stride + c_off,
+                                       esimd::simd<sycl::half, 64>(y), kStoreProps);
+    s0 = s1;
+    s1 = s2;
+    s2 = xh;
+  }
+}
+
 }  // namespace xedeek::kernels::attn_detail

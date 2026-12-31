@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::config::{ModelConfig, MtpConfig, NemoChonkFfnKind, NemoChonkMixerKind};
+use crate::config::{
+    ModelConfig, MtpConfig, NemoChonkFfnKind, NemoChonkMixerKind, NemotronHLayerKind,
+};
 use crate::error::CoreError;
 use crate::roles::{AttnGateType, TensorDType, WeightQuant};
 use crate::rope::{RopeFreqs, RopeLlama3Params, RopeYarnParams};
@@ -380,6 +382,8 @@ pub enum AttnWindow {
 /// Per-layer token-mixing operator specification.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenMixerSpec {
+    /// No token mixer (channel-mixer-only layer, e.g. `E`/`-` layers in `nemotron_h`).
+    None,
     /// Grouped-Query Attention (covering GQA, SWA, QSA, output gates, biases, and sinks).
     Gqa {
         /// Number of query attention heads.
@@ -445,6 +449,21 @@ pub enum TokenMixerSpec {
         v_head_dim: u32,
         /// Causal depthwise `conv1d` kernel width.
         conv_k: u32,
+    },
+    /// Mamba-2 selective state-space (SSD) token mixer (`nemotron_h`).
+    Mamba2 {
+        /// Number of SSM heads (`64`).
+        n_heads: u32,
+        /// Per-head inner dimension (`64`).
+        head_dim: u32,
+        /// Recurrent SSM state width (`128`).
+        ssm_state_size: u32,
+        /// Number of B/C sharing groups (`8`).
+        n_groups: u32,
+        /// Causal depthwise `conv1d` kernel width (`4`).
+        conv_k: u32,
+        /// Whether depthwise `conv1d` carries additive bias.
+        use_conv_bias: bool,
     },
 }
 
@@ -582,6 +601,8 @@ impl ModelPlan {
         };
         let moe_dt = if cfg.has_nemochonk_blocks() || m.attn_sinks || cfg.moe.swiglu_limit > 0.0 {
             TensorDType::Mxfp4G32
+        } else if cfg.has_mamba2() {
+            TensorDType::W4A16G32Asym
         } else {
             TensorDType::W4A16G128
         };
@@ -635,7 +656,7 @@ impl ModelPlan {
     }
 
     /// Returns `true` if any layer or model feature maintains recurrent / non-append-only state
-    /// (`Gdn`, `Gdp`, `SConv`, or `Ple`) that cannot be rewound purely by truncating paged KV.
+    /// (`Gdn`, `Gdp`, `Mamba2`, `SConv`, or `Ple`) that cannot be rewound purely by truncating paged KV.
     #[must_use]
     pub fn has_recurrent_state(&self) -> bool {
         self.sconv_taps > 0
@@ -643,7 +664,9 @@ impl ModelPlan {
             || self.layers.iter().any(|l| {
                 matches!(
                     l.token_mixer,
-                    TokenMixerSpec::Gdn { .. } | TokenMixerSpec::Gdp { .. }
+                    TokenMixerSpec::Gdn { .. }
+                        | TokenMixerSpec::Gdp { .. }
+                        | TokenMixerSpec::Mamba2 { .. }
                 )
             })
     }
@@ -830,8 +853,56 @@ impl ModelPlan {
         Ok(())
     }
 
+    fn validate_gqa_mixer(
+        &self,
+        idx: usize,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        window: AttnWindow,
+        kv_source_layer: Option<u32>,
+    ) -> Result<(), CoreError> {
+        ensure_plan(
+            n_heads > 0
+                && n_kv_heads > 0
+                && head_dim > 0
+                && n_heads.is_multiple_of(n_kv_heads)
+                && n_heads.checked_mul(head_dim).is_some()
+                && self.rope.partial_rotary_dim <= head_dim,
+            "invalid GQA dimensions",
+        )?;
+        if let Some(ref rf) = self.rope.freqs {
+            let eff_rot = if self.rope.partial_rotary_dim > 0 {
+                self.rope.partial_rotary_dim
+            } else {
+                head_dim
+            } as usize;
+            ensure_plan(rf.is_valid_for_rot_dim(eff_rot), "invalid rope_freqs")?;
+        }
+        if let AttnWindow::Sliding(w) = window {
+            ensure_plan(w > 0, "Sliding attention window must be positive")?;
+        }
+        if let Some(src) = kv_source_layer {
+            let ok = (src as usize) < idx
+                && matches!(
+                    self.layers[src as usize].token_mixer,
+                    TokenMixerSpec::Gqa {
+                        n_kv_heads: s_kv,
+                        head_dim: s_hd,
+                        ..
+                    } if s_kv == n_kv_heads && s_hd == head_dim
+                );
+            ensure_plan(
+                ok,
+                "kv_source_layer must reference an earlier GQA layer with matching KV dims",
+            )?;
+        }
+        Ok(())
+    }
+
     fn validate_token_mixer(&self, idx: usize, mixer: &TokenMixerSpec) -> Result<(), CoreError> {
         match mixer {
+            TokenMixerSpec::None => {}
             TokenMixerSpec::Gqa {
                 n_heads,
                 n_kv_heads,
@@ -839,43 +910,14 @@ impl ModelPlan {
                 window,
                 kv_source_layer,
                 ..
-            } => {
-                ensure_plan(
-                    *n_heads > 0
-                        && *n_kv_heads > 0
-                        && *head_dim > 0
-                        && n_heads.is_multiple_of(*n_kv_heads)
-                        && n_heads.checked_mul(*head_dim).is_some()
-                        && self.rope.partial_rotary_dim <= *head_dim,
-                    "invalid GQA dimensions",
-                )?;
-                if let Some(ref rf) = self.rope.freqs {
-                    let eff_rot = if self.rope.partial_rotary_dim > 0 {
-                        self.rope.partial_rotary_dim
-                    } else {
-                        *head_dim
-                    } as usize;
-                    ensure_plan(rf.is_valid_for_rot_dim(eff_rot), "invalid rope_freqs")?;
-                }
-                if let AttnWindow::Sliding(w) = window {
-                    ensure_plan(*w > 0, "Sliding attention window must be positive")?;
-                }
-                if let Some(src) = *kv_source_layer {
-                    let ok = (src as usize) < idx
-                        && matches!(
-                            self.layers[src as usize].token_mixer,
-                            TokenMixerSpec::Gqa {
-                                n_kv_heads: s_kv,
-                                head_dim: s_hd,
-                                ..
-                            } if s_kv == *n_kv_heads && s_hd == *head_dim
-                        );
-                    ensure_plan(
-                        ok,
-                        "kv_source_layer must reference an earlier GQA layer with matching KV dims",
-                    )?;
-                }
-            }
+            } => self.validate_gqa_mixer(
+                idx,
+                *n_heads,
+                *n_kv_heads,
+                *head_dim,
+                *window,
+                *kv_source_layer,
+            )?,
             TokenMixerSpec::Gdn {
                 n_k_heads,
                 n_v_heads,
@@ -915,6 +957,23 @@ impl ModelPlan {
             } => ensure_plan(
                 *n_heads > 0 && *qk_head_dim > 0 && *v_head_dim > 0 && *conv_k > 0,
                 "invalid GDP dimensions",
+            )?,
+            TokenMixerSpec::Mamba2 {
+                n_heads,
+                head_dim,
+                ssm_state_size,
+                n_groups,
+                conv_k,
+                ..
+            } => ensure_plan(
+                *n_heads > 0
+                    && *head_dim > 0
+                    && head_dim.is_multiple_of(16)
+                    && *ssm_state_size == 128
+                    && *n_groups > 0
+                    && n_heads.is_multiple_of(*n_groups)
+                    && *conv_k == 4,
+                "invalid Mamba2 dimensions",
             )?,
         }
         Ok(())
@@ -1058,9 +1117,59 @@ fn nemochonk_layer_plan(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> Layer
     }
 }
 
+fn nemotron_h_layer_plan(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> LayerPlan {
+    let mb = &cfg.mixer.mamba2;
+    let (token_mixer, channel_mixer) = match mb.pattern[l as usize] {
+        NemotronHLayerKind::Mamba => (
+            TokenMixerSpec::Mamba2 {
+                n_heads: mb.num_heads,
+                head_dim: mb.head_dim,
+                ssm_state_size: mb.ssm_state_size,
+                n_groups: mb.n_groups,
+                conv_k: mb.conv_k,
+                use_conv_bias: mb.use_conv_bias,
+            },
+            ChannelMixerSpec::None,
+        ),
+        NemotronHLayerKind::Attention => (
+            TokenMixerSpec::Gqa {
+                n_heads: cfg.num_attention_heads,
+                n_kv_heads: cfg.num_key_value_heads,
+                head_dim: cfg.head_dim,
+                qk_norm: false,
+                attn_bias: false,
+                has_o_bias: false,
+                output_gate: AttnGateType::None,
+                interleaved_q_gate: false,
+                window: AttnWindow::Full,
+                sinks: false,
+                qsa_indexer: false,
+                kv_source_layer: None,
+            },
+            ChannelMixerSpec::None,
+        ),
+        NemotronHLayerKind::Moe => (TokenMixerSpec::None, sparse_moe_from_config(cfg, moe_dt)),
+        NemotronHLayerKind::Mlp => (
+            TokenMixerSpec::None,
+            ChannelMixerSpec::DenseMlp {
+                intermediate_size: cfg.intermediate_size,
+                bias: false,
+            },
+        ),
+    };
+    LayerPlan {
+        layer_idx: l,
+        token_mixer,
+        channel_mixer,
+    }
+}
+
 fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> LayerPlan {
     if cfg.has_nemochonk_blocks() {
         return nemochonk_layer_plan(cfg, l, moe_dt);
+    }
+    if cfg.has_mamba2() {
+        return nemotron_h_layer_plan(cfg, l, moe_dt);
     }
     let m = &cfg.mixer;
     let token_mixer = if cfg.has_mla() {

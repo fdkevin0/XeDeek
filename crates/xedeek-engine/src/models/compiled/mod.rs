@@ -71,6 +71,7 @@ pub(crate) use ops::dhc::PackedMoeLayerWeights;
 pub use ops::dhc::{DynamicHcDeviceWeights, HcLayerWeights, PrefillParityMode};
 pub(crate) use ops::dhc_exec::BatchDecodeScratch;
 pub(crate) use ops::gdn::GdnVerifyMode;
+pub(crate) use ops::mamba2::{mamba2_layer_state_bytes, Mamba2LayerWeights};
 pub use ops::qsa::QsaLayerDeviceWeights;
 pub(crate) use ops::qsa::TieredKvDevice;
 pub(crate) use ops::{GdnSpecRollback, MutableDecodePatch};
@@ -315,7 +316,7 @@ macro_rules! dispatch_ctx {
             gdn_rec_alt_addr: $s.gdn_rec_alt.as_ref().map_or(0, DeviceBuffer::device_addr),
             gdn_rec_swapped: $s.gdn_rec_swapped,
             layers: &$s.layers, kv: $s.kv_store.view($addrs.page_table),
-            gdn_planes: $s.planes.gdn, qsa_k_idx_planes: &$s.planes.qsa_k_idx,
+            gdn_planes: $s.planes.gdn, mamba2_planes: $s.planes.mamba2, qsa_k_idx_planes: &$s.planes.qsa_k_idx,
             gdp_planes: &$s.planes.gdp, dsa_planes: &$s.planes.dsa,
             ws: &$s.ws, nvfp4_seq: $s.nvfp4_seq.as_ref(), addrs: $addrs,
             sparse_overrides: $s.cache.dc_box.as_ref().map_or(SparseOverrideSource::None, SparseOverrideSource::DcBox),
@@ -586,6 +587,7 @@ pub(crate) struct CompiledDispatchCtx<'a> {
     pub(crate) layers: &'a [CompiledLayerWeights],
     pub(crate) kv: CompiledKvView<'a>,
     pub(crate) gdn_planes: Option<[usize; 2]>,
+    pub(crate) mamba2_planes: Option<[usize; 2]>,
     pub(crate) qsa_k_idx_planes: &'a [usize],
     pub(crate) gdp_planes: &'a [[usize; 2]],
     pub(crate) dsa_planes: &'a [usize],
@@ -821,9 +823,11 @@ pub(crate) struct MlaAttnWeights {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TokenMixerWeights {
+    None,
     Gqa(GqaLayerWeights),
     Mla(MlaAttnWeights),
     Gdn(GdnLayerWeights),
+    Mamba2(Mamba2LayerWeights),
     Qsa(QsaLayerDeviceWeights),
     Gdp(GdpLayerWeights),
     Dsa(DsaLayerWeights),
@@ -923,6 +927,7 @@ impl CompiledLayerWeights {
     }
     pub(crate) fn push_projection_quants(&self, out: &mut Vec<WeightQuant>) {
         match self.token_mixer {
+            TokenMixerWeights::None => {}
             TokenMixerWeights::Gqa(ref g) => {
                 out.extend([g.qkv.quant, g.o_proj.quant]);
                 out.extend(g.gate.map(|gt| gt.quant));
@@ -930,6 +935,9 @@ impl CompiledLayerWeights {
             TokenMixerWeights::Gdn(ref g) => {
                 out.extend([g.qkv.quant, g.out.quant]);
                 out.extend(g.z.map(|z| z.quant));
+            }
+            TokenMixerWeights::Mamba2(ref m) => {
+                out.extend([m.in_proj.quant, m.out_proj.quant]);
             }
             TokenMixerWeights::Qsa(ref q) => {
                 out.extend([q.qkv_quant, q.o_proj.quant]);
@@ -952,11 +960,12 @@ impl CompiledLayerWeights {
             ChannelMixerWeights::Dense(DenseMlpWeights::Relu2 { w1, w2 }) => {
                 out.extend([w1.quant, w2.quant]);
             }
-            ChannelMixerWeights::Moe(ref m) => out.extend(
-                m.shared_mlp
-                    .iter()
-                    .flat_map(|s| s.linears().map(|w| w.quant)),
-            ),
+            ChannelMixerWeights::Moe(ref m) => out.extend(m.shared_mlp.iter().flat_map(|s| {
+                s.linears()
+                    .into_iter()
+                    .filter(|w| w.w.addr() != 0)
+                    .map(|w| w.quant)
+            })),
             ChannelMixerWeights::LatentMoe(ref m) => {
                 out.extend([m.down_proj, m.up_proj, m.shared_w1, m.shared_w2].map(|w| w.quant));
             }
@@ -998,6 +1007,7 @@ pub(crate) struct CompiledSlotState {
 #[derive(Default)]
 pub(crate) struct CompiledStatePlanes {
     pub(crate) gdn: Option<[usize; 2]>,
+    pub(crate) mamba2: Option<[usize; 2]>,
     pub(crate) ple: Option<usize>,
     pub(crate) qsa_k_idx: Vec<usize>,
     pub(crate) gdp: Vec<[usize; 2]>,
@@ -1428,7 +1438,7 @@ impl CompiledEngine {
         Ok(f64::from(sum) / (ar.moe_k_eff_calls as f64))
     }
     pub(crate) fn reset_slot_sconv_rings(&mut self, slot: usize) -> Result<(), EngineError> {
-        if self.attn_res.is_none() && self.planes.gdn.is_none() {
+        if self.attn_res.is_none() && self.planes.gdn.is_none() && self.planes.mamba2.is_none() {
             return Ok(());
         }
         self.state_arena

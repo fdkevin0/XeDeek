@@ -361,3 +361,73 @@ pub struct LowBitExpertGroup<'a> {
     /// Routing weights aligned with `token_indices`.
     pub route_weights: &'a [f32],
 }
+
+/// Non-owning borrowed view of one non-gated squared-ReLU (`up_proj` + `down_proj`) expert in host RAM.
+///
+/// Supports uniform and mixed `(up_fmt, dn_fmt)` pairings (`W4A16G32Asym`, `Mxfp4G32`, `Nvfp4G16`,
+/// `W3A16G64`, and low-bit GGUF formats) including `K = 1856` (`% 64 == 0`, `% 32 == 0`).
+#[derive(Debug, Clone, Copy)]
+pub struct Relu2ExpertView<'a> {
+    /// Tiled `[inter, hidden]` `up_proj` quantized `u32` words.
+    pub up_qw: &'a [u32],
+    /// Tiled `[inter, hidden]` `up_proj` raw scale bytes.
+    pub up_sc: &'a [u8],
+    /// Per-tensor FP32 global scale for `up_proj` (`1.0` for non-NVFP4 formats).
+    pub up_s2: f32,
+    /// Tiled `[hidden, inter]` `down_proj` quantized `u32` words.
+    pub down_qw: &'a [u32],
+    /// Tiled `[hidden, inter]` `down_proj` raw scale bytes.
+    pub down_sc: &'a [u8],
+    /// Per-tensor FP32 global scale for `down_proj` (`1.0` for non-NVFP4 formats).
+    pub down_s2: f32,
+}
+
+impl Relu2ExpertView<'_> {
+    /// Validates backing slice lengths and global scales for `(up_fmt, dn_fmt, hidden, inter)`.
+    pub fn validate(
+        &self,
+        up_fmt: MoeWeightFormat,
+        dn_fmt: MoeWeightFormat,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<(), CpuMoeError> {
+        if !self.up_s2.is_finite() || !self.down_s2.is_finite() {
+            return Err(CpuMoeError::InvalidArgument(
+                "Relu2 expert global scales must be finite",
+            ));
+        }
+        check_expert_slices([
+            (
+                "up_qw",
+                up_fmt.qweight_u32_count(inter, hidden),
+                self.up_qw.len(),
+            ),
+            (
+                "up_sc",
+                up_fmt.scale_byte_count(inter, hidden),
+                self.up_sc.len(),
+            ),
+            (
+                "down_qw",
+                dn_fmt.qweight_u32_count(hidden, inter),
+                self.down_qw.len(),
+            ),
+            (
+                "down_sc",
+                dn_fmt.scale_byte_count(hidden, inter),
+                self.down_sc.len(),
+            ),
+        ])
+    }
+}
+
+/// One unique cold non-gated squared-ReLU expert grouped across arbitrary tokens (`M >= 1`).
+#[derive(Debug, Clone, Copy)]
+pub struct Relu2ExpertGroup<'a> {
+    /// Borrowed expert weights.
+    pub expert: Relu2ExpertView<'a>,
+    /// Token indices into `x_f16[num_tokens, hidden]` and `y_out_f16[num_tokens, hidden]`.
+    pub token_indices: &'a [usize],
+    /// Routing weights aligned with `token_indices`.
+    pub route_weights: &'a [f32],
+}

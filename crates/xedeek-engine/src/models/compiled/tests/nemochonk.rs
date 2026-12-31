@@ -309,6 +309,7 @@ impl CompiledWideResHarness {
                 kv_quant: KvQuantMode::Q8_0,
             },
             gdn_planes: None,
+            mamba2_planes: None,
             qsa_k_idx_planes: &[],
             gdp_planes: &self.gdp_planes,
             dsa_planes: &self.dsa_planes,

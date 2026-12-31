@@ -66,7 +66,12 @@ pub(crate) const fn kernel_for(quant: QuantKind, op: QuantOp) -> Option<HotKerne
             Q::Nvfp4G16 => H::MoeNvfp4GateUpSwiglu { sk8: sk_hi },
             Q::Mxfp4G32 => H::MoeMxfp4GateUpSwiglu { sk4: sk_hi },
         },
-        O::MoeM1Up(sk4) if matches!(quant, Q::Mxfp4G32) => H::MoeMxfp4UpRelu2 { sk4 },
+        O::MoeM1Up(sk_hi) => match quant {
+            Q::Mxfp4G32 => H::MoeMxfp4UpRelu2 { sk4: sk_hi },
+            Q::Nvfp4G16 => H::MoeNvfp4UpRelu2 { sk8: sk_hi },
+            Q::W4a16G32Asym => H::MoeW4a16G32AsymUpRelu2 { sk8: sk_hi },
+            _ => return None,
+        },
         O::MoeM1Dn(sk_hi) => match quant {
             Q::W4a16G128 => H::MoeW4a16DownAccum { sk2: sk_hi },
             Q::W3a16G64 => H::MoeW3a16DownAccum { sk2: sk_hi },
@@ -86,7 +91,12 @@ pub(crate) const fn kernel_for(quant: QuantKind, op: QuantOp) -> Option<HotKerne
             Q::Nvfp4G16 => H::MoeNvfp4GateUpSwigluGrouped,
             Q::Mxfp4G32 => H::MoeMxfp4GateUpSwigluGrouped,
         },
-        O::MoeGrpUp if matches!(quant, Q::Mxfp4G32) => H::MoeMxfp4UpRelu2Grouped,
+        O::MoeGrpUp => match quant {
+            Q::Mxfp4G32 => H::MoeMxfp4UpRelu2Grouped,
+            Q::Nvfp4G16 => H::MoeNvfp4UpRelu2Grouped,
+            Q::W4a16G32Asym => H::MoeW4a16G32AsymUpRelu2Grouped,
+            _ => return None,
+        },
         O::MoeGrpDn(sk_idx) => match quant {
             Q::W4a16G128 => H::MoeW4a16DownGroupedStage1 { sk_idx },
             Q::W3a16G64 => H::MoeW3a16DownGroupedStage1 { sk4: sk_idx == 1 },
@@ -103,7 +113,6 @@ pub(crate) const fn kernel_for(quant: QuantKind, op: QuantOp) -> Option<HotKerne
             Q::W4a16G128 | Q::W3a16G64 => H::MoeW4a16DownReduceStage2 { vec64 },
             _ => return None,
         },
-        _ => return None,
     })
 }
 
@@ -534,6 +543,10 @@ macro_rules! delegate_quant_moe {
     };
     ($(#[$d:meta])* m1_gu $n:ident ($q:ident); $($r:tt)*) => {
         delegate_quant_moe!(@f $(#[$d])* $n ($q) (p: &MoeM1GateUpParams, dims: (i32, i32), sk: i32, s: Option<&Event>, w: &[&Event]) => |d, k| d.moe_m1_gu(k, stringify!($n), p, dims, (sk, false), (s, w)));
+        delegate_quant_moe!($($r)*);
+    };
+    ($(#[$d:meta])* m1_up $n:ident ($q:ident); $($r:tt)*) => {
+        delegate_quant_moe!(@f $(#[$d])* $n ($q) (p: &MoeM1GateUpParams, dims: (i32, i32), sk: i32, s: Option<&Event>, w: &[&Event]) => |d, k| d.moe_m1_gu(k, stringify!($n), p, dims, (sk, true), (s, w)));
         delegate_quant_moe!($($r)*);
     };
     ($(#[$d:meta])* m1_gu_nosync $n:ident ($q:ident); $($r:tt)*) => {

@@ -24,6 +24,7 @@ pub(super) fn split_layer_key(key: &str) -> Option<(usize, &str)> {
     for pfx in [
         "model.layers.",
         "model.language_model.layers.",
+        "backbone.layers.",
         "layers.",
         "blk.",
     ] {
@@ -113,13 +114,13 @@ fn resolve_gguf_layer_tensor_slice(
 
     let whole = |suffix: &str| whole_gguf_slice(gguf, format!("blk.{l}.{suffix}"), false);
     match tail_clean {
-        "input_layernorm" | "attn_norm" => Ok(whole("attn_norm.weight")),
+        "input_layernorm" | "attn_norm" | "norm" => Ok(whole("attn_norm.weight")),
         "post_attention_layernorm" | "ffn_norm" | "post_attention_norm" => {
             Ok(whole("ffn_norm.weight").or_else(|| whole("post_attention_norm.weight")))
         }
         "self_attn.q_norm" | "attn_q_norm" => Ok(whole("attn_q_norm.weight")),
         "self_attn.k_norm" | "attn_k_norm" => Ok(whole("attn_k_norm.weight")),
-        "self_attn.q_proj" | "attn_q" => split_or_fused_gguf_slice(
+        "self_attn.q_proj" | "mixer.q_proj" | "attn_q" => split_or_fused_gguf_slice(
             gguf,
             format!("blk.{l}.attn_q.weight"),
             format!("blk.{l}.attn_qkv.weight"),
@@ -127,7 +128,7 @@ fn resolve_gguf_layer_tensor_slice(
             q_dim,
             true,
         ),
-        "self_attn.k_proj" | "attn_k" => split_or_fused_gguf_slice(
+        "self_attn.k_proj" | "mixer.k_proj" | "attn_k" => split_or_fused_gguf_slice(
             gguf,
             format!("blk.{l}.attn_k.weight"),
             format!("blk.{l}.attn_qkv.weight"),
@@ -135,7 +136,7 @@ fn resolve_gguf_layer_tensor_slice(
             kv_dim,
             true,
         ),
-        "self_attn.v_proj" | "attn_v" => split_or_fused_gguf_slice(
+        "self_attn.v_proj" | "mixer.v_proj" | "attn_v" => split_or_fused_gguf_slice(
             gguf,
             format!("blk.{l}.attn_v.weight"),
             format!("blk.{l}.attn_qkv.weight"),
@@ -143,7 +144,7 @@ fn resolve_gguf_layer_tensor_slice(
             kv_dim,
             false,
         ),
-        "self_attn.o_proj" | "attn_output" => Ok(whole("attn_output.weight")),
+        "self_attn.o_proj" | "mixer.o_proj" | "attn_output" => Ok(whole("attn_output.weight")),
         "self_attn.o_proj.bias" | "attn_output.bias" => Ok(whole("attn_output.bias")),
         "self_attn.sinks" | "attn_sinks" => Ok(whole("attn_sinks.weight")),
         "mlp.gate_proj" | "ffn_gate" => split_or_fused_gguf_slice(
@@ -154,7 +155,7 @@ fn resolve_gguf_layer_tensor_slice(
             inter,
             false,
         ),
-        "mlp.up_proj" | "ffn_up" => split_or_fused_gguf_slice(
+        "mlp.up_proj" | "mixer.up_proj" | "ffn_up" => split_or_fused_gguf_slice(
             gguf,
             format!("blk.{l}.ffn_up.weight"),
             format!("blk.{l}.ffn_gate_up.weight"),
@@ -162,12 +163,15 @@ fn resolve_gguf_layer_tensor_slice(
             inter,
             false,
         ),
-        "mlp.down_proj" | "ffn_down" => Ok(whole("ffn_down.weight")),
-        "mlp.gate" | "mlp.router" | "ffn_gate_inp" => Ok(whole("ffn_gate_inp.weight")),
-        "mlp.gate.bias" | "mlp.router.bias" | "ffn_gate_inp.bias" => Ok(whole("ffn_gate_inp.bias")),
-        "mlp.gate.e_score_correction_bias" | "exp_probs_b.bias" | "exp_probs_b" => {
-            Ok(whole("exp_probs_b.bias"))
+        "mlp.down_proj" | "mixer.down_proj" | "ffn_down" => Ok(whole("ffn_down.weight")),
+        "mlp.gate" | "mlp.router" | "mixer.gate" | "ffn_gate_inp" => {
+            Ok(whole("ffn_gate_inp.weight"))
         }
+        "mlp.gate.bias" | "mlp.router.bias" | "ffn_gate_inp.bias" => Ok(whole("ffn_gate_inp.bias")),
+        "mlp.gate.e_score_correction_bias"
+        | "mixer.gate.e_score_correction_bias"
+        | "exp_probs_b.bias"
+        | "exp_probs_b" => Ok(whole("exp_probs_b.bias")),
         _ => resolve_gguf_ext_layer_tensor_slice(gguf, meta, l, tail_clean),
     }
 }
@@ -213,11 +217,18 @@ fn resolve_gguf_ext_layer_tensor_slice(
         "linear_attn.in_proj_a" | "ssm_alpha" => {
             fused("ssm_alpha.weight", "ssm_beta_alpha.weight", vh, vh)
         }
-        "linear_attn.conv1d" | "ssm_conv1d" => Ok(whole("ssm_conv1d.weight")),
-        "linear_attn.A_log" | "ssm_a" => Ok(whole("ssm_a").or_else(|| whole("ssm_a.weight"))),
-        "linear_attn.dt_bias" | "ssm_dt.bias" | "ssm_dt" => Ok(whole("ssm_dt.bias")),
-        "linear_attn.norm" | "ssm_norm" => Ok(whole("ssm_norm.weight")),
-        "linear_attn.out_proj" | "ssm_out" => Ok(whole("ssm_out.weight")),
+        "linear_attn.conv1d" | "mixer.conv1d" | "ssm_conv1d" => Ok(whole("ssm_conv1d.weight")),
+        "mixer.conv1d.bias" | "ssm_conv1d.bias" => Ok(whole("ssm_conv1d.bias")),
+        "linear_attn.A_log" | "mixer.A_log" | "mixer.ssm_a" | "ssm_a" => {
+            Ok(whole("ssm_a").or_else(|| whole("ssm_a.weight")))
+        }
+        "mixer.D" | "mixer.ssm_d" | "ssm_d" => Ok(whole("ssm_d").or_else(|| whole("ssm_d.weight"))),
+        "linear_attn.dt_bias" | "mixer.dt_bias" | "ssm_dt.bias" | "ssm_dt" => {
+            Ok(whole("ssm_dt.bias"))
+        }
+        "linear_attn.norm" | "mixer.norm" | "ssm_norm" => Ok(whole("ssm_norm.weight")),
+        "mixer.in_proj" | "ssm_in" => Ok(whole("ssm_in.weight")),
+        "linear_attn.out_proj" | "mixer.out_proj" | "ssm_out" => Ok(whole("ssm_out.weight")),
         // Qwen4 DHC-4 Hyper-Connections (`attn_hyper_connection.*`, `mlp_hyper_connection.*`)
         "attn_hyper_connection.hc_norm" => Ok(whole("hc_attn_norm.weight")),
         "attn_hyper_connection.input_mix_weight_down" => {
@@ -262,12 +273,14 @@ fn resolve_gguf_ext_layer_tensor_slice(
         "mlp.shared_experts.gate_proj" | "mlp.shared_expert.gate_proj" | "ffn_gate_shexp" => {
             Ok(whole("ffn_gate_shexp.weight"))
         }
-        "mlp.shared_experts.up_proj" | "mlp.shared_expert.up_proj" | "ffn_up_shexp" => {
-            Ok(whole("ffn_up_shexp.weight"))
-        }
-        "mlp.shared_experts.down_proj" | "mlp.shared_expert.down_proj" | "ffn_down_shexp" => {
-            Ok(whole("ffn_down_shexp.weight"))
-        }
+        "mlp.shared_experts.up_proj"
+        | "mlp.shared_expert.up_proj"
+        | "mixer.shared_experts.up_proj"
+        | "ffn_up_shexp" => Ok(whole("ffn_up_shexp.weight")),
+        "mlp.shared_experts.down_proj"
+        | "mlp.shared_expert.down_proj"
+        | "mixer.shared_experts.down_proj"
+        | "ffn_down_shexp" => Ok(whole("ffn_down_shexp.weight")),
         _ => Ok(None),
     }
 }
@@ -321,6 +334,7 @@ pub(super) fn resolve_gguf_tensor_slice(
         }
         "model.embed_tokens"
         | "model.language_model.embed_tokens"
+        | "backbone.embeddings"
         | "embed_tokens"
         | "token_embd" => {
             return Ok(whole_gguf_slice(
@@ -329,7 +343,7 @@ pub(super) fn resolve_gguf_tensor_slice(
                 false,
             ));
         }
-        "model.norm" | "model.language_model.norm" | "norm" | "output_norm" => {
+        "model.norm" | "model.language_model.norm" | "backbone.norm_f" | "norm" | "output_norm" => {
             return Ok(whole_gguf_slice(
                 gguf,
                 "output_norm.weight".to_owned(),
@@ -499,6 +513,20 @@ const fn is_native_k256_dense(dt: TensorDType) -> bool {
     )
 }
 
+const fn align_gguf_dense_target(dt: TensorDType, cols: usize) -> TensorDType {
+    if is_native_k256_dense(dt) && !cols.is_multiple_of(256) {
+        if cols.is_multiple_of(128) {
+            TensorDType::Q8_0
+        } else {
+            TensorDType::F16
+        }
+    } else if matches!(dt, TensorDType::Q8_0) && !cols.is_multiple_of(128) {
+        TensorDType::F16
+    } else {
+        dt
+    }
+}
+
 /// Probes the target [`TensorDType`] of a single dense linear projection in `gguf` (zero payload read).
 pub fn probe_gguf_linear_dtype(
     gguf: &GgufLoader,
@@ -524,7 +552,14 @@ pub fn probe_gguf_linear_dtype(
         HfError::MissingAsset(format!("missing GGUF linear tensor for `{prefix}`"))
     })?;
     let info = gguf.tensor_info(&slice.name)?;
-    let dt = dense_ggml_target_dtype_for_family(meta.config.family, info.ggml_type, &slice.name)?;
+    let eff_cols = match slice.col_map {
+        ColMap::Slice { cols, .. } => cols,
+        _ => info.cols,
+    };
+    let dt = align_gguf_dense_target(
+        dense_ggml_target_dtype_for_family(meta.config.family, info.ggml_type, &slice.name)?,
+        eff_cols,
+    );
     if is_native_k256_dense(dt)
         && matches!(
             classify_gdn_linear_role(meta, &slice),
@@ -756,14 +791,18 @@ fn load_gguf_linear_inner(
     } else {
         slice.rows
     };
+    let info = gguf.tensor_info(&slice.name)?;
+    let eff_cols = match slice.col_map {
+        ColMap::Slice { cols, .. } => cols,
+        _ => info.cols,
+    };
     let raw_target = match (explicit_target, pad_k_opt) {
-        (Some(dt), _) => dt,
+        (Some(dt), _) => align_gguf_dense_target(dt, eff_cols),
         (None, Some(_)) => TensorDType::Q8_0,
-        (None, None) => dense_ggml_target_dtype_for_family(
-            meta.config.family,
-            gguf.tensor_info(&slice.name)?.ggml_type,
-            &slice.name,
-        )?,
+        (None, None) => align_gguf_dense_target(
+            dense_ggml_target_dtype_for_family(meta.config.family, info.ggml_type, &slice.name)?,
+            eff_cols,
+        ),
     };
     if let Some((untile, role)) = classify_gdn_linear_role(meta, &slice) {
         let target_dtype = if role == GdnLinearRole::OutProj && is_native_k256_dense(raw_target) {

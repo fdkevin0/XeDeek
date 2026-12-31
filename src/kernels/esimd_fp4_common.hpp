@@ -127,16 +127,8 @@ ESIMD_INLINE void slm_stage_a_8x64(const sycl::half* src_mat, int32_t row_id, in
                                          a32.select<16, 1>(16));
 }
 
-// Exact clamped squared-ReLU: relu(clamp_scale * tanh(x / clamp_scale))^2.
-// Uses exp(-2u) for u > 0 so exp argument is always <= 0 (overflow-free).
-ESIMD_INLINE esimd::simd<float, 16> clamped_relu2_16(esimd::simd<float, 16> x, float clamp_scale) {
-  esimd::simd<float, 16> y = esimd::max(x, 0.0f);
-  if (clamp_scale > 0.0f) {
-    const esimd::simd<float, 16> e = esimd::exp((-2.0f / clamp_scale) * y);
-    y = clamp_scale * ((1.0f - e) / (1.0f + e));
-  }
-  return y * y;
-}
+// Shared clamped/unclamped squared-ReLU helper from esimd_moe_unpack.hpp.
+using moe_detail::clamped_relu2_16;
 
 template <int kStrides>
 ESIMD_INLINE bool slm_reduce_tile16(int lid, int group_base_tid, int lane_in_group,
@@ -600,6 +592,7 @@ ESIMD_INLINE void moe_fp4_grouped_xmx_body(
         const int32_t pid = g_pairs[tok_base + r];
         esimd::simd<float, kTileN> out_v;
         if constexpr (kIsRelu2) {
+          if constexpr (Policy::kHasGlobalScales) v0 *= s2_0;
           out_v = clamped_relu2_16(v0, p0);
         } else if constexpr (kIsGateUp) {
           esimd::simd<float, kTileN> v1 = moe_detail::join_dpas_row16(c1_0, c1_1, r);
@@ -692,6 +685,10 @@ ESIMD_INLINE void moe_fp4_up_relu2_body(sycl::nd_item<1> item,
   if (!valid) return;
   const int a = g_tile / p.num_tiles;
   const int nt = g_tile - a * p.num_tiles;
+  if constexpr (Policy::kHasGlobalScales) {
+    const int32_t slot = p.active_expert_ids[a];
+    if (slot >= 0) acc *= p.experts_global_scales[static_cast<size_t>(slot)];
+  }
   esimd::block_store<sycl::half, 16>(
       static_cast<sycl::half*>(p.out_mid) + static_cast<size_t>(a) * p.inter + nt * 16,
       esimd::simd<sycl::half, 16>(clamped_relu2_16(acc, p.act_p0)), kStoreProps);

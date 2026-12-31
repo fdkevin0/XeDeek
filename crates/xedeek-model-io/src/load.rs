@@ -458,6 +458,38 @@ pub fn probe_gate_up_dtype(
     probe_prefixes_dtype(loader, &[gate_prefix, up_prefix], fallback_dtype)
 }
 
+/// Metadata-only Pass-1 probe for single-projection `ReLU^2` MoE routed expert `(up, down)` dtypes.
+#[must_use]
+pub fn probe_relu2_expert_dtypes(
+    loader: &SafetensorsLoader,
+    layer_prefix: &str,
+    layer: usize,
+    moe_quant: MoeQuantMode,
+) -> (TensorDType, TensorDType) {
+    let base = if loader_has_nvfp4(
+        loader,
+        &format!("{layer_prefix}{layer}.mixer.experts.0.up_proj"),
+    ) || loader_has_prequant(
+        loader,
+        &format!("{layer_prefix}{layer}.mixer.experts.0.up_proj"),
+    ) {
+        format!("{layer_prefix}{layer}.mixer.experts")
+    } else {
+        format!("{layer_prefix}{layer}.mlp.experts")
+    };
+    let pick = |suffix, fb| {
+        if loader_has_nvfp4(loader, &format!("{base}.0.{suffix}")) {
+            TensorDType::Nvfp4G16
+        } else {
+            fb
+        }
+    };
+    (
+        pick("up_proj", moe_quant.gate_up_dtype()),
+        pick("down_proj", moe_quant.down_dtype()),
+    )
+}
+
 /// Metadata-only Pass-1 probe for layer `layer`'s MoE routed expert `(gate_up, down)` dtypes.
 #[must_use]
 pub fn probe_expert_dtypes(
@@ -1217,26 +1249,103 @@ pub fn load_moe_experts_layer(
         assemble_expert_bank_w4_or_w3(parts, num_experts, 2 * moe_inter, hidden, gu_dt)
     };
 
-    let dn_bank = if loader_has_nvfp4(loader, &format!("{base}.0.down_proj")) {
-        let parts = par_collect_experts(num_experts, |e| {
-            let d = load_nvfp4_matrix(loader, &format!("{base}.{e}.down_proj"))?;
-            Ok((d.qw, d.sc, vec![d.global_scale]))
-        })?;
-        assemble_expert_bank_nvfp4(parts, num_experts, hidden, moe_inter)
-    } else {
-        let dn_dt = moe_quant.down_dtype();
-        let parts = par_collect_experts(num_experts, |e| {
-            let dp = format!("{base}.{e}.down_proj");
-            if !loader_has_prequant(loader, &dp) {
-                return Err(unsupported(&dp));
-            }
-            let dm = load_prequant_matrix(loader, &dp, dn_dt)?;
-            Ok((dm.qw, dm.sc))
-        })?;
-        assemble_expert_bank_w4_or_w3(parts, num_experts, hidden, moe_inter, dn_dt)
-    };
+    let dn_bank = load_single_moe_proj_bank(
+        loader,
+        &base,
+        "down_proj",
+        num_experts,
+        hidden,
+        moe_inter,
+        moe_quant.down_dtype(),
+    )?;
 
     Ok((gu_bank, dn_bank))
+}
+
+fn load_single_moe_proj_bank(
+    loader: &SafetensorsLoader,
+    base: &str,
+    proj_name: &str,
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    prequant_dtype: TensorDType,
+) -> Result<PackedExpertBank, HfError> {
+    if loader_has_nvfp4(loader, &format!("{base}.0.{proj_name}")) {
+        let parts = par_collect_experts(num_experts, |e| {
+            let m = load_nvfp4_matrix(loader, &format!("{base}.{e}.{proj_name}"))?;
+            Ok((m.qw, m.sc, vec![m.global_scale]))
+        })?;
+        Ok(assemble_expert_bank_nvfp4(
+            parts,
+            num_experts,
+            rows_per_expert,
+            cols,
+        ))
+    } else {
+        let parts = par_collect_experts(num_experts, |e| {
+            let p = format!("{base}.{e}.{proj_name}");
+            if !loader_has_prequant(loader, &p) {
+                return Err(HfError::UnsupportedDtype(format!(
+                    "Safetensors MoE expert {p} requires pre-quantized NVFP4, AutoRound, or compressed-tensors weights; online lossy W4/W3 quantization is not supported"
+                )));
+            }
+            let m = load_prequant_matrix(loader, &p, prequant_dtype)?;
+            Ok((m.qw, m.sc))
+        })?;
+        Ok(assemble_expert_bank_w4_or_w3(
+            parts,
+            num_experts,
+            rows_per_expert,
+            cols,
+            prequant_dtype,
+        ))
+    }
+}
+
+/// Loads single-projection `ReLU^2` MoE routed experts (`up_proj` + `down_proj`, NO `gate_proj`)
+/// for one `nemotron_h` Safetensors layer into `(up_bank, down_bank)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public single-projection ReLU^2 MoE loader matching load_moe_experts_layer"
+)]
+pub fn load_relu2_moe_experts_layer(
+    loader: &SafetensorsLoader,
+    layer_prefix: &str,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    moe_quant: MoeQuantMode,
+    _fp8_block: (usize, usize),
+) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+    let mixer_base = format!("{layer_prefix}{layer}.mixer.experts");
+    let base = if loader_has_nvfp4(loader, &format!("{mixer_base}.0.up_proj"))
+        || loader_has_prequant(loader, &format!("{mixer_base}.0.up_proj"))
+    {
+        mixer_base
+    } else {
+        format!("{layer_prefix}{layer}.mlp.experts")
+    };
+    let up_bank = load_single_moe_proj_bank(
+        loader,
+        &base,
+        "up_proj",
+        num_experts,
+        moe_inter,
+        hidden,
+        moe_quant.gate_up_dtype(),
+    )?;
+    let dn_bank = load_single_moe_proj_bank(
+        loader,
+        &base,
+        "down_proj",
+        num_experts,
+        hidden,
+        moe_inter,
+        moe_quant.down_dtype(),
+    )?;
+    Ok((up_bank, dn_bank))
 }
 
 pub(crate) fn assemble_expert_bank_nvfp4(

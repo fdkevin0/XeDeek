@@ -63,6 +63,8 @@ pub enum CompiledMoeAct {
     SwiGlu = 0,
     /// Clamped GptOss SwiGLU (`alpha=1.702`, `limit=swiglu_limit`).
     GptOssSwiGlu = 1,
+    /// Non-gated squared-ReLU (`relu(up)^2`, `nemotron_h`).
+    Relu2 = 2,
 }
 
 /// Static MoE router variant carried inside [`FusedOp::MoeBlock`].
@@ -215,6 +217,17 @@ pub enum FusedOp {
         layer: u16,
         /// Dense GDN layer index (`0..num_gdn_layers`).
         gdn_idx: u16,
+        /// Normalized input activation slot.
+        src: WsSlot,
+        /// Residual accumulator slot.
+        acc: WsSlot,
+    },
+    /// Mamba-2 selective state-space (SSD) token mixer accumulated into `acc`.
+    Mamba2Recurrent {
+        /// Physical layer index.
+        layer: u16,
+        /// Dense Mamba-2 layer index (`0..num_mamba2_layers`).
+        mamba_idx: u16,
         /// Normalized input activation slot.
         src: WsSlot,
         /// Residual accumulator slot.
@@ -591,8 +604,8 @@ pub fn expand_plan_visits(plan: &ModelPlan) -> Vec<usize> {
 fn lower_layer_visit(
     plan: &ModelPlan,
     cfg: &LowerConfig,
-    (vi, pl, kv_idx, gdn_idx, moe_idx): (usize, usize, u16, u16, u16),
-    (h, pad_k, pad): (usize, usize, bool),
+    (vi, pl, kv_idx, gdn_idx, mamba_idx, moe_idx): (usize, usize, u16, u16, u16, u16),
+    (h, pad_k, pad, is_nemotron_h): (usize, usize, bool, bool),
     ops: &mut Vec<FusedOp>,
 ) -> Result<(), EngineError> {
     let lp = &plan.layers[pl];
@@ -602,7 +615,12 @@ fn lower_layer_visit(
         u16::try_from(vi).map_err(|_| EngineError::Runtime(format!("visit {vi} exceeds u16")))?;
     let is_mla = matches!(lp.token_mixer, TokenMixerSpec::Mla { .. });
     let is_gqa64 = matches!(lp.token_mixer, TokenMixerSpec::Gqa { head_dim: 64, .. });
-    ops.push(args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2, dst: WsSlot::Norm));
+    let has_token_mixer = !matches!(lp.token_mixer, TokenMixerSpec::None);
+    if has_token_mixer {
+        ops.push(
+            args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2, dst: WsSlot::Norm),
+        );
+    }
     let qkv_src = if pad && is_gqa64 {
         ops.push(args!(FusedOp::ZeroPadRows; src: WsSlot::Norm, dst: WsSlot::NormPad, src_cols: h as u16, dst_cols: pad_k as u16));
         WsSlot::NormPad
@@ -610,6 +628,7 @@ fn lower_layer_visit(
         WsSlot::Norm
     };
     match lp.token_mixer {
+        TokenMixerSpec::None => {}
         TokenMixerSpec::Gqa {
             head_dim: hd @ (64 | 128 | 256),
             window,
@@ -632,6 +651,9 @@ fn lower_layer_visit(
         TokenMixerSpec::Gdn { .. } => ops.push(
             args!(FusedOp::GdnRecurrent; layer: layer, gdn_idx: gdn_idx, src: WsSlot::Norm, acc: WsSlot::Residual),
         ),
+        TokenMixerSpec::Mamba2 { .. } => ops.push(
+            args!(FusedOp::Mamba2Recurrent; layer: layer, mamba_idx: mamba_idx, src: WsSlot::Norm, acc: WsSlot::Residual),
+        ),
         TokenMixerSpec::Mla { .. } => ops.push(
             args!(FusedOp::MlaAttention; layer: layer, visit: visit, src: WsSlot::Norm, acc: WsSlot::Residual),
         ),
@@ -641,10 +663,15 @@ fn lower_layer_visit(
             )))
         }
     }
+    let ch_norm = if has_token_mixer {
+        layer * 2 + 1
+    } else {
+        layer * 2
+    };
     match lp.channel_mixer {
         ChannelMixerSpec::None => {}
         ChannelMixerSpec::DenseMlp { .. } => ops.extend_from_slice(&[
-            args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2 + 1, dst: WsSlot::Norm),
+            args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: ch_norm, dst: WsSlot::Norm),
             args!(FusedOp::DenseMlp; layer: layer, src: WsSlot::Norm, acc: WsSlot::Residual),
         ]),
         ChannelMixerSpec::SparseMoe {
@@ -653,13 +680,16 @@ fn lower_layer_visit(
             shared_inter,
             ..
         } => {
-            let is_oss = cfg.use_gpt_oss_swiglu || gu_dtype == TensorDType::Mxfp4G32;
-            let act = if is_oss {
+            let is_oss =
+                !is_nemotron_h && (cfg.use_gpt_oss_swiglu || gu_dtype == TensorDType::Mxfp4G32);
+            let act = if is_nemotron_h {
+                CompiledMoeAct::Relu2
+            } else if is_oss {
                 CompiledMoeAct::GptOssSwiGlu
             } else {
                 CompiledMoeAct::SwiGlu
             };
-            let router = if is_mla || router_use_sigmoid {
+            let router = if is_mla || router_use_sigmoid || is_nemotron_h {
                 CompiledRouterKind::NoAuxTc
             } else if is_oss {
                 CompiledRouterKind::GptOss
@@ -667,7 +697,7 @@ fn lower_layer_visit(
                 CompiledRouterKind::Router512
             };
             ops.extend_from_slice(&[
-                args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: layer * 2 + 1, dst: WsSlot::Norm),
+                args!(FusedOp::RmsNorm; src: WsSlot::Residual, norm: ch_norm, dst: WsSlot::Norm),
                 args!(FusedOp::MoeBlock; layer: layer, moe_idx: moe_idx, src: WsSlot::Norm, acc: WsSlot::Residual, router: router, act: act),
             ]);
             if is_mla || shared_inter > 0 {
@@ -883,18 +913,23 @@ pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<Fused
         return lower_dhc_plan(plan);
     }
     let h = plan.dims.hidden_size as usize;
+    let is_nemotron_h = plan
+        .layers
+        .iter()
+        .any(|l| matches!(l.token_mixer, TokenMixerSpec::Mamba2 { .. }));
     let (pad_k, visits) = (cfg.pad_k.max(h), expand_plan_visits(plan));
-    let (mut next_kv, mut next_gdn, mut next_moe) = (0u16, 0u16, 0u16);
-    let idx_map: Vec<(u16, u16, u16)> = plan
+    let (mut next_kv, mut next_gdn, mut next_mamba, mut next_moe) = (0u16, 0u16, 0u16, 0u16);
+    let idx_map: Vec<(u16, u16, u16, u16)> = plan
         .layers
         .iter()
         .map(|l| {
-            let out = (next_kv, next_gdn, next_moe);
+            let out = (next_kv, next_gdn, next_mamba, next_moe);
             next_kv += u16::from(matches!(
                 l.token_mixer,
                 TokenMixerSpec::Gqa { .. } | TokenMixerSpec::Mla { .. }
             ));
             next_gdn += u16::from(matches!(l.token_mixer, TokenMixerSpec::Gdn { .. }));
+            next_mamba += u16::from(matches!(l.token_mixer, TokenMixerSpec::Mamba2 { .. }));
             next_moe += u16::from(matches!(
                 l.channel_mixer,
                 ChannelMixerSpec::SparseMoe { .. }
@@ -907,12 +942,12 @@ pub fn lower_model_plan(plan: &ModelPlan, cfg: &LowerConfig) -> Result<Vec<Fused
         dst: WsSlot::Residual,
     });
     for (vi, pl) in visits.into_iter().enumerate() {
-        let (kv_i, gdn_i, moe_i) = idx_map[pl];
+        let (kv_i, gdn_i, mamba_i, moe_i) = idx_map[pl];
         lower_layer_visit(
             plan,
             cfg,
-            (vi, pl, kv_i, gdn_i, moe_i),
-            (h, pad_k, pad_k > h),
+            (vi, pl, kv_i, gdn_i, mamba_i, moe_i),
+            (h, pad_k, pad_k > h, is_nemotron_h),
             &mut ops,
         )?;
     }
@@ -1075,6 +1110,7 @@ pub fn peephole_fuse(ops: Vec<FusedOp>, is_decode: bool) -> (Vec<FusedOp>, Fusio
 pub(crate) struct CompiledPlanMeta {
     pub(crate) num_kv_layers: usize,
     pub(crate) num_gdn_layers: usize,
+    pub(crate) num_mamba2_layers: usize,
     pub(crate) num_moe_layers: usize,
     pub(crate) has_dense_mlp: bool,
     pub(crate) has_gqa256_gate: bool,
@@ -1152,13 +1188,51 @@ fn apply_plan_layer(
             }
             meta.num_gdn_layers += 1;
         }
+        TokenMixerSpec::Mamba2 {
+            n_heads,
+            head_dim,
+            ssm_state_size,
+            n_groups,
+            conv_k,
+            use_conv_bias,
+        } => {
+            let m2 = &mut cfg.mixer.mamba2;
+            if meta.num_mamba2_layers == 0 {
+                m2.num_heads = n_heads;
+                m2.head_dim = head_dim;
+                m2.ssm_state_size = ssm_state_size;
+                m2.n_groups = n_groups;
+                m2.conv_k = conv_k;
+                m2.use_conv_bias = use_conv_bias;
+            } else if (n_heads, head_dim, ssm_state_size, n_groups)
+                != (m2.num_heads, m2.head_dim, m2.ssm_state_size, m2.n_groups)
+            {
+                return bad(format!("layer {idx} Mamba2 shape mismatch"));
+            }
+            if idx < xedeek_core::NEMOTRON_H_MAX_LAYERS {
+                m2.pattern[idx] = xedeek_core::NemotronHLayerKind::Mamba;
+            }
+            meta.num_mamba2_layers += 1;
+        }
+        TokenMixerSpec::None => {}
         ref o => return bad(format!("unsupported layer {idx} token mixer {o:?}")),
     }
+    if matches!(layer.token_mixer, TokenMixerSpec::Gqa { .. })
+        && idx < xedeek_core::NEMOTRON_H_MAX_LAYERS
+    {
+        cfg.mixer.mamba2.pattern[idx] = xedeek_core::NemotronHLayerKind::Attention;
+    }
     match layer.channel_mixer {
+        ChannelMixerSpec::None => {}
         ChannelMixerSpec::DenseMlp {
             intermediate_size,
             bias: false,
         } => {
+            if matches!(layer.token_mixer, TokenMixerSpec::None)
+                && idx < xedeek_core::NEMOTRON_H_MAX_LAYERS
+            {
+                cfg.mixer.mamba2.pattern[idx] = xedeek_core::NemotronHLayerKind::Mlp;
+            }
             meta.has_dense_mlp = true;
             cfg.intermediate_size = cfg.intermediate_size.max(intermediate_size);
         }
@@ -1178,6 +1252,11 @@ fn apply_plan_layer(
             tied_expert_layer: None,
             ..
         } => {
+            if matches!(layer.token_mixer, TokenMixerSpec::None)
+                && idx < xedeek_core::NEMOTRON_H_MAX_LAYERS
+            {
+                cfg.mixer.mamba2.pattern[idx] = xedeek_core::NemotronHLayerKind::Moe;
+            }
             let mc = &mut cfg.moe;
             if meta.num_moe_layers == 0 {
                 (
@@ -1261,7 +1340,13 @@ pub(crate) fn plan_to_compiled_config(
             .take_while(|l| matches!(l.channel_mixer, ChannelMixerSpec::DenseMlp { .. }))
             .count() as u32;
     }
-    cfg.family = if meta.num_gdn_layers > 0 {
+    if meta.num_mamba2_layers > 0 {
+        cfg.mixer.mamba2.num_pattern_layers = plan.layers.len() as u32;
+        cfg.moe.mlp_use_relu2 = true;
+    }
+    cfg.family = if meta.num_mamba2_layers > 0 {
+        ModelFamily::NemotronH
+    } else if meta.num_gdn_layers > 0 {
         cfg.mixer.full_attn_stride = (plan.layers.len() / meta.num_kv_layers).max(1) as u32;
         ModelFamily::Qwen38Dense
     } else if meta.num_moe_layers > 0 {

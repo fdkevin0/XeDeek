@@ -128,6 +128,7 @@ pub(crate) fn embed_and_lm_keys(
         .find_first(&[
             "model.embed_tokens.weight",
             "model.language_model.embed_tokens.weight",
+            "backbone.embeddings.weight",
         ])
         .ok_or_else(|| {
             EngineError::Runtime("missing model.embed_tokens.weight in HF directory".into())
@@ -263,10 +264,20 @@ impl QkvWeight {
         hidden: usize,
         fallback: TensorDType,
     ) -> Result<Self, EngineError> {
+        Self::load_pass_at(p, &format!("{lp}.self_attn"), qkv_dim, hidden, fallback)
+    }
+
+    pub(crate) fn load_pass_at(
+        p: &mut WeightPass<'_>,
+        sub_pfx: &str,
+        qkv_dim: usize,
+        hidden: usize,
+        fallback: TensorDType,
+    ) -> Result<Self, EngineError> {
         let (qp, kp, vp) = (
-            format!("{lp}.self_attn.q_proj"),
-            format!("{lp}.self_attn.k_proj"),
-            format!("{lp}.self_attn.v_proj"),
+            format!("{sub_pfx}.q_proj"),
+            format!("{sub_pfx}.k_proj"),
+            format!("{sub_pfx}.v_proj"),
         );
         let src = p.source()?;
         let has_bias = src.has(&format!("{qp}.bias"))
@@ -286,13 +297,13 @@ impl QkvWeight {
             return Ok(Self::default());
         }
         let qkv = src.load_fused_qkv(&qp, &kp, &vp, fallback, p.fp8_block())?;
-        check_packed_shape(&format!("{lp}.self_attn.qkv"), &qkv, qkv_dim, hidden)?;
+        check_packed_shape(&format!("{sub_pfx}.qkv"), &qkv, qkv_dim, hidden)?;
         let w = p.upload_alloc(aw, qkv.qweight_bytes())?;
         let s = p.upload_alloc(as_, qkv.scale_bytes())?;
         let bias = if has_bias {
-            let b_bytes = src
-                .load_fused_qkv_bias_f16(&qp, &kp, &vp)?
-                .ok_or_else(|| EngineError::Runtime(format!("missing fused QKV bias for {lp}")))?;
+            let b_bytes = src.load_fused_qkv_bias_f16(&qp, &kp, &vp)?.ok_or_else(|| {
+                EngineError::Runtime(format!("missing fused QKV bias for {sub_pfx}"))
+            })?;
             p.upload_alloc(ab, &b_bytes)?
         } else {
             DevSlice::null()

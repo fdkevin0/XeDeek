@@ -14,17 +14,18 @@ use crate::pack::pod_abi::{
     GqaFlashDecodeParams, GqaSparseDecode256Params, GqaUsmSparseDecode256Params,
     GqaXmxPrefill128Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
     InklingDepthNormParams, InklingMoeRouterTopkParams, InklingOProjSconvResParams,
-    InklingQrgsKvW4a16Params, LowBitLinearParams, MlaAbsorbedDecodeParams, MlaFlashPrefillParams,
-    MlaRopeKvWriteParams, MlaRouterNoAuxTcParams, MoeBuildPrefillHotMetaParams,
-    MoeDownReduceHcInjectParams, MoeDownSconvResParams, MoeGroupedDownStage1Params,
-    MoeGroupedGateUpParams, MoeLowBitGroupedParams, MoeLowBitM1Params, MoeM1DownAccumParams,
-    MoeM1GateUpParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
-    MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams, NemoChonkGdpStepParams,
-    NemoChonkRouterParams, Nvfp4DpasPrefillParams, PlanarSplit3, Q8G128LinearParams,
-    Q8GateUpSiluParams, QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params,
-    QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams,
-    SwaAttnDecodeParams, SwaAttnVerifyParams, W4a16DpasPrefillSlmParams, W4a16G32AsymLinearParams,
-    DEVICE_HOT_BATCH_META_BYTES,
+    InklingQrgsKvW4a16Params, LowBitLinearParams, Mamba2Conv1dParams,
+    Mamba2GatedGroupRmsNormParams, Mamba2SsdScanParams, MlaAbsorbedDecodeParams,
+    MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeLowBitGroupedParams, MoeLowBitM1Params,
+    MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512Stage2Params,
+    MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams,
+    NemoChonkGdpStepParams, NemoChonkRouterParams, Nvfp4DpasPrefillParams, PlanarSplit3,
+    Q8G128LinearParams, Q8GateUpSiluParams, QknormPropeKvwriteWithIdxParams,
+    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
+    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams, W4a16DpasPrefillSlmParams,
+    W4a16G32AsymLinearParams, DEVICE_HOT_BATCH_META_BYTES,
 };
 
 /// Memory access mode for a device pointer interval touched by a GPU command.
@@ -632,6 +633,38 @@ impl_pod_access! {
         push_pod_fields!(p, o, AccessMode::Write;
             out_a => bytes_i32(p.num_v_heads, 2), out_b => bytes_i32(p.num_v_heads, 2), qkv_out => bytes_i32(p.channels, 2),
         );
+    }
+    Mamba2Conv1dParams => |p, o| {
+        push_pod_fields!(p, o, AccessMode::Read;
+            zxbc_in => bytes_2d_i32(p.m, p.in_stride, 2), conv_w => bytes_i32(p.conv_dim, 16),
+            conv_bias => bytes_i32(p.conv_dim, 4), ring_pos_dev => 4,
+        );
+        push_pod_fields!(p, o, AccessMode::ReadWrite; conv_state => bytes_i32(p.conv_dim, 8));
+        push_pod_fields!(p, o, AccessMode::Write; xbc_out => bytes_2d_i32(p.m, p.conv_dim, 2));
+    }
+    Mamba2SsdScanParams => |p, o| {
+        let d_inner = p.n_heads.saturating_mul(p.head_dim);
+        let conv_dim = d_inner.saturating_add(2 * p.n_groups.saturating_mul(p.ssm_state_size));
+        let state_b = (d_inner.max(0) as u64)
+            .saturating_mul(p.ssm_state_size.max(0) as u64)
+            .saturating_mul(4);
+        push_pod_fields!(p, o, AccessMode::Read;
+            zxbc_in => bytes_2d_i32(p.m, p.in_stride, 2),
+            xbc_conv => bytes_2d_i32(p.m, conv_dim, 2),
+            a_neg => bytes_i32(p.n_heads, 4),
+            d_skip => bytes_i32(p.n_heads, 4),
+            dt_bias => bytes_i32(p.n_heads, 4),
+        );
+        push_pod_fields!(p, o, AccessMode::ReadWrite; ssm_state => state_b);
+        push_pod_fields!(p, o, AccessMode::Write; y_out => bytes_2d_i32(p.m, d_inner, 4));
+    }
+    Mamba2GatedGroupRmsNormParams => |p, o| {
+        push_pod_fields!(p, o, AccessMode::Read;
+            y_in => bytes_2d_i32(p.m, p.d_inner, 4),
+            z_in => bytes_2d_i32(p.m, p.z_stride, 2),
+            norm_w => bytes_i32(p.d_inner, 4),
+        );
+        push_pod_fields!(p, o, AccessMode::Write; out => bytes_2d_i32(p.m, p.d_inner, 2));
     }
     GqaFlashDecodeParams => |p, o| {
         let qb = bytes_2d_i32(p.m, p.q_dim, 2);

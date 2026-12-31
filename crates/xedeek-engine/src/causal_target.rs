@@ -1487,6 +1487,22 @@ impl ExpertByteLens {
         }
     }
 
+    /// Dispatches [`Self::compute`] (gated `2 * inter`) vs [`Self::compute_non_gated`] (`inter`).
+    #[must_use]
+    pub(crate) fn compute_with_gated(
+        gu_quant: ExpertQuant,
+        dn_quant: ExpertQuant,
+        hidden: usize,
+        inter: usize,
+        gated: bool,
+    ) -> Self {
+        if gated {
+            Self::compute(gu_quant, dn_quant, hidden, inter)
+        } else {
+            Self::compute_non_gated(gu_quant, dn_quant, hidden, inter)
+        }
+    }
+
     #[must_use]
     pub(crate) const fn total_bytes(self) -> usize {
         self.gu_qw + self.gu_sc + self.dn_qw + self.dn_sc

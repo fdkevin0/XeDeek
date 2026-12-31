@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{
-    AttnBias, AttnGateType, ModelConfig, ModelFamily, MoeConfig, MtpConfig, NemoChonkBlock,
-    NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType, TokenMixerConfig,
-    NEMOCHONK_MAX_BLOCKS,
+    AttnBias, AttnGateType, Mamba2Config, ModelConfig, ModelFamily, MoeConfig, MtpConfig,
+    NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, NemotronHLayerKind,
+    TensorDType, TokenMixerConfig, NEMOCHONK_MAX_BLOCKS, NEMOTRON_H_MAX_LAYERS,
 };
 
 pub use self::manifest::{
@@ -303,6 +303,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         ModelFamily::GptOssMoe => parse_gpt_oss_manifest(&raw, &loader)?,
         ModelFamily::MlaMoe => parse_mla_moe_manifest(&raw, &hf_cfg, &loader)?,
         ModelFamily::NemoChonk => parse_nemochonk_manifest(&hf_cfg, &loader)?,
+        ModelFamily::NemotronH => parse_nemotron_h_manifest(&raw, &loader)?,
         ModelFamily::Qwen3Dense | ModelFamily::Eagle3Draft => {
             parse_qwen3_dense_manifest(&raw, &loader)?
         }
@@ -456,6 +457,7 @@ fn parse_core_config(tcfg: &RawHfConfig, family: ModelFamily) -> Result<ModelCon
         ModelFamily::GptOssMoe => (131_072, 1e-5, 150_000.0, false, false),
         ModelFamily::MlaMoe => (131_072, 1e-5, 1_000_000.0, false, true),
         ModelFamily::NemoChonk => (1_048_576, 1e-5, 10_000.0, false, false),
+        ModelFamily::NemotronH => (1_048_576, 1e-5, 0.0, false, false),
         ModelFamily::HybridMoe | ModelFamily::Qwen3Dense | ModelFamily::Eagle3Draft => {
             (40_960, 1e-6, 1_000_000.0, false, false)
         }
@@ -485,7 +487,11 @@ fn parse_core_config(tcfg: &RawHfConfig, family: ModelFamily) -> Result<ModelCon
         vocab_size,
         active_lm_head_vocab: vocab_size,
         max_position_embeddings: tcfg.max_position_embeddings.unwrap_or(max_pos),
-        rms_norm_eps: tcfg.rms_norm_eps.map_or(rms_eps, |v| v as f32),
+        rms_norm_eps: tcfg
+            .rms_norm_eps
+            .or(tcfg.layer_norm_epsilon)
+            .or(tcfg.norm_eps)
+            .map_or(rms_eps, |v| v as f32),
         rope_theta: raw_rope_theta(tcfg, None, rope_theta),
         tie_word_embeddings: tcfg.tie_word_embeddings.unwrap_or(false),
         ..ModelConfig::default()
@@ -1496,6 +1502,170 @@ fn parse_nemochonk_manifest(
     let mut out = ParsedFamily::basic(&cfg, "layers.".to_owned(), TensorDType::Q8_0);
     (out.gu_dtype, out.dn_dtype) = (TensorDType::Mxfp4G32, TensorDType::Mxfp4G32);
     let _ = loader;
+    Ok(out)
+}
+
+fn parse_nemotron_h_layer_kinds(
+    tcfg: &RawHfConfig,
+    num_layers: u32,
+) -> Result<[NemotronHLayerKind; NEMOTRON_H_MAX_LAYERS], HfError> {
+    let parsed: Vec<NemotronHLayerKind> = if let Some(arr) = tcfg.layers_block_type.as_deref() {
+        arr.iter()
+            .enumerate()
+            .map(|(i, s)| {
+                NemotronHLayerKind::from_block_type(s).ok_or_else(|| {
+                    HfError::InvalidInput(format!(
+                        "unsupported nemotron_h layers_block_type[{i}] = {s:?}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else if let Some(pat) = tcfg.hybrid_override_pattern.as_deref() {
+        pat.chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                NemotronHLayerKind::from_pattern_char(ch).ok_or_else(|| {
+                    HfError::InvalidInput(format!(
+                        "unsupported nemotron_h hybrid_override_pattern[{i}] = {ch:?}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        return Err(HfError::InvalidInput(
+            "nemotron_h config.json missing `layers_block_type` and `hybrid_override_pattern`"
+                .into(),
+        ));
+    };
+    if parsed.len() != num_layers as usize || parsed.len() > NEMOTRON_H_MAX_LAYERS {
+        return Err(HfError::InvalidInput(format!(
+            "nemotron_h layer pattern len {} != num_hidden_layers {num_layers} (max {NEMOTRON_H_MAX_LAYERS})",
+            parsed.len()
+        )));
+    }
+    let mut kinds = [NemotronHLayerKind::Mamba; NEMOTRON_H_MAX_LAYERS];
+    kinds[..parsed.len()].copy_from_slice(&parsed);
+    Ok(kinds)
+}
+
+fn populate_nemotron_h_moe_cfg(tcfg: &RawHfConfig, cfg: &mut ModelConfig) -> Result<(), HfError> {
+    let moe_inter = req_u32(
+        tcfg.moe_intermediate_size.or(tcfg.intermediate_size),
+        "moe_intermediate_size",
+    )?;
+    cfg.intermediate_size = tcfg.intermediate_size.unwrap_or(moe_inter);
+    let moe = &mut cfg.moe;
+    moe.moe_intermediate_size = moe_inter;
+    moe.num_experts = tcfg
+        .n_routed_experts
+        .or(tcfg.num_experts)
+        .or(tcfg.num_local_experts)
+        .ok_or_else(|| {
+            HfError::InvalidInput(
+                "nemotron_h config.json missing `n_routed_experts`/`num_experts`".into(),
+            )
+        })?;
+    moe.num_experts_per_tok = req_u32(raw_top_k(tcfg), "num_experts_per_tok")?;
+    moe.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
+    moe.decoder_sparse_step = 1;
+    moe.router_use_sigmoid = true;
+    moe.n_group = tcfg.n_group.unwrap_or(1).max(1);
+    moe.topk_group = tcfg.topk_group.unwrap_or(1).max(1);
+    moe.routed_scaling_factor = tcfg.routed_scaling_factor.unwrap_or(1.0);
+    let sh_inter = tcfg
+        .moe_shared_expert_intermediate_size
+        .or(tcfg.shared_expert_intermediate_size)
+        .unwrap_or(0);
+    let n_shared = tcfg.n_shared_experts.unwrap_or(u32::from(sh_inter > 0));
+    moe.num_shared_experts = n_shared;
+    moe.shared_inter = if n_shared > 0 {
+        if sh_inter > 0 {
+            sh_inter
+        } else {
+            moe_inter.saturating_mul(n_shared)
+        }
+    } else {
+        0
+    };
+    Ok(())
+}
+
+fn parse_nemotron_h_manifest(
+    raw: &RawHfConfig,
+    loader: &SafetensorsLoader,
+) -> Result<ParsedFamily, HfError> {
+    let tcfg = raw_text(raw);
+    if let Some(act) = tcfg.mlp_hidden_act.as_deref() {
+        if !act.eq_ignore_ascii_case("relu2") {
+            return Err(HfError::InvalidInput(format!(
+                "nemotron_h requires mlp_hidden_act=\"relu2\", got {act:?}"
+            )));
+        }
+    }
+    let mut cfg = parse_core_config(tcfg, ModelFamily::NemotronH)?;
+    // Nemotron-H attention layers are strictly NoPE (no rotary position embedding).
+    cfg.rope_theta = 0.0;
+    let layer_kinds = parse_nemotron_h_layer_kinds(tcfg, cfg.num_hidden_layers)?;
+    let active_kinds = &layer_kinds[..cfg.num_hidden_layers as usize];
+    let has_moe = active_kinds.contains(&NemotronHLayerKind::Moe);
+    let has_mlp = active_kinds.contains(&NemotronHLayerKind::Mlp);
+
+    let (dt_min, dt_max) = tcfg.time_step_limit.map_or((0.0, 0.0), |[lo, hi]| {
+        (lo, if hi.is_finite() && hi > 0.0 { hi } else { 0.0 })
+    });
+    cfg.mixer.has_qk_norm = false;
+    cfg.mixer.mamba2 = Mamba2Config {
+        num_heads: req_u32(tcfg.mamba_num_heads, "mamba_num_heads")?,
+        head_dim: req_u32(tcfg.mamba_head_dim, "mamba_head_dim")?,
+        ssm_state_size: tcfg.ssm_state_size.unwrap_or(128),
+        n_groups: tcfg.n_groups.unwrap_or(8),
+        conv_k: tcfg.conv_kernel.unwrap_or(4),
+        use_conv_bias: tcfg.use_conv_bias.unwrap_or(true),
+        dt_min,
+        dt_max,
+        num_pattern_layers: cfg.num_hidden_layers,
+        pattern: layer_kinds,
+    };
+
+    cfg.moe.mlp_use_relu2 = true;
+    if has_moe {
+        populate_nemotron_h_moe_cfg(tcfg, &mut cfg)?;
+    } else if has_mlp {
+        cfg.intermediate_size = req_u32(tcfg.intermediate_size, "intermediate_size")?;
+    } else {
+        cfg.intermediate_size = tcfg.intermediate_size.unwrap_or(cfg.hidden_size);
+    }
+
+    let layer_prefix = if loader.has("backbone.layers.0.norm.weight")
+        || loader.has("backbone.embeddings.weight")
+    {
+        "backbone.layers.".to_owned()
+    } else {
+        "model.layers.".to_owned()
+    };
+    cfg.validate()?;
+
+    let lm_fb = if cfg.hidden_size.is_multiple_of(128) {
+        TensorDType::Q8_0
+    } else {
+        TensorDType::F16
+    };
+    let mut out = ParsedFamily::basic(
+        &cfg,
+        layer_prefix.clone(),
+        probe_lm_head_dtype(loader, true, true, lm_fb),
+    );
+    if let Some(first_moe) = active_kinds
+        .iter()
+        .position(|&k| k == NemotronHLayerKind::Moe)
+    {
+        (out.gu_dtype, out.dn_dtype) = crate::load::probe_relu2_expert_dtypes(
+            loader,
+            &layer_prefix,
+            first_moe,
+            MoeQuantMode::W4a16G128,
+        );
+    }
     Ok(out)
 }
 

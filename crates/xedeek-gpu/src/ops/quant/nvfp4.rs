@@ -24,10 +24,14 @@ impl Nvfp4Kernels<'_> {
     delegate_quant_moe! {
         /// Launch active-expert `NVFP4_G16` fused Gate + Up + (Softcapped) SwiGLU (`M = 1`).
         m1_gu moe_nvfp4_gate_up_swiglu (Nvfp4G16);
+        /// Launch active-expert `NVFP4_G16` non-gated Up + (clamped) squared-ReLU (`M = 1`).
+        m1_up moe_nvfp4_up_relu2 (Nvfp4G16);
         /// Launch active-expert `NVFP4_G16` down-projection with routing-weight weighted SLM reduction (`M = 1`).
         m1_dn moe_nvfp4_down_accum (Nvfp4G16, false);
         /// Launch grouped multi-token `NVFP4_G16` fused Gate + Up + (Softcapped) SwiGLU via XMX DPAS.
         grp_gu moe_nvfp4_gate_up_swiglu_grouped (Nvfp4G16, false);
+        /// Launch grouped multi-token `NVFP4_G16` non-gated Up + (clamped) squared-ReLU via XMX DPAS.
+        grp_gu moe_nvfp4_up_relu2_grouped (Nvfp4G16, true);
         /// Launch grouped multi-token `NVFP4_G16` down-projection Stage 1 via XMX DPAS.
         grp_dn_s1 moe_nvfp4_down_grouped_stage1 (Nvfp4G16);
         /// Launch complete 2-stage grouped multi-token `NVFP4_G16` down-projection + FP32 reduction.

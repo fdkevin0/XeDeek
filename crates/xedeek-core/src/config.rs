@@ -16,6 +16,142 @@ pub const IMAGE_PAD_TOKEN_ID: i32 = 248_056;
 /// Maximum number of fused decoder blocks supported in [`NemoChonkConfig`] (`64`).
 pub const NEMOCHONK_MAX_BLOCKS: usize = 64;
 
+/// Maximum number of physical layers supported in [`Mamba2Config`] hybrid patterns (`128`).
+pub const NEMOTRON_H_MAX_LAYERS: usize = 128;
+
+/// Single-sublayer block type in a `nemotron_h` hybrid Mamba-2 / Attention / MoE / MLP schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NemotronHLayerKind {
+    /// Mamba-2 selective state-space mixer (`'M'` / `"mamba"`).
+    #[default]
+    Mamba,
+    /// NoPE Grouped-Query Attention (`'*'` / `"attention"`).
+    Attention,
+    /// Sparse Mixture-of-Experts (`'E'` / `"moe"`).
+    Moe,
+    /// Dense squared-ReLU MLP (`'-'` / `"mlp"`).
+    Mlp,
+}
+
+impl NemotronHLayerKind {
+    /// Parses a single character from `hybrid_override_pattern` (`M`, `*`, `E`, `-`).
+    #[must_use]
+    pub const fn from_pattern_char(ch: char) -> Option<Self> {
+        match ch {
+            'M' => Some(Self::Mamba),
+            '*' => Some(Self::Attention),
+            'E' => Some(Self::Moe),
+            '-' => Some(Self::Mlp),
+            _ => None,
+        }
+    }
+
+    /// Parses a HuggingFace `layers_block_type` string (`"mamba"`, `"attention"`, `"moe"`, `"mlp"`).
+    #[must_use]
+    pub fn from_block_type(s: &str) -> Option<Self> {
+        match s {
+            "mamba" => Some(Self::Mamba),
+            "attention" => Some(Self::Attention),
+            "moe" => Some(Self::Moe),
+            "mlp" => Some(Self::Mlp),
+            _ => None,
+        }
+    }
+}
+
+define_config_with_defaults! {
+    /// Mamba-2 selective state-space (SSD) parameters and per-layer hybrid pattern (`nemotron_h`).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Mamba2Config {
+        /// Number of Mamba-2 SSM heads (`64` for Nemotron-3.5-Lightning / Cascade-3).
+        pub num_heads: u32 = 0,
+        /// Per-head inner dimension (`64`).
+        pub head_dim: u32 = 0,
+        /// SSM recurrent state size (`128`).
+        pub ssm_state_size: u32 = 0,
+        /// Number of B/C sharing groups (`8`).
+        pub n_groups: u32 = 0,
+        /// Causal depthwise `conv1d` kernel width (`4`).
+        pub conv_k: u32 = 4,
+        /// Whether depthwise `conv1d` carries additive bias (`true` for `nemotron_h`).
+        pub use_conv_bias: bool = true,
+        /// Optional lower clamp on `dt` (active when `dt_max > 0.0`).
+        pub dt_min: f32 = 0.0,
+        /// Optional upper clamp on `dt` (`0.0` = unclamped `(0.0, +inf)`).
+        pub dt_max: f32 = 0.0,
+        /// Number of active layers in `pattern` (`0` when not a Mamba-2 hybrid model).
+        pub num_pattern_layers: u32 = 0,
+        /// Fixed-capacity per-layer hybrid pattern (`pattern[..num_pattern_layers as usize]`).
+        pub pattern: [NemotronHLayerKind; NEMOTRON_H_MAX_LAYERS] =
+            [NemotronHLayerKind::Mamba; NEMOTRON_H_MAX_LAYERS],
+    }
+}
+
+impl Mamba2Config {
+    /// Returns `true` when Mamba-2 SSD layers are configured.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.num_heads > 0
+            || self.head_dim > 0
+            || self.ssm_state_size > 0
+            || self.num_pattern_layers > 0
+    }
+
+    /// Inner channel width `num_heads * head_dim` (`4096`).
+    #[must_use]
+    pub const fn d_inner(&self) -> u32 {
+        self.num_heads * self.head_dim
+    }
+
+    /// Depthwise `conv1d` channel width `d_inner + 2 * n_groups * ssm_state_size` (`6144`).
+    #[must_use]
+    pub const fn conv_dim(&self) -> u32 {
+        self.d_inner() + 2 * self.n_groups * self.ssm_state_size
+    }
+
+    /// Fused `in_proj` output width `d_inner + conv_dim + num_heads` (`10304`).
+    #[must_use]
+    pub const fn in_proj_dim(&self) -> u32 {
+        self.d_inner() + self.conv_dim() + self.num_heads
+    }
+
+    /// Gated RMSNorm group width `d_inner / n_groups` (`512`).
+    #[must_use]
+    pub const fn group_size(&self) -> u32 {
+        match self.d_inner().checked_div(self.n_groups) {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    /// Counts layers matching `kind` inside `pattern[..num_pattern_layers]`.
+    #[must_use]
+    pub const fn count_kind(&self, kind: NemotronHLayerKind) -> u32 {
+        let mut count = 0u32;
+        let mut i = 0usize;
+        let len = self.num_pattern_layers as usize;
+        while i < len && i < NEMOTRON_H_MAX_LAYERS {
+            if self.pattern[i] as u8 == kind as u8 {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// Populates `pattern` and `num_pattern_layers` from a slice.
+    pub fn set_pattern(&mut self, kinds: &[NemotronHLayerKind]) -> Result<(), CoreError> {
+        if kinds.is_empty() || kinds.len() > NEMOTRON_H_MAX_LAYERS {
+            return Err(CoreError::InvalidConfig(
+                "Mamba2Config pattern length out of range 1..=128",
+            ));
+        }
+        self.pattern[..kinds.len()].copy_from_slice(kinds);
+        self.num_pattern_layers = kinds.len() as u32;
+        Ok(())
+    }
+}
+
 /// Additive attention projection bias mode for `self_attn.{q,k,v,o}_proj`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AttnBias {
@@ -197,6 +333,8 @@ define_config_with_defaults! {
         pub mrope_section: [u32; 3] = [11, 11, 10],
         /// Whether M-RoPE axes are interleaved (`true`) or contiguous blocks (`false`).
         pub mrope_interleaved: bool = true,
+        /// Mamba-2 SSD and `nemotron_h` hybrid layer pattern parameters.
+        pub mamba2: Mamba2Config,
     }
 }
 
@@ -267,8 +405,10 @@ define_config_with_defaults! {
         pub n_group: u32 = 1,
         /// `noaux_tc` MoE router retained group count (`1` GLM, `4` DeepSeek).
         pub topk_group: u32 = 1,
-        /// `noaux_tc` MoE routed weight scaling factor (`1.8` GLM, `2.5` DeepSeek).
+        /// `noaux_tc` MoE routed weight scaling factor (`1.8` GLM, `2.5` DeepSeek / Nemotron-H).
         pub routed_scaling_factor: f32 = 1.0,
+        /// `true` for non-gated squared-ReLU (`relu(up_proj(x))^2`) MLP / MoE (`nemotron_h`).
+        pub mlp_use_relu2: bool = false,
     }
 }
 
@@ -395,6 +535,8 @@ pub enum ModelFamily {
     MlaMoe,
     /// Mistral 5 (`NemoChonk`) hybrid GDP/DSA + 3-stream Wide Residual + Latent MXFP4 MoE.
     NemoChonk,
+    /// NVIDIA `nemotron_h` hybrid Mamba-2 SSD + NoPE GQA-128 + ReLU^2 MoE/MLP.
+    NemotronH,
 }
 
 impl ModelFamily {
@@ -411,6 +553,7 @@ impl ModelFamily {
             Self::GptOssMoe => "gpt-oss-moe",
             Self::MlaMoe => "mla-moe",
             Self::NemoChonk => "nemochonk-moe",
+            Self::NemotronH => "nemotron-h",
         }
     }
 
@@ -427,6 +570,7 @@ impl ModelFamily {
             Self::GptOssMoe => "gpt-oss",
             Self::MlaMoe => "MLA-MoE",
             Self::NemoChonk => "NemoChonk",
+            Self::NemotronH => "Nemotron-H",
         }
     }
 
@@ -441,6 +585,7 @@ impl ModelFamily {
                 | Self::GptOssMoe
                 | Self::MlaMoe
                 | Self::NemoChonk
+                | Self::NemotronH
         )
     }
 
@@ -568,6 +713,12 @@ impl ModelConfig {
             || self.mixer.gdn_conv_k > 0
     }
 
+    /// Returns `true` when structural Mamba-2 SSD (`nemotron_h`) parameters are configured.
+    #[must_use]
+    pub const fn has_mamba2(&self) -> bool {
+        self.mixer.mamba2.is_enabled()
+    }
+
     /// Returns `true` when structural Multi-Head Latent Attention (`MLA`) ranks are configured.
     #[must_use]
     pub const fn has_mla(&self) -> bool {
@@ -625,6 +776,9 @@ impl ModelConfig {
     pub const fn num_full_attn_layers(&self) -> u32 {
         if self.has_nemochonk_blocks() {
             return nemochonk_dsa_blocks(&self.nemochonk);
+        }
+        if self.has_mamba2() {
+            return self.mixer.mamba2.count_kind(NemotronHLayerKind::Attention);
         }
         if !self.is_looped_schedule()
             && self.mixer.swa_window_size > 0
@@ -726,6 +880,7 @@ impl ModelConfig {
             || m.attn_sinks
             || moe.swiglu_limit > 0.0
             || self.has_nemochonk_blocks()
+            || self.has_mamba2()
         {
             64
         } else {
@@ -771,10 +926,15 @@ impl ModelConfig {
                 self.intermediate_size == 0 || self.intermediate_size.is_multiple_of(align),
                 "Invalid intermediate_size in MoE ModelConfig",
             )?;
-        } else {
+        } else if !self.has_mamba2() {
             ensure_cfg(
                 self.intermediate_size > 0 && self.intermediate_size.is_multiple_of(128),
                 "Invalid dense intermediate_size in ModelConfig",
+            )?;
+        } else {
+            ensure_cfg(
+                self.intermediate_size == 0 || self.intermediate_size.is_multiple_of(align),
+                "Invalid Mamba-2 dense intermediate_size in ModelConfig",
             )?;
         }
 
@@ -891,8 +1051,41 @@ impl ModelConfig {
         if self.has_nemochonk_blocks() {
             validate_nemochonk(self)?;
         }
+        if self.has_mamba2() {
+            validate_mamba2(self)?;
+        }
         Ok(())
     }
+}
+
+fn validate_mamba2(cfg: &ModelConfig) -> Result<(), CoreError> {
+    let mb = &cfg.mixer.mamba2;
+    let d_inner = mb
+        .num_heads
+        .checked_mul(mb.head_dim)
+        .ok_or(CoreError::InvalidConfig("Mamba2 d_inner overflow"))?;
+    let conv_dim = mb.conv_dim();
+    ensure_cfg(
+        mb.num_pattern_layers > 0
+            && mb.num_pattern_layers == cfg.num_hidden_layers
+            && (mb.num_pattern_layers as usize) <= NEMOTRON_H_MAX_LAYERS
+            && mb.num_heads > 0
+            && mb.head_dim > 0
+            && mb.head_dim.is_multiple_of(16)
+            && d_inner.is_multiple_of(64)
+            && mb.ssm_state_size == 128
+            && mb.n_groups > 0
+            && mb.num_heads.is_multiple_of(mb.n_groups)
+            && (d_inner / mb.n_groups).is_multiple_of(16)
+            && mb.conv_k == 4
+            && conv_dim.is_multiple_of(64)
+            && mb.dt_min.is_finite()
+            && mb.dt_max.is_finite()
+            && mb.dt_min >= 0.0
+            && mb.dt_max >= 0.0
+            && (mb.dt_max == 0.0 || mb.dt_min <= mb.dt_max),
+        "Invalid Mamba-2 ModelConfig parameters",
+    )
 }
 
 fn ensure_cfg(ok: bool, msg: &'static str) -> Result<(), CoreError> {

@@ -349,11 +349,14 @@ hot_kernels! {
     Nvfp4DpasPrefill @ Nvfp4 ; sub1!(H::Nvfp4DpasPrefill, "launch_nvfp4_dpas_prefillE"),
     MoeNvfp4GateUpSwiglu { sk8: bool } @ Nvfp4 [2] => sk8 as usize ;
         |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeNvfp4GateUpSwiglu { sk8: i == 1 }, |sk| format!("launch_moe_nvfp4_gate_up_swiglu_implILi{sk}EE")),
+    MoeNvfp4UpRelu2 { sk8: bool } @ Nvfp4 [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeNvfp4UpRelu2 { sk8: i == 1 }, |sk| format!("launch_moe_nvfp4_up_relu2_implILi{sk}EE")),
     MoeNvfp4DownAccum { sk2: bool } @ Nvfp4 [2] => sk2 as usize ;
         |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeNvfp4DownAccum { sk2: i == 1 }, |sk| format!("launch_moe_nvfp4_down_accum_implILi{sk}EE")),
     MoeNvfp4DownSconvRes { sk2: bool } @ Nvfp4 [2] => sk2 as usize ;
         |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeNvfp4DownSconvRes { sk2: i == 1 }, |sk| format!("launch_moe_nvfp4_down_sconv_res_implILi{sk}EE")),
     MoeNvfp4GateUpSwigluGrouped @ Nvfp4 ; sub1!(H::MoeNvfp4GateUpSwigluGrouped, "launch_moe_nvfp4_gate_up_swiglu_grouped_xmxE"),
+    MoeNvfp4UpRelu2Grouped @ Nvfp4 ; sub1!(H::MoeNvfp4UpRelu2Grouped, "launch_moe_nvfp4_up_relu2_grouped_xmxE"),
     MoeNvfp4DownGroupedStage1 @ Nvfp4 ; sub1!(H::MoeNvfp4DownGroupedStage1, "launch_moe_nvfp4_down_grouped_xmx_stage1E"),
 
     // Mxfp4 (10)
@@ -422,13 +425,21 @@ hot_kernels! {
     W4a16G32AsymGateUpSiluPrefillSmall @ W4a16G32Asym ; sub1!(H::W4a16G32AsymGateUpSiluPrefillSmall, "launch_w4a16_g32_asym_gate_up_silu_prefill_smallE"),
     W4a16G32AsymGateUpSiluPrefillSlm @ W4a16G32Asym ; sub1!(H::W4a16G32AsymGateUpSiluPrefillSlm, "launch_w4a16_g32_asym_gate_up_silu_prefill_slmE"),
 
-    // MoeW4a16G32Asym (6)
+    // MoeW4a16G32Asym (9)
     MoeW4a16G32AsymGateUpSwiglu { sk8: bool } @ MoeW4a16G32Asym [2] => sk8 as usize ;
         |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeW4a16G32AsymGateUpSwiglu { sk8: i == 1 }, |sk| format!("launch_moe_w4a16_g32_asym_gate_up_swiglu_implILi{sk}EE")),
+    MoeW4a16G32AsymUpRelu2 { sk8: bool } @ MoeW4a16G32Asym [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeW4a16G32AsymUpRelu2 { sk8: i == 1 }, |sk| format!("launch_moe_w4a16_g32_asym_up_relu2_implILi{sk}EE")),
     MoeW4a16G32AsymDownAccum { sk2: bool } @ MoeW4a16G32Asym [2] => sk2 as usize ;
         |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW4a16G32AsymDownAccum { sk2: i == 1 }, |sk| format!("launch_moe_w4a16_g32_asym_down_accum_implILi{sk}EE")),
     MoeW4a16G32AsymGateUpSwigluGrouped @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymGateUpSwigluGrouped, "launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxE"),
+    MoeW4a16G32AsymUpRelu2Grouped @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymUpRelu2Grouped, "launch_moe_w4a16_g32_asym_up_relu2_grouped_xmxE"),
     MoeW4a16G32AsymDownGroupedStage1 @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymDownGroupedStage1, "launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1E"),
+
+    // Mamba2 (3)
+    Mamba2Conv1dSilu @ Mamba2 ; sub1!(H::Mamba2Conv1dSilu, "launch_mamba2_conv1d_siluERN"),
+    Mamba2SsdScan @ Mamba2 ; sub1!(H::Mamba2SsdScan, "launch_mamba2_ssd_scanERN"),
+    Mamba2GatedGroupRmsNorm @ Mamba2 ; sub1!(H::Mamba2GatedGroupRmsNorm, "launch_mamba2_gated_group_rmsnormERN"),
 
     // DenseQuant (30: 10 per format across MxFp8G32, Q6K, Q5K)
     DenseQuantGemv { fmt: usize, sk_hi: bool } @ DenseQuant [6] => fmt * 2 + sk_hi as usize ; |t, u| {

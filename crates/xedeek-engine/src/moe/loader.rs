@@ -182,6 +182,16 @@ pub(crate) fn alloc_hot_experts(
     lens: ExpertByteLens,
     (gu_q, dn_q): (ExpertQuant, ExpertQuant),
 ) -> Result<HotExpertSlices, EngineError> {
+    alloc_hot_experts_with_gs_stride(p, hot_cap, lens, (gu_q, dn_q), 2)
+}
+
+pub(crate) fn alloc_hot_experts_with_gs_stride(
+    p: &mut WeightPass<'_>,
+    hot_cap: usize,
+    lens: ExpertByteLens,
+    (gu_q, dn_q): (ExpertQuant, ExpertQuant),
+    gu_gs_stride: usize,
+) -> Result<HotExpertSlices, EngineError> {
     let b = |c, per| if c { hot_cap * per } else { 0 };
     let h = hot_cap > 0;
     Ok(HotExpertSlices {
@@ -189,7 +199,7 @@ pub(crate) fn alloc_hot_experts(
         gu_sc: p.alloc_slice(b(h, lens.gu_sc))?,
         dn_qw: p.alloc_slice(b(h, lens.dn_qw))?,
         dn_sc: p.alloc_slice(b(h, lens.dn_sc))?,
-        gu_gs: p.alloc_slice(b(h && gu_q == ExpertQuant::Nvfp4G16, 8))?,
+        gu_gs: p.alloc_slice(b(h && gu_q == ExpertQuant::Nvfp4G16, gu_gs_stride * 4))?,
         dn_gs: p.alloc_slice(b(h && dn_q == ExpertQuant::Nvfp4G16, 4))?,
     })
 }
@@ -251,7 +261,15 @@ fn upload_initial_hot_experts(
         dn_bank.scale_bytes(),
     ];
     let is_id = upload_expert_planes(arena, list, ring, hot, planes, lens, Some(hot_eids), bank_e)?;
-    for (dst, bank, stride) in [(hot.gu_gs, gu_bank, 2usize), (hot.dn_gs, dn_bank, 1usize)] {
+    let gu_stride = if gu_bank.global_scales().len() == bank_e {
+        1usize
+    } else {
+        2usize
+    };
+    for (dst, bank, stride) in [
+        (hot.gu_gs, gu_bank, gu_stride),
+        (hot.dn_gs, dn_bank, 1usize),
+    ] {
         let PackedExpertBank::Nvfp4 {
             global_scales: all, ..
         } = bank
@@ -340,6 +358,7 @@ pub(crate) struct RoutedExpertPassSpec<'a> {
     pub(crate) spill_dir: Option<&'a Path>,
     pub(crate) indirect_ctx: Option<&'a L0Context>,
     pub(crate) retain_cold_when_full: bool,
+    pub(crate) is_relu2: bool,
 }
 
 impl RoutedExpertPassSpec<'_> {
@@ -359,6 +378,7 @@ impl RoutedExpertPassSpec<'_> {
             spill_dir: None,
             indirect_ctx: None,
             retain_cold_when_full: false,
+            is_relu2: false,
         }
     }
 }
@@ -375,7 +395,13 @@ pub(crate) fn load_routed_experts_pass(
     let indirect = spec
         .indirect_ctx
         .filter(|_| spec.hot_cap < spec.num_experts);
-    let mut hot = alloc_hot_experts(p, spec.hot_cap, spec.lens, spec.quants)?;
+    let mut hot = alloc_hot_experts_with_gs_stride(
+        p,
+        spec.hot_cap,
+        spec.lens,
+        spec.quants,
+        if spec.is_relu2 { 1 } else { 2 },
+    )?;
     let tbl_alloc = p.step_alloc(usize::from(indirect.is_some()) * 4 * spec.num_experts * 8)?;
     if !p.is_upload() {
         return Ok((hot, None));
@@ -619,6 +645,13 @@ pub(crate) struct MoeExecConfig {
 }
 
 impl MoeExecConfig {
+    /// Computes per-expert packed byte lengths for `(gq, dq)` matching `self.activation`.
+    #[must_use]
+    pub(crate) fn lens_for(&self, gq: ExpertQuant, dq: ExpertQuant) -> ExpertByteLens {
+        let gated = !matches!(self.activation, MoeActivation::ClampedRelu2 { .. });
+        ExpertByteLens::compute_with_gated(gq, dq, self.hidden, self.inter, gated)
+    }
+
     #[must_use]
     pub(crate) fn from_model_cfg(
         cfg: &ModelConfig,

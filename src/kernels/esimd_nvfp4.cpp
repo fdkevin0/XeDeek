@@ -66,18 +66,40 @@ inline sycl::event launch_moe_nvfp4_down_sconv_res_impl(sycl::queue& q,
                         });
 }
 
+template <int SPLIT_K>
+inline sycl::event launch_moe_nvfp4_up_relu2_impl(sycl::queue& q,
+                                                  const ::xedeek::MoeM1GateUpParams& p) {
+  static_assert(SPLIT_K == 1 || SPLIT_K == 8);
+  constexpr int kWgTiles = fp4::NvFp4Policy::gu_wg_tiles(SPLIT_K), kLocal = kWgTiles * SPLIT_K;
+  const int num_wgs = (p.total_tiles + kWgTiles - 1) / kWgTiles;
+  return q.parallel_for(esimd_lsc::nd_range_1d(static_cast<size_t>(num_wgs), kLocal),
+                        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          fp4::moe_fp4_up_relu2_body<fp4::NvFp4Policy, SPLIT_K>(item, p);
+                        });
+}
+
+inline sycl::event launch_moe_nvfp4_up_relu2_grouped_xmx(
+    sycl::queue& q, const ::xedeek::MoeGroupedGateUpParams& p) {
+  return q.parallel_for(
+      esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups) * p.wgs_per_group, 16u),
+      [p](sycl::nd_item<1> item)
+          SYCL_ESIMD_KERNEL { fp4::moe_fp4_grouped_gu_dispatch<fp4::NvFp4Policy, true>(item, p); });
+}
+
 void anchor_nvfp4_kernels(void (**out)()) {
   for_each_c<1, 8, 16>([&](auto sk) { anchor_fns(out, &launch_nvfp4_gemv_slm<sk>); });
   for_each_c<4, 8>([&](auto mb) {
     for_each_c<1, 8>([&](auto sk) { anchor_fns(out, &launch_nvfp4_dpas_verify_slm<mb, sk>); });
   });
-  for_each_c<1, 8>([&](auto sk) { anchor_fns(out, &launch_moe_nvfp4_gate_up_swiglu_impl<sk>); });
+  for_each_c<1, 8>([&](auto sk) {
+    anchor_fns(out, &launch_moe_nvfp4_gate_up_swiglu_impl<sk>, &launch_moe_nvfp4_up_relu2_impl<sk>);
+  });
   for_each_c<1, 2>([&](auto sk) {
     anchor_fns(out, &launch_moe_nvfp4_down_accum_impl<sk>,
                &launch_moe_nvfp4_down_sconv_res_impl<sk>);
   });
   anchor_fns(out, &launch_nvfp4_dpas_prefill, &launch_moe_nvfp4_gate_up_swiglu_grouped_xmx,
-             &launch_moe_nvfp4_down_grouped_xmx_stage1);
+             &launch_moe_nvfp4_up_relu2_grouped_xmx, &launch_moe_nvfp4_down_grouped_xmx_stage1);
 }
 
 }  // namespace xedeek::kernels

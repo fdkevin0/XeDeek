@@ -17,8 +17,8 @@ use super::dtype_scan::{
     validate_gguf_dense_layer_dtypes, validate_layer_biases, ScannedMoeQuants,
 };
 use super::extras::{
-    populate_gguf_mla_config, populate_gguf_qwen38_config, populate_gguf_qwen4_config,
-    populate_gguf_sigmoid_moe_config, GgufMlaDims,
+    populate_gguf_mla_config, populate_gguf_nemotron_h_config, populate_gguf_qwen38_config,
+    populate_gguf_qwen4_config, populate_gguf_sigmoid_moe_config, GgufMlaDims,
 };
 pub use super::extras::{
     probe_gguf_flash_next_extras, probe_gguf_mtp_dhc, GgufFlashNextExtras, GgufMtpDhcTriple,
@@ -129,6 +129,9 @@ fn resolve_gguf_family_defaults(arch: &str) -> Result<(ModelFamily, bool, u32, f
             1e-6,
             10_000_000.0,
         )),
+        "nemotron_h" | "nemotron_h_moe" => {
+            Ok((ModelFamily::NemotronH, false, 1_048_576, 1e-5, 0.0))
+        }
         "glm4moe" => Err(HfError::InvalidInput(
             "GGUF `general.architecture = \"glm4moe\"` (standard GQA MoE) is unsupported \
              (cannot map to `MlaMoe`, which is exclusively MLA `glm4_moe_lite`)"
@@ -306,6 +309,28 @@ fn parse_gguf_head_dim(
             }
             (GgufMlaDims::default(), hd)
         }
+        ModelFamily::NemotronH => {
+            let hd = kv_u32_or_nonzero_uniform_array(
+                gguf,
+                &format!("{arch}.attention.key_length"),
+                num_hidden_layers,
+                None,
+            )?
+            .unwrap_or(128);
+            if let Some(val_hd) = kv_u32_or_nonzero_uniform_array(
+                gguf,
+                &format!("{arch}.attention.value_length"),
+                num_hidden_layers,
+                None,
+            )? {
+                if val_hd != hd {
+                    return Err(HfError::InvalidInput(format!(
+                        "GGUF `{arch}.attention.value_length` ({val_hd}) != `key_length` ({hd})"
+                    )));
+                }
+            }
+            (GgufMlaDims::default(), hd)
+        }
         _ => {
             let hd = kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.key_length"))?
                 .unwrap_or(hidden_size / num_attention_heads.max(1));
@@ -322,7 +347,9 @@ fn parse_gguf_head_dim(
         }
     };
     match family {
-        ModelFamily::Qwen3Dense | ModelFamily::HybridMoe if head_dim != 128 => {
+        ModelFamily::Qwen3Dense | ModelFamily::HybridMoe | ModelFamily::NemotronH
+            if head_dim != 128 =>
+        {
             return Err(HfError::InvalidInput(format!(
                 "GGUF {arch:?} has head_dim={head_dim}; {family:?} requires head_dim=128"
             )));
@@ -433,16 +460,17 @@ fn parse_gguf_core_dims(
     };
 
     let hidden_size = req_arch_u32(gguf, arch, "embedding_length")?;
-    let num_attention_heads =
-        if matches!(family, ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe) {
-            let key = format!("{arch}.attention.head_count");
-            kv_u32_or_nonzero_uniform_array(gguf, &key, num_hidden_layers, Some(full_attn_stride))?
-                .ok_or_else(|| {
-                    HfError::InvalidInput(format!("GGUF missing required key `{key}`"))
-                })?
-        } else {
-            req_arch_u32(gguf, arch, "attention.head_count")?
-        };
+    let num_attention_heads = if matches!(
+        family,
+        ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe | ModelFamily::NemotronH
+    ) {
+        let key = format!("{arch}.attention.head_count");
+        let stride_opt = (family != ModelFamily::NemotronH).then_some(full_attn_stride);
+        kv_u32_or_nonzero_uniform_array(gguf, &key, num_hidden_layers, stride_opt)?
+            .ok_or_else(|| HfError::InvalidInput(format!("GGUF missing required key `{key}`")))?
+    } else {
+        req_arch_u32(gguf, arch, "attention.head_count")?
+    };
     let num_key_value_heads = match family {
         ModelFamily::MlaMoe => num_attention_heads,
         ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe => kv_u32_or_nonzero_uniform_array(
@@ -450,6 +478,13 @@ fn parse_gguf_core_dims(
             &format!("{arch}.attention.head_count_kv"),
             num_hidden_layers,
             Some(full_attn_stride),
+        )?
+        .unwrap_or(num_attention_heads),
+        ModelFamily::NemotronH => kv_u32_or_nonzero_uniform_array(
+            gguf,
+            &format!("{arch}.attention.head_count_kv"),
+            num_hidden_layers,
+            None,
         )?
         .unwrap_or(num_attention_heads),
         _ => kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.head_count_kv"))?
@@ -579,6 +614,7 @@ fn populate_gguf_family_ffn_config(
             populate_gguf_qwen4_config(gguf, arch, dims.full_attn_stride, cfg)
         }
         ModelFamily::MlaMoe => populate_gguf_mla_config(gguf, arch, &dims.mla, cfg),
+        ModelFamily::NemotronH => populate_gguf_nemotron_h_config(gguf, arch, cfg),
         _ => unreachable!(),
     }
 }
@@ -590,6 +626,10 @@ fn resolve_gguf_rot_and_qk_norm(
     dims: &GgufCoreDims,
     needs_rope_unpermute: bool,
 ) -> Result<(bool, u32, u32), HfError> {
+    if family == ModelFamily::NemotronH {
+        // Nemotron-H attention layers are strictly NoPE (ignore unused llama.cpp rope.dimension_count).
+        return Ok((false, dims.head_dim, 0));
+    }
     let has_qk_norm = match family {
         ModelFamily::MlaMoe => false,
         ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe => {
@@ -669,9 +709,12 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
         rms_norm_eps: gguf
             .kv_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(def_eps),
-        rope_theta: gguf
-            .kv_f32(&format!("{arch}.rope.freq_base"))
-            .unwrap_or(def_theta),
+        rope_theta: if family == ModelFamily::NemotronH {
+            0.0
+        } else {
+            gguf.kv_f32(&format!("{arch}.rope.freq_base"))
+                .unwrap_or(def_theta)
+        },
         tie_word_embeddings,
         mixer: TokenMixerConfig {
             has_qk_norm,

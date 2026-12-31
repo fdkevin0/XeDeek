@@ -151,7 +151,11 @@ pub(crate) fn clamped_relu2_scalar(x: f32, clamp_scale: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
-    let y = clamp_scale * (x / clamp_scale).tanh();
+    let y = if clamp_scale > 0.0 {
+        clamp_scale * (x / clamp_scale).tanh()
+    } else {
+        x
+    };
     y * y
 }
 

@@ -1,6 +1,9 @@
 //! GGUF family-specific MoE/MLA/GDN config population and Pass-1 FlashNext DHC/PLE/MTP probing.
 
-use xedeek_core::{AttnGateType, ModelConfig, ModelFamily, TensorDType};
+use xedeek_core::{
+    AttnGateType, Mamba2Config, ModelConfig, ModelFamily, NemotronHLayerKind, TensorDType,
+    NEMOTRON_H_MAX_LAYERS,
+};
 
 use super::dtype_scan::{
     dense_ggml_target_dtype_for_family, join_dense_dtype, kv_u32_or_nonzero_uniform_array,
@@ -286,6 +289,201 @@ pub(super) fn populate_gguf_qwen4_config(
     scan_all_moe_layers_expert_dtypes(
         gguf,
         ModelFamily::FlashNextMoe,
+        0,
+        cfg.num_hidden_layers,
+        cfg.moe.num_experts,
+    )
+}
+
+pub(super) fn populate_gguf_nemotron_h_config(
+    gguf: &GgufLoader,
+    arch: &str,
+    cfg: &mut ModelConfig,
+) -> Result<ScannedMoeQuants, HfError> {
+    let nl = cfg.num_hidden_layers as usize;
+    if nl == 0 || nl > NEMOTRON_H_MAX_LAYERS {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF `{arch}.block_count`={nl} exceeds NEMOTRON_H_MAX_LAYERS={NEMOTRON_H_MAX_LAYERS}"
+        )));
+    }
+    let kv_arr = gguf
+        .kv_val(&format!("{arch}.attention.head_count_kv"))
+        .and_then(super::GgufValue::to_i32_vec);
+    let ff_arr = gguf
+        .kv_val(&format!("{arch}.feed_forward_length"))
+        .and_then(super::GgufValue::to_i32_vec);
+    let expert_count = kv_u32_or_uniform_array(gguf, &format!("{arch}.expert_count"))?.unwrap_or(0);
+
+    let mut layer_kinds = [NemotronHLayerKind::Mamba; NEMOTRON_H_MAX_LAYERS];
+    let mut first_mamba: Option<usize> = None;
+    let mut first_moe: Option<usize> = None;
+    let mut first_mlp: Option<usize> = None;
+    let mut mlp_inter: u32 = 0;
+
+    for (l, slot) in layer_kinds.iter_mut().enumerate().take(nl) {
+        let kv_h = kv_arr.as_ref().and_then(|a| a.get(l)).copied().unwrap_or(0);
+        let ff_l = ff_arr.as_ref().and_then(|a| a.get(l)).copied().unwrap_or(0);
+        *slot = if kv_h > 0 || gguf.has_tensor(&format!("blk.{l}.attn_q.weight")) {
+            NemotronHLayerKind::Attention
+        } else if gguf.has_tensor(&format!("blk.{l}.ffn_gate_inp.weight"))
+            || (ff_l > 0 && expert_count > 0 && !gguf.has_tensor(&format!("blk.{l}.ffn_up.weight")))
+        {
+            if first_moe.is_none() {
+                first_moe = Some(l);
+            }
+            NemotronHLayerKind::Moe
+        } else if gguf.has_tensor(&format!("blk.{l}.ffn_up.weight"))
+            || (ff_l > 0 && expert_count == 0)
+        {
+            if first_mlp.is_none() {
+                first_mlp = Some(l);
+            }
+            if ff_l > 0 {
+                mlp_inter = ff_l as u32;
+            }
+            NemotronHLayerKind::Mlp
+        } else {
+            if first_mamba.is_none() {
+                first_mamba = Some(l);
+            }
+            NemotronHLayerKind::Mamba
+        };
+    }
+
+    let ssm_state_size = req_arch_u32(gguf, arch, "ssm.state_size")?;
+    let conv_k = req_arch_u32(gguf, arch, "ssm.conv_kernel")?;
+    let n_groups = req_arch_u32(gguf, arch, "ssm.group_count")?;
+    let d_inner = req_arch_u32(gguf, arch, "ssm.inner_size")?;
+    let n_heads = req_arch_u32(gguf, arch, "ssm.time_step_rank")?;
+    if n_heads == 0 || !d_inner.is_multiple_of(n_heads) {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF `{arch}.ssm.inner_size`={d_inner} not divisible by `ssm.time_step_rank`={n_heads}"
+        )));
+    }
+    let head_dim = d_inner / n_heads;
+    let use_conv_bias =
+        first_mamba.is_none_or(|m| gguf.has_tensor(&format!("blk.{m}.ssm_conv1d.bias")));
+
+    cfg.mixer.has_qk_norm = false;
+    cfg.mixer.mamba2 = Mamba2Config {
+        num_heads: n_heads,
+        head_dim,
+        ssm_state_size,
+        n_groups,
+        conv_k,
+        use_conv_bias,
+        dt_min: 0.0,
+        dt_max: 0.0,
+        num_pattern_layers: cfg.num_hidden_layers,
+        pattern: layer_kinds,
+    };
+
+    cfg.moe.mlp_use_relu2 = true;
+    if let Some(m_idx) = first_moe {
+        populate_gguf_nemotron_h_moe(gguf, arch, cfg, m_idx, expert_count, mlp_inter)
+    } else {
+        if mlp_inter == 0 {
+            if let Some(l) = first_mlp {
+                let up_k = format!("blk.{l}.ffn_up.weight");
+                if gguf.has_tensor(&up_k) {
+                    mlp_inter = u32::try_from(gguf.tensor_info(&up_k)?.total_rows)
+                        .map_err(|_| HfError::InvalidShape("ffn_up rows > u32".into()))?;
+                }
+            }
+        }
+        cfg.intermediate_size = if mlp_inter > 0 {
+            mlp_inter
+        } else {
+            cfg.hidden_size
+        };
+        Ok((
+            MoeQuantMode::W4a16G32Asym,
+            TensorDType::W4A16G32Asym,
+            TensorDType::W4A16G32Asym,
+            Vec::new(),
+        ))
+    }
+}
+
+fn populate_gguf_nemotron_h_moe(
+    gguf: &GgufLoader,
+    arch: &str,
+    cfg: &mut ModelConfig,
+    m_idx: usize,
+    expert_count: u32,
+    mlp_inter: u32,
+) -> Result<ScannedMoeQuants, HfError> {
+    let moe_inter = kv_u32_or_nonzero_uniform_array(
+        gguf,
+        &format!("{arch}.expert_feed_forward_length"),
+        cfg.num_hidden_layers,
+        None,
+    )?
+    .or(kv_u32_or_nonzero_uniform_array(
+        gguf,
+        &format!("{arch}.feed_forward_length"),
+        cfg.num_hidden_layers,
+        None,
+    )?)
+    .ok_or_else(|| {
+        HfError::InvalidInput(format!("GGUF missing `{arch}.expert_feed_forward_length`"))
+    })?;
+    cfg.intermediate_size = if mlp_inter > 0 { mlp_inter } else { moe_inter };
+    if expert_count == 0 || expert_count > MAX_GGUF_EXPERT_COUNT {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF `{arch}.expert_count`={expert_count} out of supported range 1..={MAX_GGUF_EXPERT_COUNT}"
+        )));
+    }
+    let moe = &mut cfg.moe;
+    moe.moe_intermediate_size = moe_inter;
+    moe.num_experts = expert_count;
+    moe.num_experts_per_tok = req_arch_u32(gguf, arch, "expert_used_count")?;
+    moe.norm_topk_prob = gguf
+        .kv_bool(&format!("{arch}.expert_weights_norm"))
+        .unwrap_or(true);
+    moe.decoder_sparse_step = 1;
+    moe.n_group = gguf
+        .kv_u32(&format!("{arch}.expert_group_count"))
+        .unwrap_or(1)
+        .max(1);
+    moe.topk_group = gguf
+        .kv_u32(&format!("{arch}.expert_group_used_count"))
+        .unwrap_or(1)
+        .max(1);
+    moe.routed_scaling_factor = gguf
+        .kv_f32(&format!("{arch}.expert_weights_scale"))
+        .unwrap_or(1.0);
+    let gating_func = gguf.kv_u32(&format!("{arch}.expert_gating_func"));
+    if let Some(g) = gating_func.filter(|&g| g != 2) {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF `{arch}.expert_gating_func`={g}; NemotronH requires sigmoid routing (2)"
+        )));
+    }
+    moe.router_use_sigmoid = true;
+
+    let shexp_up = format!("blk.{m_idx}.ffn_up_shexp.weight");
+    let sh_kv = gguf
+        .kv_u32(&format!("{arch}.expert_shared_feed_forward_length"))
+        .unwrap_or(0);
+    let sh_rows = if sh_kv > 0 {
+        sh_kv
+    } else if gguf.has_tensor(&shexp_up) {
+        u32::try_from(gguf.tensor_info(&shexp_up)?.total_rows)
+            .map_err(|_| HfError::InvalidShape("ffn_up_shexp rows > u32".into()))?
+    } else {
+        0
+    };
+    if sh_rows > 0 {
+        moe.num_shared_experts = gguf
+            .kv_u32(&format!("{arch}.expert_shared_count"))
+            .unwrap_or(1)
+            .max(1);
+        moe.shared_inter = sh_rows;
+    }
+
+    scan_all_moe_layers_expert_dtypes(
+        gguf,
+        ModelFamily::NemotronH,
         0,
         cfg.num_hidden_layers,
         cfg.moe.num_experts,

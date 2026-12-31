@@ -284,6 +284,28 @@ fn run_mxfp4_and_nvfp4(cat: &KernelCatalog, fx: &mut Fixture) {
             &[]
         )
     );
+    for sk in [1, 8] {
+        dispatched!(
+            fx,
+            nv.moe_nvfp4_up_relu2(
+                &mut fx.sink,
+                &pod!(with gu_m1; act_p0 => 0.0, act_p1 => 0.0),
+                (8, 2048),
+                sk,
+                None,
+                &[]
+            )
+        );
+    }
+    dispatched!(
+        fx,
+        nv.moe_nvfp4_up_relu2_grouped(
+            &mut fx.sink,
+            &pod!(with gu_grp; act_p0 => 0.0, act_p1 => 0.0),
+            None,
+            &[]
+        )
+    );
     dispatched!(
         fx,
         nv.moe_nvfp4_down_accum(&mut fx.sink, &dn_m1, 0, None, &[])
@@ -348,6 +370,10 @@ fn run_moe_w4_w3_and_g32(cat: &KernelCatalog, fx: &mut Fixture) {
             fx,
             moe.moe_w4a16_g32_asym_gate_up_swiglu(&mut fx.sink, &p, (8, 2048), sk, None, &[])
         );
+        dispatched!(
+            fx,
+            moe.moe_w4a16_g32_asym_up_relu2(&mut fx.sink, &p, (8, 2048), sk, None, &[])
+        );
     }
 
     dispatched!(
@@ -401,6 +427,15 @@ fn run_moe_w4_w3_and_g32(cat: &KernelCatalog, fx: &mut Fixture) {
         dispatched!(
             fx,
             moe.moe_w4a16_g32_asym_gate_up_swiglu_grouped(
+                &mut fx.sink,
+                &pod!(with gu_grp; num_groups => 6, inter => 1024, act_p0 => cap),
+                None,
+                &[]
+            )
+        );
+        dispatched!(
+            fx,
+            moe.moe_w4a16_g32_asym_up_relu2_grouped(
                 &mut fx.sink,
                 &pod!(with gu_grp; num_groups => 6, inter => 1024, act_p0 => cap),
                 None,

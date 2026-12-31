@@ -370,6 +370,45 @@ fn stream_gguf_moe_gate_up_u16<P: TilePacker>(
     Ok(packer.into_expert_bank(num_experts, 2 * moe_inter, hidden, gu_qw, gu_sc))
 }
 
+fn stream_gguf_moe_single_u16<P: TilePacker>(
+    gguf: &GgufLoader,
+    layer: usize,
+    stem: &str,
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    packer: P,
+) -> Result<PackedExpertBank, HfError> {
+    let pfx = format!("blk.{layer}");
+    let exps = format!("{pfx}.{stem}_exps.weight");
+    let maps = (RowMap::Identity, ColMap::Identity);
+    let stacked = gguf.has_tensor(&exps);
+    let parts = par_collect_experts(num_experts, |e| {
+        let (key, row_off) = if stacked {
+            (exps.clone(), e * rows_per_expert)
+        } else {
+            (format!("{pfx}.{stem}.{e}.weight"), 0)
+        };
+        let (qw, sc, k) = stream_gguf_tiles(
+            gguf,
+            &key,
+            (row_off, rows_per_expert),
+            (rows_per_expert, None),
+            maps,
+            packer,
+            false,
+        )?;
+        if k != cols {
+            return Err(HfError::InvalidShape(format!(
+                "MoE layer {layer} expert {e} {stem} cols {k} != expected {cols}"
+            )));
+        }
+        Ok((qw, sc))
+    })?;
+    let (qw, sc) = concat_u32_and(parts);
+    Ok(packer.into_expert_bank(num_experts, rows_per_expert, cols, qw, sc))
+}
+
 fn stream_gguf_moe_down_u16<P: TilePacker>(
     gguf: &GgufLoader,
     layer: usize,
@@ -378,34 +417,15 @@ fn stream_gguf_moe_down_u16<P: TilePacker>(
     hidden: usize,
     packer: P,
 ) -> Result<PackedExpertBank, HfError> {
-    let pfx = format!("blk.{layer}");
-    let dn_exps = format!("{pfx}.ffn_down_exps.weight");
-    let maps = (RowMap::Identity, ColMap::Identity);
-    let dn_stacked = gguf.has_tensor(&dn_exps);
-    let dn_parts = par_collect_experts(num_experts, |e| {
-        let (key, row_off) = if dn_stacked {
-            (dn_exps.clone(), e * hidden)
-        } else {
-            (format!("{pfx}.ffn_down.{e}.weight"), 0)
-        };
-        let (qw, sc, k) = stream_gguf_tiles(
-            gguf,
-            &key,
-            (row_off, hidden),
-            (hidden, None),
-            maps,
-            packer,
-            false,
-        )?;
-        if k != moe_inter {
-            return Err(HfError::InvalidShape(format!(
-                "MoE layer {layer} expert {e} down cols {k} != moe_inter={moe_inter}"
-            )));
-        }
-        Ok((qw, sc))
-    })?;
-    let (dn_qw, dn_sc) = concat_u32_and(dn_parts);
-    Ok(packer.into_expert_bank(num_experts, hidden, moe_inter, dn_qw, dn_sc))
+    stream_gguf_moe_single_u16(
+        gguf,
+        layer,
+        "ffn_down",
+        num_experts,
+        hidden,
+        moe_inter,
+        packer,
+    )
 }
 
 fn stream_gguf_moe_gate_up_lowbit(
@@ -467,29 +487,37 @@ fn stream_gguf_moe_gate_up_lowbit(
     })
 }
 
-fn stream_gguf_moe_down_lowbit(
+fn stream_gguf_moe_single_lowbit(
     gguf: &GgufLoader,
     layer: usize,
+    stem: &str,
     num_experts: usize,
-    moe_inter: usize,
-    hidden: usize,
+    rows_per_expert: usize,
+    cols: usize,
     dtype: TensorDType,
 ) -> Result<PackedExpertBank, HfError> {
     let pfx = format!("blk.{layer}");
-    let dn_exps = format!("{pfx}.ffn_down_exps.weight");
-    let dn_stacked = gguf.has_tensor(&dn_exps);
+    let exps = format!("{pfx}.{stem}_exps.weight");
+    let stacked = gguf.has_tensor(&exps);
     let maps = (RowMap::Identity, ColMap::Identity);
     let parts = par_collect_experts(num_experts, |e| {
-        let (key, row_off) = if dn_stacked {
-            (dn_exps.clone(), e * hidden)
+        let (key, row_off) = if stacked {
+            (exps.clone(), e * rows_per_expert)
         } else {
-            (format!("{pfx}.ffn_down.{e}.weight"), 0)
+            (format!("{pfx}.{stem}.{e}.weight"), 0)
         };
-        let (qw, sc, k) =
-            stream_gguf_raw_k256_tiles(gguf, &key, (row_off, hidden), hidden, maps, dtype, false)?;
-        if k != moe_inter {
+        let (qw, sc, k) = stream_gguf_raw_k256_tiles(
+            gguf,
+            &key,
+            (row_off, rows_per_expert),
+            rows_per_expert,
+            maps,
+            dtype,
+            false,
+        )?;
+        if k != cols {
             return Err(HfError::InvalidShape(format!(
-                "MoE layer {layer} expert {e} down cols {k} != moe_inter={moe_inter}"
+                "MoE layer {layer} expert {e} {stem} cols {k} != expected {cols}"
             )));
         }
         Ok((qw, sc))
@@ -498,11 +526,147 @@ fn stream_gguf_moe_down_lowbit(
     Ok(PackedExpertBank::LowBit {
         dtype,
         num_experts,
-        rows_per_expert: hidden,
-        cols: moe_inter,
+        rows_per_expert,
+        cols,
         qw,
         sc,
     })
+}
+
+fn stream_gguf_moe_single_mxfp4(
+    gguf: &GgufLoader,
+    layer: usize,
+    stem: &str,
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+) -> Result<PackedExpertBank, HfError> {
+    let pfx = format!("blk.{layer}");
+    let exps = format!("{pfx}.{stem}_exps.weight");
+    let stacked = gguf.has_tensor(&exps);
+    let parts = par_collect_experts(num_experts, |e| {
+        let (key, row_off) = if stacked {
+            (exps.clone(), e * rows_per_expert)
+        } else {
+            (format!("{pfx}.{stem}.{e}.weight"), 0)
+        };
+        let info = gguf.tensor_info(&key)?;
+        if info.ggml_type != GgmlType::MXFP4 {
+            return Err(HfError::UnsupportedDtype(format!(
+                "expected MXFP4 for `{key}`, got {}",
+                info.ggml_type.name()
+            )));
+        }
+        if info.cols != cols {
+            return Err(HfError::InvalidShape(format!(
+                "MoE layer {layer} expert {e} {stem} cols {} != expected {cols}",
+                info.cols
+            )));
+        }
+        let raw = gguf.read_tensor_rows_bytes(&key, row_off, rows_per_expert)?;
+        super::mxfp4::repack_ggml_mxfp4_to_mxfp4_g32(&raw, rows_per_expert, cols, &key)
+    })?;
+    let (qw, sc) = concat_u32_and(parts);
+    Ok(PackedExpertBank::LowBit {
+        dtype: TensorDType::Mxfp4G32,
+        num_experts,
+        rows_per_expert,
+        cols,
+        qw,
+        sc,
+    })
+}
+
+fn stream_gguf_moe_single_bank(
+    gguf: &GgufLoader,
+    layer: usize,
+    stem: &str,
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    dtype: TensorDType,
+) -> Result<PackedExpertBank, HfError> {
+    match dtype {
+        TensorDType::Mxfp4G32 => {
+            stream_gguf_moe_single_mxfp4(gguf, layer, stem, num_experts, rows_per_expert, cols)
+        }
+        TensorDType::W4A16G32Asym => stream_gguf_moe_single_u16(
+            gguf,
+            layer,
+            stem,
+            num_experts,
+            rows_per_expert,
+            cols,
+            W4G32AsymPacker,
+        ),
+        TensorDType::W3A16G64 => stream_gguf_moe_single_u16(
+            gguf,
+            layer,
+            stem,
+            num_experts,
+            rows_per_expert,
+            cols,
+            W3G64Packer,
+        ),
+        dt if raw_k256_descriptor(dt).is_some() => {
+            stream_gguf_moe_single_lowbit(gguf, layer, stem, num_experts, rows_per_expert, cols, dt)
+        }
+        other => Err(HfError::UnsupportedDtype(format!(
+            "unsupported GGUF MoE `{stem}` dtype {other:?} on layer {layer}"
+        ))),
+    }
+}
+
+/// Streams single-projection `ReLU^2` MoE routed experts (`ffn_up_exps` + `ffn_down_exps`, NO
+/// `ffn_gate_exps`) for `nemotron_h_moe` layers across `Mxfp4G32`, `W4A16G32Asym`, `W3A16G64`,
+/// and native low-bit formats (including mixed `(Mxfp4G32, W4A16G32Asym)` layers).
+pub fn stream_gguf_relu2_moe_experts_per_layer(
+    gguf: &GgufLoader,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    up_dtype: TensorDType,
+    dn_dtype: TensorDType,
+) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+    let up_bank = stream_gguf_moe_single_bank(
+        gguf,
+        layer,
+        "ffn_up",
+        num_experts,
+        moe_inter,
+        hidden,
+        up_dtype,
+    )?;
+    let dn_bank = stream_gguf_moe_single_bank(
+        gguf,
+        layer,
+        "ffn_down",
+        num_experts,
+        hidden,
+        moe_inter,
+        dn_dtype,
+    )?;
+    Ok((up_bank, dn_bank))
+}
+
+fn stream_gguf_moe_down_lowbit(
+    gguf: &GgufLoader,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+    dtype: TensorDType,
+) -> Result<PackedExpertBank, HfError> {
+    stream_gguf_moe_single_lowbit(
+        gguf,
+        layer,
+        "ffn_down",
+        num_experts,
+        hidden,
+        moe_inter,
+        dtype,
+    )
 }
 
 /// Streams routed MoE experts for `layer` using per-layer `(gu_dtype, dn_dtype)` (supporting

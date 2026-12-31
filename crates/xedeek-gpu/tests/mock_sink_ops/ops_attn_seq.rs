@@ -16,12 +16,14 @@ use xedeek_gpu::{
     GroupSize, InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
     InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams, InklingOProjSconvResParams,
     InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, KernelCatalog, KvQuantMode,
-    LayerNormF16Args, LoopKernels, MiscKernels, MlaAbsorbedDecodeParams, MlaFlashPrefillParams,
-    MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams, MoeDownSconvResParams,
-    MoeM1GateUpParams, NemoChonkGdpStepParams, NemoChonkKernels, NemoChonkRouterParams,
-    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
-    QsaIndexerScoreTopkParams, RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
-    WideResReadRmsNormArgs, WideResWriteArgs, INKLING_HIDDEN,
+    LayerNormF16Args, LoopKernels, Mamba2Conv1dParams, Mamba2GatedGroupRmsNormParams,
+    Mamba2Kernels, Mamba2SsdScanParams, MiscKernels, MlaAbsorbedDecodeParams,
+    MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    MoeDownSconvResParams, MoeM1GateUpParams, NemoChonkGdpStepParams, NemoChonkKernels,
+    NemoChonkRouterParams, QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params,
+    QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, RealPleGateConvAddParams,
+    SwaAttnDecodeParams, SwaAttnVerifyParams, WideResReadRmsNormArgs, WideResWriteArgs,
+    INKLING_HIDDEN,
 };
 
 #[expect(
@@ -323,6 +325,17 @@ fn run_gdn_and_mla(cat: &KernelCatalog, fx: &mut Fixture) {
             gdn.gdn_ab_proj_f16(&mut fx.sink, b[0], b[1], b[2], b[3], b[4], nvh, hidden, m)
         );
     }
+
+    let m2 = Mamba2Kernels::new(cat);
+    let m2_conv = pod!(Mamba2Conv1dParams; zxbc_in => b[0], conv_w => b[1], conv_bias => b[2], conv_state => b[3], xbc_out => b[4], m => 4, conv_dim => 6144, in_stride => 10_304, in_offset => 4096, ring_pos_imm => 1);
+    dispatched!(fx, m2.mamba2_conv1d_silu(&mut fx.sink, &m2_conv, None, &[]));
+    let m2_scan = pod!(Mamba2SsdScanParams; zxbc_in => b[0], xbc_conv => b[1], a_neg => b[2], d_skip => b[3], dt_bias => b[4], ssm_state => b[5], y_out => b[6], m => 4, n_heads => 64, head_dim => 64, ssm_state_size => 128, n_groups => 8, in_stride => 10_304, dt_offset => 10_240, dt_min => 0.0, dt_max => 1e9);
+    dispatched!(fx, m2.mamba2_ssd_scan(&mut fx.sink, &m2_scan, None, &[]));
+    let m2_norm = pod!(Mamba2GatedGroupRmsNormParams; y_in => b[0], z_in => b[1], norm_w => b[2], out => b[3], m => 4, d_inner => 4096, n_groups => 8, z_stride => 10_304, eps => 1e-5);
+    dispatched!(
+        fx,
+        m2.mamba2_gated_group_rmsnorm(&mut fx.sink, &m2_norm, None, &[])
+    );
 
     let mla_kv = pod!(MlaRopeKvWriteParams; kv_a => b[0], kv_a_norm_w => b[1], q_b => b[2], rope_cos => b[3], rope_sin => b[4], c_kv_i8 => b[5], c_kv_sc => b[6], k_pe_f16 => b[7], pos_start => 10, n_heads => 16, d_nope => 128, rope_interleave => 1, eps => 1e-6);
     dispatched!(fx, mla.rope_kv_write(&mut fx.sink, &mla_kv, 3, None, &[]));

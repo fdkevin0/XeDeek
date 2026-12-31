@@ -98,10 +98,14 @@ impl MoeKernels<'_> {
         m1_dn moe_w4a16_down_accum (W4a16G128, true);
         /// Launch active-expert `W4A16_G32_ASYM` fused Gate + Up + (Softcapped) SwiGLU (`M = 1`).
         m1_gu moe_w4a16_g32_asym_gate_up_swiglu (W4a16G32Asym);
+        /// Launch active-expert `W4A16_G32_ASYM` non-gated Up + (clamped) squared-ReLU (`M = 1`).
+        m1_up moe_w4a16_g32_asym_up_relu2 (W4a16G32Asym);
         /// Launch active-expert `W4A16_G32_ASYM` down-projection with weighted SLM reduction (`M = 1`).
         m1_dn moe_w4a16_g32_asym_down_accum (W4a16G32Asym, true);
         /// Launch grouped multi-token `W4A16_G32_ASYM` fused Gate + Up + (Softcapped) SwiGLU via XMX DPAS.
         grp_gu moe_w4a16_g32_asym_gate_up_swiglu_grouped (W4a16G32Asym, false);
+        /// Launch grouped multi-token `W4A16_G32_ASYM` non-gated Up + (clamped) squared-ReLU via XMX DPAS.
+        grp_gu moe_w4a16_g32_asym_up_relu2_grouped (W4a16G32Asym, true);
         /// Launch grouped multi-token `W4A16_G32_ASYM` down-projection Stage 1 via XMX DPAS.
         grp_dn_s1 moe_w4a16_g32_asym_down_grouped_stage1 (W4a16G32Asym);
         /// Launch complete 2-stage grouped multi-token `W4A16_G32_ASYM` down-projection + FP32 reduction.

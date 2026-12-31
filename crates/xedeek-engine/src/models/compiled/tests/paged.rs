@@ -249,6 +249,7 @@ impl CompiledPagedHarness {
                 self.kv_quant,
             )),
             gdn_planes: self.gdn_planes,
+            mamba2_planes: None,
             qsa_k_idx_planes: &[],
             gdp_planes: &[],
             dsa_planes: &[],

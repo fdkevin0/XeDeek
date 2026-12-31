@@ -148,39 +148,8 @@ ESIMD_INLINE void gdn_conv1d_silu_chunk(int cid, int m, int channels, int pos0,
                                         const sycl::half* qkv_in, const float* conv_w,
                                         const float* conv_bias, sycl::half* conv_state,
                                         sycl::half* qkv_out) {
-  const size_t c_off = static_cast<size_t>(cid) * 64u;
-  const size_t c_stride = static_cast<size_t>(channels);
-  constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
-  constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream64;
-
-  esimd::simd<float, 64> w0, w1, w2, w3;
-  esimd::simd<sycl::half, 64> s0, s1, s2;
-  load_conv4_w_and_ring(conv_w, conv_state, c_stride, c_off, pos0, w0, w1, w2, w3, s0, s1, s2);
-  const bool has_bias = (conv_bias != nullptr);
-  esimd::simd<float, 64> bf = 0.0f;
-  if (has_bias) {
-    bf = esimd::block_load<float, 64>(conv_bias + c_off, kLoadProps);
-  }
-
-  const int n_tok = (kFixedM > 0) ? kFixedM : m;
-  for (int tok = 0; tok < n_tok; ++tok) {
-    const esimd::simd<sycl::half, 64> xh = esimd::block_load<sycl::half, 64>(
-        qkv_in + static_cast<size_t>(tok) * c_stride + c_off, kLoadProps);
-    if (kFixedM > 0 || tok >= m - 4) {
-      const int slot_cur = (pos0 + tok) & 3;
-      esimd::block_store<sycl::half, 64>(
-          conv_state + static_cast<size_t>(slot_cur) * c_stride + c_off, xh, kStoreProps);
-    }
-    esimd::simd<float, 64> acc = w0 * esimd::simd<float, 64>(s0) + w1 * esimd::simd<float, 64>(s1) +
-                                 w2 * esimd::simd<float, 64>(s2) + w3 * esimd::simd<float, 64>(xh);
-    if (has_bias) acc += bf;
-    const esimd::simd<float, 64> y = acc / (1.0f + esimd::exp(-acc));
-    esimd::block_store<sycl::half, 64>(qkv_out + static_cast<size_t>(tok) * c_stride + c_off,
-                                       esimd::simd<sycl::half, 64>(y), kStoreProps);
-    s0 = s1;
-    s1 = s2;
-    s2 = xh;
-  }
+  attn_detail::conv4_silu_ring_chunk<kFixedM>(cid, m, channels, static_cast<size_t>(channels), 0u,
+                                              pos0, qkv_in, conv_w, conv_bias, conv_state, qkv_out);
 }
 
 inline sycl::event launch_gdn_conv1d_silu_impl(sycl::queue& q, const sycl::half* qkv_in,

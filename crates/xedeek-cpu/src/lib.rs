@@ -51,5 +51,5 @@ pub use types::{
     cpu_moe_isa_policy, resolve_cpu_moe_isa_for, set_cpu_moe_isa_policy, CpuExpertBatchGroup,
     CpuExpertPrefillGroup, CpuExpertView, CpuIsa, CpuIsaChoice, CpuMoeIsaPolicy, LowBitExpertGroup,
     LowBitExpertView, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group, Nvfp4ExpertGroup,
-    Nvfp4ExpertView, QuantSpec, ScaleKind,
+    Nvfp4ExpertView, QuantSpec, Relu2ExpertGroup, Relu2ExpertView, ScaleKind,
 };

@@ -12,6 +12,7 @@ use crate::kv::KV_PAGE_TOKENS;
 use crate::state::{RingGeom, RollbackKind, StateKind, StateLayout};
 use crate::EngineError;
 
+use super::super::ops::mamba2::mamba2_layer_state_bytes;
 use super::super::{
     args, compiled_layer_window, expand_plan_visits, CompiledAttnWindow, CompiledQuadIds,
     MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_ROPE_DIM,
@@ -22,6 +23,7 @@ pub(crate) struct CompiledStateBuild {
     pub(crate) kv_planes: Vec<CompiledQuadIds>,
     pub(crate) ring_planes: Vec<CompiledQuadIds>,
     pub(crate) gdn_planes: Option<[usize; 2]>,
+    pub(crate) mamba2_planes: Option<[usize; 2]>,
     pub(crate) ple_plane: Option<usize>,
     pub(crate) qsa_k_idx_planes: Vec<usize>,
     pub(crate) gdp_planes: Vec<[usize; 2]>,
@@ -75,7 +77,7 @@ fn build_dhc_state_layout(
     }
     Ok(args!(CompiledStateBuild;
         layout: layout, kv_planes: Vec::new(), ring_planes: Vec::new(), gdn_planes: gdn_planes,
-        ple_plane: ple_plane, qsa_k_idx_planes: qsa_k_idx_planes,
+        mamba2_planes: None, ple_plane: ple_plane, qsa_k_idx_planes: qsa_k_idx_planes,
         gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_plane: None,
         visit_kv_slots: Vec::new(), windows: windows, swa_ring_cap: 0))
 }
@@ -152,7 +154,7 @@ fn build_wide_res_state_layout(
     });
     Ok(args!(CompiledStateBuild;
         layout: layout, kv_planes: kv_planes, ring_planes: Vec::new(), gdn_planes: None,
-        ple_plane: None, qsa_k_idx_planes: Vec::new(),
+        mamba2_planes: None, ple_plane: None, qsa_k_idx_planes: Vec::new(),
         gdp_planes: gdp_planes, dsa_planes: dsa_planes, mtp_dsa_plane: mtp_dsa_plane,
         visit_kv_slots: Vec::new(), windows: windows, swa_ring_cap: 0))
 }
@@ -212,6 +214,11 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
         .iter()
         .filter(|l| matches!(l.token_mixer, TokenMixerSpec::Gdn { .. }))
         .count();
+    let num_mamba2 = plan
+        .layers
+        .iter()
+        .filter(|l| matches!(l.token_mixer, TokenMixerSpec::Mamba2 { .. }))
+        .count();
     if !is_ar
         && !plan.has_mla()
         && plan.layers.iter().any(|l| {
@@ -232,9 +239,17 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
                 layout.push("gdn.rec", mk(num_gdn * r1), true, None),
             ]
         });
+        let mamba2_planes = (num_mamba2 > 0).then(|| {
+            let (c1, s1) = mamba2_layer_state_bytes(cfg);
+            let mk = |b| args!(StateKind::RecurrentFixed; byte_len: b, ring: None, rollback: RollbackKind::SnapshotReplay);
+            [
+                layout.push("mamba2.conv", mk(num_mamba2 * c1), true, None),
+                layout.push("mamba2.ssm", mk(num_mamba2 * s1), true, None),
+            ]
+        });
         return Ok(args!(CompiledStateBuild;
             layout: layout, kv_planes: kv_planes, ring_planes: ring_planes, gdn_planes: gdn_planes,
-            ple_plane: None, qsa_k_idx_planes: Vec::new(),
+            mamba2_planes: mamba2_planes, ple_plane: None, qsa_k_idx_planes: Vec::new(),
             gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_plane: None,
             visit_kv_slots: visit_kv_slots, windows: windows, swa_ring_cap: swa_ring_cap));
     }
@@ -293,7 +308,7 @@ pub(crate) fn build_compiled_state_layout_with_mtp(
     }
     Ok(args!(CompiledStateBuild;
         layout: layout, kv_planes: kv_planes, ring_planes: ring_planes, gdn_planes: None,
-        ple_plane: None, qsa_k_idx_planes: Vec::new(),
+        mamba2_planes: None, ple_plane: None, qsa_k_idx_planes: Vec::new(),
         gdp_planes: Vec::new(), dsa_planes: Vec::new(), mtp_dsa_plane: None,
         visit_kv_slots: visit_kv_slots, windows: windows, swa_ring_cap: swa_ring_cap))
 }

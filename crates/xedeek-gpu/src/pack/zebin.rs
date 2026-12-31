@@ -1108,8 +1108,8 @@ kernels:
             unrecognized_keys.is_empty(),
             "unrecognized execution_env keys: {unrecognized_keys:?}"
         );
-        assert_eq!(elf_count, 32);
-        assert_eq!(kernel_count, 347);
+        assert_eq!(elf_count, 36);
+        assert_eq!(kernel_count, 468);
         assert_eq!(seen_implicit.len(), 7);
         (elf_count, kernel_count, seen_implicit.len())
     }
@@ -1117,6 +1117,6 @@ kernels:
     #[test]
     fn real_zebin_pack_has_zero_unrecognized_execution_env_or_implicit_args() {
         let (elfs, kernels, implicit_kinds) = verify_real_pack_or_offline_fallback();
-        assert!(elfs == 0 || (elfs == 32 && kernels == 347 && implicit_kinds == 7));
+        assert!(elfs == 0 || (elfs == 36 && kernels == 468 && implicit_kinds == 7));
     }
 }

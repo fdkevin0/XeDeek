@@ -1530,3 +1530,60 @@ pod_abi_struct! {
         132..136 => #[doc = "Format sub-mode flags (`Q2`: bit 0 = `Q2_0`; `IQ2`: `0=XXS, 1=XS, 2=S`)."] flags: u32,
     }
 }
+
+pod_abi_struct! {
+    /// 72-byte by-value parameter block for strided Mamba-2 causal depthwise conv1d (`k=4`) + SiLU + 4-slot ring update.
+    pub struct Mamba2Conv1dParams (size = 72, align = 8, ptrs = [("zxbc_in", 0), ("conv_w", 8), ("conv_bias", 16), ("conv_state", 24), ("xbc_out", 32), ("ring_pos_dev", 40)]) {
+        0..8 => #[doc = "Strided `in_proj` output `[m, in_stride]` FP16."] zxbc_in: u64,
+        8..16 => #[doc = "Transposed depthwise conv1d weights `[4, conv_dim]` FP32."] conv_w: u64,
+        16..24 => #[doc = "Optional conv1d bias `[conv_dim]` FP32 (0 when absent)."] conv_bias: u64,
+        24..32 => #[doc = "4-slot conv1d ring state `[4, conv_dim]` FP16."] conv_state: u64,
+        32..40 => #[doc = "Contiguous post-conv1d+SiLU `[m, conv_dim]` FP16 output."] xbc_out: u64,
+        40..48 => #[doc = "Optional device-side ring position override (0 to use `ring_pos_imm`)."] ring_pos_dev: u64,
+        48..52 => #[doc = "Token count (`m > 0`)."] m: i32,
+        52..56 => #[doc = "Conv1d channel width `d_inner + 2 * n_groups * d_state` (`% 64 == 0`)."] conv_dim: i32,
+        56..60 => #[doc = "Row stride in FP16 elements of `zxbc_in` (`in_proj_dim`)."] in_stride: i32,
+        60..64 => #[doc = "Column offset in FP16 elements of `xBC` inside each `zxbc_in` row (`d_inner`)."] in_offset: i32,
+        64..68 => #[doc = "`conv_dim / 64`."] num_chunks: i32,
+        68..72 => #[doc = "Immediate ring write slot base position."] ring_pos_imm: i32,
+    }
+}
+
+pod_abi_struct! {
+    /// 96-byte by-value parameter block for Mamba-2 selective state-space scan (`M=1` decode and `M>1` prefill).
+    pub struct Mamba2SsdScanParams (size = 96, align = 8, ptrs = [("zxbc_in", 0), ("xbc_conv", 8), ("a_neg", 16), ("d_skip", 24), ("dt_bias", 32), ("ssm_state", 40), ("y_out", 48)]) {
+        0..8 => #[doc = "Strided `in_proj` output `[m, in_stride]` FP16 (supplies `dt_raw` at `dt_offset`)."] zxbc_in: u64,
+        8..16 => #[doc = "Contiguous post-conv1d+SiLU `[m, d_inner + 2 * n_groups * ssm_state_size]` FP16."] xbc_conv: u64,
+        16..24 => #[doc = "Negative decay rates `A = -exp(A_log)` `[n_heads]` FP32."] a_neg: u64,
+        24..32 => #[doc = "Skip connection weights `D` `[n_heads]` FP32."] d_skip: u64,
+        32..40 => #[doc = "Discretization bias `dt_bias` `[n_heads]` FP32."] dt_bias: u64,
+        40..48 => #[doc = "Recurrent SSM state `[n_heads, head_dim, ssm_state_size]` FP32."] ssm_state: u64,
+        48..56 => #[doc = "Pre-norm SSM output `[m, n_heads * head_dim]` FP32."] y_out: u64,
+        56..60 => #[doc = "Token count (`m > 0`)."] m: i32,
+        60..64 => #[doc = "Number of Mamba-2 heads (e.g. `64`)."] n_heads: i32,
+        64..68 => #[doc = "Per-head dimension (e.g. `64`, `% 16 == 0`)."] head_dim: i32,
+        68..72 => #[doc = "SSM state width (`128`)."] ssm_state_size: i32,
+        72..76 => #[doc = "Number of B/C groups (`n_heads % n_groups == 0`, e.g. `8`)."] n_groups: i32,
+        76..80 => #[doc = "Row stride in FP16 elements of `zxbc_in` (`in_proj_dim`)."] in_stride: i32,
+        80..84 => #[doc = "Column offset of `dt_raw` inside each `zxbc_in` row (`d_inner + conv_dim`)."] dt_offset: i32,
+        84..88 => #[doc = "Optional lower clamp on `dt` (applied when `dt_max > 0.0`)."] dt_min: f32,
+        88..92 => #[doc = "Optional upper clamp on `dt` (`0.0` disables clamping)."] dt_max: f32,
+        92..96 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}
+
+pod_abi_struct! {
+    /// 56-byte by-value parameter block for Mamba-2 `norm_before_gate=false` gated group-wise RMSNorm.
+    pub struct Mamba2GatedGroupRmsNormParams (size = 56, align = 8, ptrs = [("y_in", 0), ("z_in", 8), ("norm_w", 16), ("out", 24)]) {
+        0..8 => #[doc = "Pre-norm SSM output `[m, d_inner]` FP32."] y_in: u64,
+        8..16 => #[doc = "Strided gate input `[m, z_stride]` FP16 (reads `0..d_inner` per row)."] z_in: u64,
+        16..24 => #[doc = "RMSNorm weights `[d_inner]` FP32."] norm_w: u64,
+        24..32 => #[doc = "Normalized output `[m, d_inner]` FP16."] out: u64,
+        32..36 => #[doc = "Token count (`m > 0`)."] m: i32,
+        36..40 => #[doc = "Inner width `n_heads * head_dim` (`% 64 == 0`)."] d_inner: i32,
+        40..44 => #[doc = "Number of RMSNorm groups (`(d_inner / n_groups) % 16 == 0`)."] n_groups: i32,
+        44..48 => #[doc = "Row stride in FP16 elements of `z_in` (`in_proj_dim`)."] z_stride: i32,
+        48..52 => #[doc = "RMSNorm epsilon (e.g. `1e-5`)."] eps: f32,
+        52..56 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+    }
+}

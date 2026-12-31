@@ -160,7 +160,7 @@ impl CompiledHarness {
             dhc_hc: &[], dhc_final: DhcFinalWeights::default(), dhc_exec: DhcExecFlags::default(),
             gdn_rec_alt_addr: 0, gdn_rec_swapped: false,
             layers: &self.layers, kv: CompiledKvView::Arena { kv_planes: &self.kv_planes, page_table: self.addrs.page_table, kv_quant: KvQuantMode::Q8_0 },
-            gdn_planes: None, qsa_k_idx_planes: &[], gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs, sparse_overrides: sparse_overrides,
+            gdn_planes: None, mamba2_planes: None, qsa_k_idx_planes: &[], gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs, sparse_overrides: sparse_overrides,
             pad_k: 384, prefill_chunk_m: 16, batch: batch, lm_mode: lm_mode,
             moe_pass: if batch.m() == 1 { MoePass::Decode } else { MoePass::Prefill },
             moe_top_p: 1.0, moe_min_k: self.cfg.moe.num_experts_per_tok as i32,
@@ -718,6 +718,7 @@ fn eval_compiled_op_step(
         | FusedOp::QsaAttention { .. }
         | FusedOp::DhcBlockInject { .. }
         | FusedOp::DhcMoeBlock { .. }
+        | FusedOp::Mamba2Recurrent { .. }
         | FusedOp::DhcFinalCollapse { .. } => unreachable!(),
     }
 }
@@ -1055,7 +1056,7 @@ impl AttnResHarness {
             dhc_hc: &[], dhc_final: DhcFinalWeights::default(), dhc_exec: DhcExecFlags::default(),
             gdn_rec_alt_addr: 0, gdn_rec_swapped: false,
             layers: &self.layers, kv: CompiledKvView::Arena { kv_planes: &self.kv_planes, page_table: 0, kv_quant: KvQuantMode::Q8_0 },
-            gdn_planes: None, qsa_k_idx_planes: &[], gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs,
+            gdn_planes: None, mamba2_planes: None, qsa_k_idx_planes: &[], gdp_planes: &[], dsa_planes: &[], ws: &self.ws, nvfp4_seq: None, addrs: self.addrs,
             sparse_overrides: SparseOverrideSource::None, pad_k: 0, prefill_chunk_m: 16, batch: batch,
             lm_mode: lm_mode, moe_pass: MoePass::Decode, moe_top_p: 0.9, moe_min_k: 1,
             capture_aux: false, record_gdn_replay: false, record_gdp_snaps: false, probe_blocks: &[],

@@ -17,9 +17,12 @@ use crate::gguf::dequant::{
 };
 use crate::gguf::mla_gdn::{
     load_gguf_conv1d_tap_major_f32, load_gguf_deinterleaved_q_gate, load_gguf_gdn_a_log_f32,
-    load_gguf_mla_kv_b_proj, load_gguf_ple_meta, probe_gguf_mla_kv_b_dtype,
+    load_gguf_mamba2_a_neg_f32, load_gguf_mla_kv_b_proj, load_gguf_ple_meta,
+    probe_gguf_mla_kv_b_dtype,
 };
-use crate::gguf::repack_lowbit::stream_gguf_moe_experts_per_layer;
+use crate::gguf::repack_lowbit::{
+    stream_gguf_moe_experts_per_layer, stream_gguf_relu2_moe_experts_per_layer,
+};
 use crate::gguf::resolve::{
     gguf_has_virtual_key, load_gguf_dynamic_hc, load_gguf_f32, load_gguf_fused_gate_up,
     load_gguf_fused_qkv, load_gguf_fused_qkv_bias_f16, load_gguf_linear,
@@ -31,8 +34,9 @@ use crate::load::{
     extract_pruned_lm_head_from_safetensors, load_conv1d_tap_major_f32,
     load_deinterleaved_q_gate_inner, load_dynamic_hc, load_fused_gate_up, load_fused_qkv,
     load_linear, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32, load_ple_meta,
-    load_tensor_f16_bytes, probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype,
-    probe_qkv_dtype, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
+    load_relu2_moe_experts_layer, load_tensor_f16_bytes, probe_expert_dtypes, probe_gate_up_dtype,
+    probe_linear_dtype, probe_qkv_dtype, probe_relu2_expert_dtypes, MlaKvBProjPacked,
+    PackedExpertBank, PackedLinear,
 };
 use crate::mxfp4::{load_fused_qkv_bias_f16, load_mxfp4_experts_layer, PackedMxfp4Experts};
 use crate::prequant::{loader_has_nvfp4, loader_has_prequant, MoeQuantMode};
@@ -299,6 +303,25 @@ impl CheckpointSource {
         }
     }
 
+    /// Pass-1 probe returning per-layer `(up_dtype, down_dtype)` for single-projection `ReLU^2` MoE experts.
+    pub fn probe_relu2_expert_dtypes(
+        &self,
+        layer_prefix: &str,
+        layer: usize,
+        moe_quant: MoeQuantMode,
+    ) -> Result<(TensorDType, TensorDType), HfError> {
+        match self {
+            Self::Safetensors(l) => {
+                Ok(probe_relu2_expert_dtypes(l, layer_prefix, layer, moe_quant))
+            }
+            Self::Gguf(_, meta) => Ok(meta
+                .layer_moe_quants
+                .get(layer)
+                .copied()
+                .unwrap_or((meta.gu_dtype, meta.dn_dtype))),
+        }
+    }
+
     /// Pass-1 probe returning per-layer `(gate_up_dtype, down_dtype)` for MoE routed experts.
     pub fn probe_expert_dtypes(
         &self,
@@ -455,10 +478,11 @@ impl CheckpointSource {
                     .find_first(&[
                         "model.embed_tokens.weight",
                         "model.language_model.embed_tokens.weight",
+                        "backbone.embeddings.weight",
                     ])
                     .ok_or_else(|| {
                         HfError::MissingAsset(
-                            "missing model.embed_tokens.weight in Safetensors checkpoint".into(),
+                            "missing model.embed_tokens.weight / backbone.embeddings.weight in Safetensors checkpoint".into(),
                         )
                     })?;
                 load_tensor_f16_bytes(l, key)
@@ -484,6 +508,8 @@ impl CheckpointSource {
                 let prefix = if tie_word_embeddings || !has_lm {
                     if l.has("model.language_model.embed_tokens.weight") {
                         "model.language_model.embed_tokens"
+                    } else if l.has("backbone.embeddings.weight") {
+                        "backbone.embeddings"
                     } else {
                         "model.embed_tokens"
                     }
@@ -532,6 +558,51 @@ impl CheckpointSource {
         match self {
             Self::Safetensors(l) => load_tensor_f16_bytes(l, key),
             Self::Gguf(g, meta) => load_gguf_tensor_f16_bytes(g, meta, key),
+        }
+    }
+
+    /// Loads all `num_experts` single-projection `ReLU^2` routed MoE experts for `layer` into `(up_bank, down_bank)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public CheckpointSource ReLU^2 MoE loader matching load_moe_experts_layer"
+    )]
+    pub fn load_relu2_moe_experts_layer(
+        &self,
+        layer_prefix: &str,
+        layer: usize,
+        num_experts: usize,
+        moe_inter: usize,
+        hidden: usize,
+        moe_quant: MoeQuantMode,
+        fp8_block: (usize, usize),
+    ) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+        match self {
+            Self::Safetensors(l) => load_relu2_moe_experts_layer(
+                l,
+                layer_prefix,
+                layer,
+                num_experts,
+                moe_inter,
+                hidden,
+                moe_quant,
+                fp8_block,
+            ),
+            Self::Gguf(g, meta) => {
+                let (up_dt, dn_dt) = meta
+                    .layer_moe_quants
+                    .get(layer)
+                    .copied()
+                    .unwrap_or((meta.gu_dtype, meta.dn_dtype));
+                stream_gguf_relu2_moe_experts_per_layer(
+                    g,
+                    layer,
+                    num_experts,
+                    moe_inter,
+                    hidden,
+                    up_dt,
+                    dn_dt,
+                )
+            }
         }
     }
 
@@ -663,6 +734,40 @@ impl CheckpointSource {
                 Ok(out)
             }
             Self::Gguf(g, meta) => load_gguf_conv1d_tap_major_f32(g, meta, name, qkv_dim, conv_k),
+        }
+    }
+
+    /// Loads Mamba-2 per-head decay `a_neg = -exp(A_log) < 0.0` (`[n_heads]` FP32).
+    ///
+    /// - Safetensors stores `A_log` -> computes `-exp(A_log)`.
+    /// - GGUF `blk.{l}.ssm_a` ALREADY stores `-exp(A_log) < 0.0` -> loaded directly without `-exp`.
+    pub fn load_mamba2_a_neg_f32(&self, name: &str, n_heads: usize) -> Result<Vec<f32>, HfError> {
+        match self {
+            Self::Safetensors(l) => {
+                let (shape, vals) = l.load_f32(name)?;
+                if shape.as_slice() != [n_heads] || vals.len() != n_heads {
+                    return Err(HfError::InvalidShape(format!(
+                        "Mamba-2 A_log `{name}` shape {shape:?} != expected [{n_heads}]"
+                    )));
+                }
+                let mut out = Vec::with_capacity(n_heads);
+                for (h, &v) in vals.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(HfError::InvalidInput(format!(
+                            "Mamba-2 A_log `{name}[{h}]` = {v} is non-finite"
+                        )));
+                    }
+                    let a_neg = -v.exp();
+                    if !a_neg.is_finite() {
+                        return Err(HfError::InvalidInput(format!(
+                            "Mamba-2 -exp(A_log) `{name}[{h}]` = {a_neg} is non-finite"
+                        )));
+                    }
+                    out.push(a_neg);
+                }
+                Ok(out)
+            }
+            Self::Gguf(g, meta) => load_gguf_mamba2_a_neg_f32(g, meta, name, n_heads),
         }
     }
 

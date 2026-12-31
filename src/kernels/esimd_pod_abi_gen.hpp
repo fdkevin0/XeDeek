@@ -2712,4 +2712,106 @@ static_assert(offsetof(MoeLowBitGroupedParams, gate_cap) == 124);
 static_assert(offsetof(MoeLowBitGroupedParams, up_cap) == 128);
 static_assert(offsetof(MoeLowBitGroupedParams, flags) == 132);
 
+// 72-byte by-value parameter block for strided Mamba-2 causal depthwise conv1d (`k=4`) + SiLU + 4-slot ring update.
+struct Mamba2Conv1dParams {
+  const void* zxbc_in = nullptr;
+  const float* conv_w = nullptr;
+  const float* conv_bias = nullptr;
+  void* conv_state = nullptr;
+  void* xbc_out = nullptr;
+  const int32_t* ring_pos_dev = nullptr;
+  int32_t m = 0;
+  int32_t conv_dim = 0;
+  int32_t in_stride = 0;
+  int32_t in_offset = 0;
+  int32_t num_chunks = 0;
+  int32_t ring_pos_imm = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<Mamba2Conv1dParams>);
+static_assert(sizeof(Mamba2Conv1dParams) == 72);
+static_assert(alignof(Mamba2Conv1dParams) == 8);
+static_assert(offsetof(Mamba2Conv1dParams, zxbc_in) == 0);
+static_assert(offsetof(Mamba2Conv1dParams, conv_w) == 8);
+static_assert(offsetof(Mamba2Conv1dParams, conv_bias) == 16);
+static_assert(offsetof(Mamba2Conv1dParams, conv_state) == 24);
+static_assert(offsetof(Mamba2Conv1dParams, xbc_out) == 32);
+static_assert(offsetof(Mamba2Conv1dParams, ring_pos_dev) == 40);
+static_assert(offsetof(Mamba2Conv1dParams, m) == 48);
+static_assert(offsetof(Mamba2Conv1dParams, conv_dim) == 52);
+static_assert(offsetof(Mamba2Conv1dParams, in_stride) == 56);
+static_assert(offsetof(Mamba2Conv1dParams, in_offset) == 60);
+static_assert(offsetof(Mamba2Conv1dParams, num_chunks) == 64);
+static_assert(offsetof(Mamba2Conv1dParams, ring_pos_imm) == 68);
+
+// 96-byte by-value parameter block for Mamba-2 selective state-space scan (`M=1` decode and `M>1` prefill).
+struct Mamba2SsdScanParams {
+  const void* zxbc_in = nullptr;
+  const void* xbc_conv = nullptr;
+  const float* a_neg = nullptr;
+  const float* d_skip = nullptr;
+  const float* dt_bias = nullptr;
+  float* ssm_state = nullptr;
+  float* y_out = nullptr;
+  int32_t m = 0;
+  int32_t n_heads = 0;
+  int32_t head_dim = 0;
+  int32_t ssm_state_size = 0;
+  int32_t n_groups = 0;
+  int32_t in_stride = 0;
+  int32_t dt_offset = 0;
+  float dt_min = 0.0f;
+  float dt_max = 0.0f;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<Mamba2SsdScanParams>);
+static_assert(sizeof(Mamba2SsdScanParams) == 96);
+static_assert(alignof(Mamba2SsdScanParams) == 8);
+static_assert(offsetof(Mamba2SsdScanParams, zxbc_in) == 0);
+static_assert(offsetof(Mamba2SsdScanParams, xbc_conv) == 8);
+static_assert(offsetof(Mamba2SsdScanParams, a_neg) == 16);
+static_assert(offsetof(Mamba2SsdScanParams, d_skip) == 24);
+static_assert(offsetof(Mamba2SsdScanParams, dt_bias) == 32);
+static_assert(offsetof(Mamba2SsdScanParams, ssm_state) == 40);
+static_assert(offsetof(Mamba2SsdScanParams, y_out) == 48);
+static_assert(offsetof(Mamba2SsdScanParams, m) == 56);
+static_assert(offsetof(Mamba2SsdScanParams, n_heads) == 60);
+static_assert(offsetof(Mamba2SsdScanParams, head_dim) == 64);
+static_assert(offsetof(Mamba2SsdScanParams, ssm_state_size) == 68);
+static_assert(offsetof(Mamba2SsdScanParams, n_groups) == 72);
+static_assert(offsetof(Mamba2SsdScanParams, in_stride) == 76);
+static_assert(offsetof(Mamba2SsdScanParams, dt_offset) == 80);
+static_assert(offsetof(Mamba2SsdScanParams, dt_min) == 84);
+static_assert(offsetof(Mamba2SsdScanParams, dt_max) == 88);
+static_assert(offsetof(Mamba2SsdScanParams, pad) == 92);
+
+// 56-byte by-value parameter block for Mamba-2 `norm_before_gate=false` gated group-wise RMSNorm.
+struct Mamba2GatedGroupRmsNormParams {
+  const float* y_in = nullptr;
+  const void* z_in = nullptr;
+  const float* norm_w = nullptr;
+  void* out = nullptr;
+  int32_t m = 0;
+  int32_t d_inner = 0;
+  int32_t n_groups = 0;
+  int32_t z_stride = 0;
+  float eps = 0.0f;
+  uint32_t pad = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<Mamba2GatedGroupRmsNormParams>);
+static_assert(sizeof(Mamba2GatedGroupRmsNormParams) == 56);
+static_assert(alignof(Mamba2GatedGroupRmsNormParams) == 8);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, y_in) == 0);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, z_in) == 8);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, norm_w) == 16);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, out) == 24);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, m) == 32);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, d_inner) == 36);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, n_groups) == 40);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, z_stride) == 44);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, eps) == 48);
+static_assert(offsetof(Mamba2GatedGroupRmsNormParams, pad) == 52);
+
 }  // namespace xedeek

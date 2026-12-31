@@ -1550,3 +1550,63 @@ fields = [
   { name = "up_cap", ty = "f32", doc = "Optional SwiGLU up softcap (`0.0` disabled)." },
   { name = "flags", ty = "u32", doc = "Format sub-mode flags (`Q2`: bit 0 = `Q2_0`; `IQ2`: `0=XXS, 1=XS, 2=S`)." },
 ]
+
+[[structs]]
+name = "Mamba2Conv1dParams"
+doc = "72-byte by-value parameter block for strided Mamba-2 causal depthwise conv1d (`k=4`) + SiLU + 4-slot ring update."
+by_value = true
+fields = [
+  { name = "zxbc_in", ty = "const_ptr", doc = "Strided `in_proj` output `[m, in_stride]` FP16." },
+  { name = "conv_w", ty = "const_f32_ptr", doc = "Transposed depthwise conv1d weights `[4, conv_dim]` FP32." },
+  { name = "conv_bias", ty = "const_f32_ptr", doc = "Optional conv1d bias `[conv_dim]` FP32 (0 when absent)." },
+  { name = "conv_state", ty = "ptr", doc = "4-slot conv1d ring state `[4, conv_dim]` FP16." },
+  { name = "xbc_out", ty = "ptr", doc = "Contiguous post-conv1d+SiLU `[m, conv_dim]` FP16 output." },
+  { name = "ring_pos_dev", ty = "const_i32_ptr", doc = "Optional device-side ring position override (0 to use `ring_pos_imm`)." },
+  { name = "m", ty = "i32", doc = "Token count (`m > 0`)." },
+  { name = "conv_dim", ty = "i32", doc = "Conv1d channel width `d_inner + 2 * n_groups * d_state` (`% 64 == 0`)." },
+  { name = "in_stride", ty = "i32", doc = "Row stride in FP16 elements of `zxbc_in` (`in_proj_dim`)." },
+  { name = "in_offset", ty = "i32", doc = "Column offset in FP16 elements of `xBC` inside each `zxbc_in` row (`d_inner`)." },
+  { name = "num_chunks", ty = "i32", doc = "`conv_dim / 64`." },
+  { name = "ring_pos_imm", ty = "i32", doc = "Immediate ring write slot base position." },
+]
+
+[[structs]]
+name = "Mamba2SsdScanParams"
+doc = "96-byte by-value parameter block for Mamba-2 selective state-space scan (`M=1` decode and `M>1` prefill)."
+by_value = true
+fields = [
+  { name = "zxbc_in", ty = "const_ptr", doc = "Strided `in_proj` output `[m, in_stride]` FP16 (supplies `dt_raw` at `dt_offset`)." },
+  { name = "xbc_conv", ty = "const_ptr", doc = "Contiguous post-conv1d+SiLU `[m, d_inner + 2 * n_groups * ssm_state_size]` FP16." },
+  { name = "a_neg", ty = "const_f32_ptr", doc = "Negative decay rates `A = -exp(A_log)` `[n_heads]` FP32." },
+  { name = "d_skip", ty = "const_f32_ptr", doc = "Skip connection weights `D` `[n_heads]` FP32." },
+  { name = "dt_bias", ty = "const_f32_ptr", doc = "Discretization bias `dt_bias` `[n_heads]` FP32." },
+  { name = "ssm_state", ty = "f32_ptr", doc = "Recurrent SSM state `[n_heads, head_dim, ssm_state_size]` FP32." },
+  { name = "y_out", ty = "f32_ptr", doc = "Pre-norm SSM output `[m, n_heads * head_dim]` FP32." },
+  { name = "m", ty = "i32", doc = "Token count (`m > 0`)." },
+  { name = "n_heads", ty = "i32", doc = "Number of Mamba-2 heads (e.g. `64`)." },
+  { name = "head_dim", ty = "i32", doc = "Per-head dimension (e.g. `64`, `% 16 == 0`)." },
+  { name = "ssm_state_size", ty = "i32", doc = "SSM state width (`128`)." },
+  { name = "n_groups", ty = "i32", doc = "Number of B/C groups (`n_heads % n_groups == 0`, e.g. `8`)." },
+  { name = "in_stride", ty = "i32", doc = "Row stride in FP16 elements of `zxbc_in` (`in_proj_dim`)." },
+  { name = "dt_offset", ty = "i32", doc = "Column offset of `dt_raw` inside each `zxbc_in` row (`d_inner + conv_dim`)." },
+  { name = "dt_min", ty = "f32", doc = "Optional lower clamp on `dt` (applied when `dt_max > 0.0`)." },
+  { name = "dt_max", ty = "f32", doc = "Optional upper clamp on `dt` (`0.0` disables clamping)." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "Mamba2GatedGroupRmsNormParams"
+doc = "56-byte by-value parameter block for Mamba-2 `norm_before_gate=false` gated group-wise RMSNorm."
+by_value = true
+fields = [
+  { name = "y_in", ty = "const_f32_ptr", doc = "Pre-norm SSM output `[m, d_inner]` FP32." },
+  { name = "z_in", ty = "const_ptr", doc = "Strided gate input `[m, z_stride]` FP16 (reads `0..d_inner` per row)." },
+  { name = "norm_w", ty = "const_f32_ptr", doc = "RMSNorm weights `[d_inner]` FP32." },
+  { name = "out", ty = "ptr", doc = "Normalized output `[m, d_inner]` FP16." },
+  { name = "m", ty = "i32", doc = "Token count (`m > 0`)." },
+  { name = "d_inner", ty = "i32", doc = "Inner width `n_heads * head_dim` (`% 64 == 0`)." },
+  { name = "n_groups", ty = "i32", doc = "Number of RMSNorm groups (`(d_inner / n_groups) % 16 == 0`)." },
+  { name = "z_stride", ty = "i32", doc = "Row stride in FP16 elements of `z_in` (`in_proj_dim`)." },
+  { name = "eps", ty = "f32", doc = "RMSNorm epsilon (e.g. `1e-5`)." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]

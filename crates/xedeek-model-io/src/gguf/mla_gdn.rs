@@ -240,6 +240,48 @@ pub fn load_gguf_gdn_a_log_f32(
     Ok(a_log)
 }
 
+/// Loads Mamba-2 GGUF `blk.{l}.ssm_a` directly as pre-negated `a_neg = -exp(A_log) < 0.0` FP32.
+///
+/// Accepts 1D `[n_heads]` or 2D `[1, n_heads]` / `[n_heads, 1]` GGML shapes and validates every
+/// entry is finite and strictly negative (preserving GGUF's pre-negated sign without applying `-exp`).
+pub fn load_gguf_mamba2_a_neg_f32(
+    gguf: &GgufLoader,
+    meta: &GgufArchMeta,
+    name: &str,
+    n_heads: usize,
+) -> Result<Vec<f32>, HfError> {
+    let slice = resolve_gguf_tensor_slice(gguf, meta, name)?.ok_or_else(|| {
+        HfError::MissingAsset(format!("missing GGUF Mamba-2 `ssm_a` tensor for `{name}`"))
+    })?;
+    let info = gguf.tensor_info(&slice.name)?;
+    let numel = info.total_rows.saturating_mul(info.cols);
+    if n_heads == 0 || slice.row_off != 0 || numel != n_heads {
+        return Err(HfError::InvalidShape(format!(
+            "GGUF `{}` dims {:?} expected {n_heads} elements",
+            slice.name, info.dims
+        )));
+    }
+    let raw = gguf.read_tensor_bytes(&slice.name)?;
+    let vals = dequantize_ggml_rows_to_f32(
+        info.ggml_type,
+        &raw,
+        info.total_rows,
+        info.cols,
+        &slice.name,
+    )?;
+    if let Some((h, &bad)) = vals
+        .iter()
+        .enumerate()
+        .find(|(_, v)| !v.is_finite() || **v >= 0.0)
+    {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF Mamba-2 `{}[{h}]` = {bad} must be finite and strictly negative (-exp(A_log) < 0)",
+            slice.name
+        )));
+    }
+    Ok(vals)
+}
+
 enum MlaKvBSource {
     Split { kb: String, vb: String },
     Fused(String),

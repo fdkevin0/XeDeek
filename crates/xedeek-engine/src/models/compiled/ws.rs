@@ -53,6 +53,7 @@ define_arena_workspace! {
             d_residual, d_norm, d_norm_pad, d_norm_pad_m1,
             d_qkv, d_qkv_planar, d_attn_gate, d_attn_gate_pad, d_attn_out_pad, d_q_rot, d_attn_out, d_mlp_out,
             d_gdn_qkv, d_gdn_qkv_conv, d_gdn_z, d_gdn_a, d_gdn_b, d_gdn_out,
+            d_mamba_zxbc, d_mamba_xbc_conv, d_mamba_y_f32, d_mamba_out,
             d_router_ids, d_router_wts, d_router_keff, d_hot_slots, d_hot_wts, d_hot_cnt,
             d_moe_mid, d_pair_out, d_y_cpu, d_moe_meta,
             d_mla_q_a, d_mla_q_a_norm, d_mla_q_b, d_mla_kv_a, d_mla_q_abs, d_mla_o_latent,
@@ -594,6 +595,12 @@ pub(crate) fn compiled_ws_spec_with_flags(
         gdn * cfg.gdn_v_dim() as usize,
         gdn * cfg.mixer.gdn_num_v_heads as usize,
     );
+    let m2_on = usize::from(cfg.has_mamba2());
+    let (m2_in, m2_conv, m2_inner) = (
+        m2_on * cfg.mixer.mamba2.in_proj_dim() as usize,
+        m2_on * cfg.mixer.mamba2.conv_dim() as usize,
+        m2_on * cfg.mixer.mamba2.d_inner() as usize,
+    );
     let (attn_c, need_hybrid) = (
         if mla > 0 { nh * d_v } else { q_dim },
         usize::from(
@@ -609,7 +616,10 @@ pub(crate) fn compiled_ws_spec_with_flags(
         d_attn_out_pad = gqa128_pad, d_q_rot = usize::from(mla == 0 && ar == 0) * max_m * q_dim * 2,
         d_attn_out = max_m * attn_c * 2, d_mlp_out = mh2, d_gdn_qkv = max_m * gq * 2,
         d_gdn_qkv_conv = max_m * gq * 2, d_gdn_z = max_m * gv * 2, d_gdn_a = max_m * gvh * 2,
-        d_gdn_b = max_m * gvh * 2, d_gdn_out = max_m * gv * 2, d_router_ids = pairs * 4,
+        d_gdn_b = max_m * gvh * 2, d_gdn_out = max_m * gv * 2,
+        d_mamba_zxbc = max_m * m2_in * 2, d_mamba_xbc_conv = max_m * m2_conv * 2,
+        d_mamba_y_f32 = max_m * m2_inner * 4, d_mamba_out = max_m * m2_inner * 2,
+        d_router_ids = pairs * 4,
         d_router_wts = pairs * 4, d_router_keff = need_hybrid * max_m * 4,
         d_hot_slots = need_hybrid * tk.max(16) * 4, d_hot_wts = need_hybrid * tk.max(16) * 4,
         d_hot_cnt = need_hybrid * 16, d_moe_mid = (pairs * moe_i).max(max_m * inter) * 2,

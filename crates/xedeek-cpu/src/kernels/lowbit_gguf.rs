@@ -12,13 +12,17 @@ use xedeek_core::quant::w4a16_g32_asym::W4A16G32AsymSpec;
 use xedeek_sys::{InferenceActiveGuard, SpinPool, SyncMutPtr};
 
 use crate::error::CpuMoeError;
-use crate::kernel_skeleton::TileDotKernel;
+use crate::kernel_skeleton::{eval_tiled_moe, Fp4Activation, Fp4ExpertSlice, TileDotKernel};
+use crate::mxfp4_relu2::Mxfp4TileKernel;
+use crate::nvfp4_avx512::Nvfp4TileKernel;
 use crate::scratch::{
     check_fp4_io_f16, check_route_weights_len, collect_fp4_active_groups, ensure_zeroed,
     run_and_reduce_fp4_tls, ScratchBuffers,
 };
-use crate::simd_util::{convert_f32_to_f16, swiglu_softcap_f16_scalar};
-use crate::types::{CpuIsa, LowBitExpertGroup, LowBitExpertView, MoeWeightFormat};
+use crate::simd_util::{clamped_relu2_scalar, convert_f32_to_f16, swiglu_softcap_f16_scalar};
+use crate::types::{
+    CpuIsa, LowBitExpertGroup, LowBitExpertView, MoeWeightFormat, Relu2ExpertGroup, Relu2ExpertView,
+};
 
 #[inline]
 fn dot_kblk256_via_decoder(
@@ -366,7 +370,37 @@ fn eval_lowbit_tile(
         MoeWeightFormat::W4A16G32Asym | MoeWeightFormat::W3A16G64 => {
             eval_w4g32_or_w3_tile_scalar(fmt, x_f32, offs, qw_t, sc_t, k, out);
         }
+        MoeWeightFormat::Mxfp4G32 => {
+            eval_fp4_tile_scalar::<Mxfp4TileKernel>(x_f32, offs, qw_t, sc_t, k, out);
+        }
+        MoeWeightFormat::Nvfp4G16 => {
+            eval_fp4_tile_scalar::<Nvfp4TileKernel>(x_f32, offs, qw_t, sc_t, k, out);
+        }
         other => unreachable!("unsupported low-bit CPU cold format {other:?}"),
+    }
+}
+
+#[inline]
+fn eval_fp4_tile_scalar<K: TileDotKernel>(
+    x_f32: &[f32],
+    offs: &[usize],
+    qw_tile: &[u32],
+    sc_tile: &[u8],
+    k: usize,
+    out: &mut [[f32; 16]],
+) {
+    let nkb = k / K::K_BLK;
+    for (j, &off) in offs.iter().enumerate() {
+        let mut acc = [0.0f32; 16];
+        for kb in 0..nkb {
+            K::dot_kblk_scalar(
+                &x_f32[off + kb * K::K_BLK..off + (kb + 1) * K::K_BLK],
+                &qw_tile[kb * K::U32_PER_KBLK..(kb + 1) * K::U32_PER_KBLK],
+                &sc_tile[kb * K::SC_BYTES_PER_KBLK..(kb + 1) * K::SC_BYTES_PER_KBLK],
+                &mut acc,
+            );
+        }
+        out[j] = acc;
     }
 }
 
@@ -548,6 +582,244 @@ pub(crate) fn eval_lowbit_moe_single(
         x_f16,
         (1, hidden, inter),
         (gate_cap, up_cap),
+        &groups,
+        y_out_f16,
+    )
+}
+
+/// Evaluates grouped multi-token non-gated squared-ReLU (`nemotron_h` / `NemoChonk`) experts on CPU
+/// across uniform (`W4A16G32Asym`, `Mxfp4G32`, `Nvfp4G16`) and mixed `(Mxfp4G32, W4A16G32Asym)` pairs.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "zero-allocation uniform/mixed squared-ReLU CPU cold-MoE orchestrator"
+)]
+pub(crate) fn eval_relu2_moe_core(
+    pool: &mut SpinPool,
+    sc: &mut ScratchBuffers,
+    isa: CpuIsa,
+    (up_fmt, dn_fmt): (MoeWeightFormat, MoeWeightFormat),
+    x_f16: &[u16],
+    (num_tokens, hidden, inter): (usize, usize, usize),
+    clamp_scale: f32,
+    groups: &[Relu2ExpertGroup<'_>],
+    y_out_f16: &mut [u16],
+) -> Result<(), CpuMoeError> {
+    if !clamp_scale.is_finite() || clamp_scale < 0.0 {
+        return Err(CpuMoeError::InvalidArgument(
+            "clamp_scale must be finite and >= 0",
+        ));
+    }
+    up_fmt.validate_shape(inter, hidden)?;
+    dn_fmt.validate_shape(hidden, inter)?;
+    let tot = check_fp4_io_f16(x_f16, y_out_f16, num_tokens, hidden)?;
+    let total_slots = collect_fp4_active_groups(sc, groups, num_tokens, |g| {
+        (
+            g.token_indices,
+            g.route_weights,
+            g.expert.validate(up_fmt, dn_fmt, hidden, inter),
+        )
+    })?;
+    if total_slots == 0 {
+        y_out_f16[..tot].fill(0);
+        return Ok(());
+    }
+    if up_fmt == MoeWeightFormat::Nvfp4G16 && dn_fmt == MoeWeightFormat::Nvfp4G16 {
+        return eval_tiled_moe::<Nvfp4TileKernel>(
+            pool,
+            sc,
+            isa,
+            x_f16,
+            (num_tokens, hidden, inter),
+            Fp4Activation::ClampedRelu2 { clamp_scale },
+            total_slots,
+            |idx| {
+                let g = &groups[idx];
+                Fp4ExpertSlice {
+                    p1_qw: g.expert.up_qw,
+                    p1_sc: g.expert.up_sc,
+                    p1_s2: g.expert.up_s2,
+                    p1_up_s2: g.expert.up_s2,
+                    p2_qw: g.expert.down_qw,
+                    p2_sc: g.expert.down_sc,
+                    p2_s2: g.expert.down_s2,
+                    token_indices: g.token_indices,
+                    route_weights: g.route_weights,
+                }
+            },
+            y_out_f16,
+        );
+    }
+    if up_fmt == MoeWeightFormat::Mxfp4G32 && dn_fmt == MoeWeightFormat::Mxfp4G32 {
+        return eval_tiled_moe::<Mxfp4TileKernel>(
+            pool,
+            sc,
+            isa,
+            x_f16,
+            (num_tokens, hidden, inter),
+            Fp4Activation::ClampedRelu2 { clamp_scale },
+            total_slots,
+            |idx| {
+                let g = &groups[idx];
+                Fp4ExpertSlice {
+                    p1_qw: g.expert.up_qw,
+                    p1_sc: g.expert.up_sc,
+                    p1_s2: 1.0,
+                    p1_up_s2: 1.0,
+                    p2_qw: g.expert.down_qw,
+                    p2_sc: g.expert.down_sc,
+                    p2_s2: 1.0,
+                    token_indices: g.token_indices,
+                    route_weights: g.route_weights,
+                }
+            },
+            y_out_f16,
+        );
+    }
+    let (_guard, isa, nt) = (
+        InferenceActiveGuard::acquire(),
+        isa.clamp_to_supported(),
+        pool.num_threads(),
+    );
+    let (p1_tiles, p2_tiles) = (inter / 16, hidden / 16);
+    run_and_reduce_fp4_tls(
+        sc,
+        nt,
+        total_slots,
+        inter,
+        tot,
+        |sc, mid_elems| {
+            ensure_zeroed(&mut sc.x_f32, tot);
+            for (dst, &bits) in sc.x_f32[..tot].iter_mut().zip(&x_f16[..tot]) {
+                *dst = f16_bits_to_f32(bits);
+            }
+            ensure_zeroed(&mut sc.mid_f32, mid_elems);
+            let x_f32: &[f32] = &sc.x_f32[..tot];
+            let mid_p = SyncMutPtr::new(sc.mid_f32.as_mut_ptr());
+            let tls_y = SyncMutPtr::new(sc.tls_y_tile.as_mut_ptr());
+            let (active, slots) = (&sc.active_groups, &sc.group_slot_off);
+
+            let p1_tasks = active.len() * p1_tiles;
+            pool.run(|tid, n_t| {
+                for task in (p1_tasks * tid) / n_t..(p1_tasks * (tid + 1)) / n_t {
+                    let (ag, tile) = (task / p1_tiles, task % p1_tiles);
+                    let (g, sb, mut i) = (groups[active[ag]], slots[ag], 0usize);
+                    while i < g.token_indices.len() {
+                        let cnt = (g.token_indices.len() - i).min(4);
+                        let offs: [usize; 4] = std::array::from_fn(|j| {
+                            if j < cnt {
+                                g.token_indices[i + j] * hidden
+                            } else {
+                                0
+                            }
+                        });
+                        let mut r0 = [[0.0f32; 16]; 4];
+                        eval_lowbit_tile(
+                            up_fmt,
+                            isa,
+                            x_f32,
+                            &offs[..cnt],
+                            (g.expert.up_qw, g.expert.up_sc),
+                            (tile, hidden),
+                            &mut r0[..cnt],
+                        );
+                        for (j, row) in r0.iter().enumerate().take(cnt) {
+                            let v: [f32; 16] = std::array::from_fn(|l| {
+                                clamped_relu2_scalar(row[l] * g.expert.up_s2, clamp_scale)
+                            });
+                            // SAFETY: `(sb + i + j, tile)` owns a disjoint 16-float slice.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    v.as_ptr(),
+                                    mid_p.ptr().add((sb + i + j) * inter + tile * 16),
+                                    16,
+                                );
+                            }
+                        }
+                        i += cnt;
+                    }
+                }
+            });
+
+            let mid_f32: &[f32] = &sc.mid_f32[..mid_elems];
+            let p2_tasks = active.len() * p2_tiles;
+            pool.run(|tid, n_t| {
+                for task in (p2_tasks * tid) / n_t..(p2_tasks * (tid + 1)) / n_t {
+                    let (ag, tile) = (task / p2_tiles, task % p2_tiles);
+                    let (g, sb, mut i) = (groups[active[ag]], slots[ag], 0usize);
+                    while i < g.token_indices.len() {
+                        let cnt = (g.token_indices.len() - i).min(4);
+                        let offs: [usize; 4] = std::array::from_fn(|j| (sb + i + j) * inter);
+                        let mut rows = [[0.0f32; 16]; 4];
+                        eval_lowbit_tile(
+                            dn_fmt,
+                            isa,
+                            mid_f32,
+                            &offs[..cnt],
+                            (g.expert.down_qw, g.expert.down_sc),
+                            (tile, inter),
+                            &mut rows[..cnt],
+                        );
+                        let wts: [f32; 4] = std::array::from_fn(|j| {
+                            if j < cnt {
+                                g.route_weights[i + j] * g.expert.down_s2
+                            } else {
+                                0.0
+                            }
+                        });
+                        // SAFETY: `tid` exclusively owns `tls_y[tid * tot..+tot]`.
+                        unsafe {
+                            super::kernel_skeleton::accum_tls_tile_rows(
+                                tls_y,
+                                (tid, tot, hidden, tile),
+                                &g.token_indices[i..i + cnt],
+                                &wts[..cnt],
+                                &rows[..cnt],
+                            );
+                        }
+                        i += cnt;
+                    }
+                }
+            });
+        },
+        |acc| convert_f32_to_f16(acc, &mut y_out_f16[..tot]),
+    )
+}
+
+/// Evaluates `M=1` non-gated squared-ReLU cold experts on CPU.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal M=1 squared-ReLU CPU cold-MoE helper"
+)]
+pub(crate) fn eval_relu2_moe_single(
+    pool: &mut SpinPool,
+    sc: &mut ScratchBuffers,
+    isa: CpuIsa,
+    fmts: (MoeWeightFormat, MoeWeightFormat),
+    x_f16: &[u16],
+    (experts, route_weights): (&[Relu2ExpertView<'_>], &[f32]),
+    (hidden, inter, clamp_scale): (usize, usize, f32),
+    y_out_f16: &mut [u16],
+) -> Result<(), CpuMoeError> {
+    check_route_weights_len(route_weights.len(), experts.len())?;
+    let tok0 = [0usize];
+    let groups: Vec<Relu2ExpertGroup<'_>> = experts
+        .iter()
+        .enumerate()
+        .map(|(i, &expert)| Relu2ExpertGroup {
+            expert,
+            token_indices: &tok0,
+            route_weights: &route_weights[i..=i],
+        })
+        .collect();
+    eval_relu2_moe_core(
+        pool,
+        sc,
+        isa,
+        fmts,
+        x_f16,
+        (1, hidden, inter),
+        clamp_scale,
         &groups,
         y_out_f16,
     )

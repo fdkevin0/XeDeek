@@ -121,6 +121,7 @@ pub(crate) fn compute_compiled_op_bytes(
     for (l, lw) in layers.iter().enumerate() {
         b[C::NormResidual as usize] += db(&[nw(l * 2), nw(l * 2 + 1)]) + 8 * h;
         match lw.token_mixer {
+            TokenMixerWeights::None => {}
             TokenMixerWeights::Gqa(ref gw) => {
                 let sp = match gw.window {
                     CompiledAttnWindow::Full => pos + 1,
@@ -153,6 +154,12 @@ pub(crate) fn compute_compiled_op_bytes(
                 b[C::GdnAbConv as usize] += db(&[g.a_w, g.b_w, g.conv_w]);
                 b[C::GdnRecurrent as usize] += db(&[g.a_log, g.dt_bias, g.norm_w]);
                 b[C::GdnOut as usize] += g.out.vram_bytes();
+            }
+            TokenMixerWeights::Mamba2(ref m) => {
+                b[C::GdnQkvZ as usize] += m.in_proj.vram_bytes();
+                b[C::GdnAbConv as usize] += db(&[m.conv_w, m.conv_bias]);
+                b[C::GdnRecurrent as usize] += db(&[m.a_neg, m.dt_bias, m.d_skip, m.norm_w]);
+                b[C::GdnOut as usize] += m.out_proj.vram_bytes();
             }
             TokenMixerWeights::Gdp(ref g) => {
                 b[C::GdpRecurrent as usize] += lv(&[g.wqkv, g.w_dbg, g.wo])
@@ -246,7 +253,7 @@ impl CompiledEngine {
             CompiledKvStore::Paged(kv) => Some((kv.bytes_per_page() / KV_PAGE_TOKENS) as u64),
             CompiledKvStore::Arena { .. } | CompiledKvStore::Tiered(_) => None,
         };
-        let gdn_bytes = self.planes.gdn.and_then(|[c, r]| {
+        let gdn_bytes = self.planes.gdn.or(self.planes.mamba2).and_then(|[c, r]| {
             Some((
                 self.state_arena.slot_reserved_bytes(c)? as u64,
                 self.state_arena.slot_reserved_bytes(r)? as u64,

@@ -48,9 +48,11 @@ pub(crate) fn dispatch_resident_compiled_moe<S: ComputeSink + ?Sized>(
             alpha: GPT_OSS_SWIGLU_ALPHA,
             limit: moe.swiglu_limit,
         },
+        CompiledMoeAct::Relu2 => MoeActivation::ClampedRelu2 { clamp_scale: 0.0 },
     };
     let dn_split_k = i32::from(
         mw.quants.0 != ExpertQuant::Mxfp4G32
+            && !matches!(act, CompiledMoeAct::Relu2)
             && ((moe.moe_intermediate_size as usize) / 128).is_multiple_of(4),
     ) * 4;
     let mcfg = MoeExecConfig {
@@ -166,6 +168,40 @@ pub(crate) fn dispatch_moe<S: ComputeSink + ?Sized>(
     backend.exec_routed_moe(ctx, &step, &mw, act)
 }
 
+fn dispatch_relu2_accum<S: ComputeSink + ?Sized>(
+    ctx: &mut CompiledDispatchCtx<'_>,
+    sink: &mut S,
+    (w1, w2): (
+        crate::linear_dispatch::LinearWeight,
+        crate::linear_dispatch::LinearWeight,
+    ),
+    inter: usize,
+    clamp_scale: f32,
+    (src, acc): (WsSlot, WsSlot),
+) -> Result<(), EngineError> {
+    let (m, ws) = (ctx.batch.m(), *ctx.ws);
+    let (x_in, d_acc) = (ws_slot(&ws, src), ws_slot(&ws, acc));
+    ctx_linear(ctx, sink, &w1, (x_in, ws.d_moe_mid))?;
+    sink.append_barrier()?;
+    NemoChonkKernels::new(ctx.catalog).clamped_relu2_inplace(
+        sink,
+        ws.d_moe_mid.addr(),
+        (m * inter) as i32,
+        clamp_scale,
+        None,
+        &[],
+    )?;
+    sink.append_barrier()?;
+    Ok(w2.linear_f16_residual(
+        ctx.catalog,
+        sink,
+        ctx.weight_arena,
+        ctx.ws_arena,
+        (ws.d_moe_mid, d_acc, Some(d_acc)),
+        m as i32,
+    )?)
+}
+
 pub(crate) fn dispatch_shared_expert<S: ComputeSink + ?Sized>(
     ctx: &mut CompiledDispatchCtx<'_>,
     sink: &mut S,
@@ -175,6 +211,16 @@ pub(crate) fn dispatch_shared_expert<S: ComputeSink + ?Sized>(
         return Ok(());
     };
     sink.set_profile_tag(OP_TAG_SHARED_EXPERT);
+    if sh.gate.w.addr() == 0 {
+        return dispatch_relu2_accum(
+            ctx,
+            sink,
+            (sh.up, sh.down),
+            ctx.cfg.moe.shared_inter as usize,
+            0.0,
+            (src, acc),
+        );
+    }
     dispatch_separate_mlp_accum(ctx, sink, &sh, (src, acc))
 }
 
@@ -215,9 +261,14 @@ pub(crate) fn dispatch_dense_mlp<S: ComputeSink + ?Sized>(
             )
         }
         DenseMlpWeights::Separate(mlp) => dispatch_separate_mlp_accum(ctx, sink, &mlp, (src, acc)),
-        DenseMlpWeights::Relu2 { .. } => Err(EngineError::Runtime(
-            "Relu2 requires DenseRelu2Mlp op".into(),
-        )),
+        DenseMlpWeights::Relu2 { w1, w2 } => dispatch_relu2_accum(
+            ctx,
+            sink,
+            (w1, w2),
+            ctx.cfg.intermediate_size as usize,
+            0.0,
+            (src, acc),
+        ),
     }
 }
 

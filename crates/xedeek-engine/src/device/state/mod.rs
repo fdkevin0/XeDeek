@@ -1067,6 +1067,25 @@ fn gqa_state_kind(
     }
 }
 
+fn push_recurrent_descriptor(
+    layout: &mut StateLayout,
+    visit_idx: usize,
+    prefix: &str,
+    byte_len: usize,
+    rollback: RollbackKind,
+) {
+    layout.push(
+        format!("{prefix}.v{visit_idx}"),
+        StateKind::RecurrentFixed {
+            byte_len,
+            ring: None,
+            rollback,
+        },
+        true,
+        Some(visit_idx),
+    );
+}
+
 fn push_mixer_descriptors(
     layout: &mut StateLayout,
     visit_idx: usize,
@@ -1089,7 +1108,8 @@ fn push_mixer_descriptors(
         TokenMixerSpec::Gqa {
             kv_source_layer: Some(_),
             ..
-        } => {}
+        }
+        | TokenMixerSpec::None => {}
         TokenMixerSpec::Mla {
             kv_lora_rank,
             qk_rope_head_dim,
@@ -1118,20 +1138,12 @@ fn push_mixer_descriptors(
             let conv_ch = (2 * (n_k_heads as usize) + (n_v_heads as usize)) * (head_dim as usize);
             let conv_bytes = conv_ch * (conv_k as usize).saturating_sub(1) * 2;
             let rec_bytes = (n_v_heads as usize) * (head_dim as usize) * (head_dim as usize) * 4;
-            layout.push(
-                format!("gdn.v{visit_idx}"),
-                StateKind::RecurrentFixed {
-                    byte_len: conv_bytes + rec_bytes,
-                    ring: None,
-                    rollback: if is_dhc {
-                        RollbackKind::PingPong
-                    } else {
-                        RollbackKind::SnapshotReplay
-                    },
-                },
-                true,
-                Some(visit_idx),
-            );
+            let rb = if is_dhc {
+                RollbackKind::PingPong
+            } else {
+                RollbackKind::SnapshotReplay
+            };
+            push_recurrent_descriptor(layout, visit_idx, "gdn", conv_bytes + rec_bytes, rb);
         }
         TokenMixerSpec::Gdp {
             n_heads,
@@ -1142,15 +1154,32 @@ fn push_mixer_descriptors(
             let conv_ch = (n_heads as usize) * (2 * (qk_head_dim as usize) + (v_head_dim as usize));
             let conv_bytes = (conv_k as usize) * conv_ch * 2;
             let rec_bytes = (n_heads as usize) * (qk_head_dim as usize) * (v_head_dim as usize) * 4;
-            layout.push(
-                format!("gdp.v{visit_idx}"),
-                StateKind::RecurrentFixed {
-                    byte_len: conv_bytes + rec_bytes,
-                    ring: None,
-                    rollback: RollbackKind::PreStepSnapshots,
-                },
-                true,
-                Some(visit_idx),
+            push_recurrent_descriptor(
+                layout,
+                visit_idx,
+                "gdp",
+                conv_bytes + rec_bytes,
+                RollbackKind::PreStepSnapshots,
+            );
+        }
+        TokenMixerSpec::Mamba2 {
+            n_heads,
+            head_dim,
+            ssm_state_size,
+            n_groups,
+            conv_k,
+            ..
+        } => {
+            let d_inner = (n_heads as usize) * (head_dim as usize);
+            let conv_dim = d_inner + 2 * (n_groups as usize) * (ssm_state_size as usize);
+            let conv_bytes = (conv_k as usize) * conv_dim * 2;
+            let ssm_bytes = d_inner * (ssm_state_size as usize) * 4;
+            push_recurrent_descriptor(
+                layout,
+                visit_idx,
+                "mamba2",
+                conv_bytes + ssm_bytes,
+                RollbackKind::SnapshotReplay,
             );
         }
     }

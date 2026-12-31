@@ -8,6 +8,7 @@ pub(crate) mod dsa;
 pub(crate) mod ffn;
 pub(crate) mod gdn;
 mod gdp;
+pub(crate) mod mamba2;
 mod mla;
 pub(crate) mod mtp_verify;
 pub(crate) mod ple;
@@ -42,6 +43,34 @@ use ffn::dispatch_resident_split_mxfp4;
 #[cfg(test)]
 pub(crate) use gdn::encode_gdn_replay_layer_ptrs;
 pub(crate) use gdn::{dispatch_snapshot_gdn_slot0, GdnSpecRollback};
+
+/// Normalizes an [`super::ExecBatch`] into `(slots, positions, per_slot_m)` for recurrent mixers
+/// (GDN and Mamba-2) and rejects batches exceeding `MAX_COMPILED_BATCH_SIZE`.
+pub(crate) fn resolve_recurrent_batch<'a>(
+    batch: super::ExecBatch<'a>,
+    single_slot: &'a mut [usize; 1],
+    single_pos: &'a mut [usize; 1],
+    label: &str,
+) -> Result<(&'a [usize], &'a [usize], i32), EngineError> {
+    let (slots, ps, step_m) = match batch {
+        super::ExecBatch::Single {
+            slot, m, pos_start, ..
+        } => {
+            single_slot[0] = slot;
+            single_pos[0] = pos_start;
+            (&single_slot[..], &single_pos[..], m as i32)
+        }
+        super::ExecBatch::Multi { slots, positions } => (slots, positions, 1),
+    };
+    if slots.len() > super::MAX_COMPILED_BATCH_SIZE {
+        return Err(EngineError::Runtime(format!(
+            "{label} batch {} > {}",
+            slots.len(),
+            super::MAX_COMPILED_BATCH_SIZE
+        )));
+    }
+    Ok((slots, ps, step_m))
+}
 
 pub(crate) type MockMoeHook<'a, S> =
     &'a dyn Fn(&CompiledDispatchCtx<'_>, &mut S, &RoutedStep<'_>) -> Result<(), EngineError>;
@@ -637,6 +666,12 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
             src,
             acc,
         } => gdn::dispatch_gdn_recurrent(ctx, sink, (layer, gdn_idx, src, acc)),
+        FusedOp::Mamba2Recurrent {
+            layer,
+            mamba_idx,
+            src,
+            acc,
+        } => mamba2::dispatch_mamba2_recurrent(ctx, sink, (layer, mamba_idx, src, acc)),
         FusedOp::MlaAttention {
             layer,
             visit,
