@@ -196,6 +196,7 @@ impl SpeculativeDecoder {
 struct MtpRoundState {
     ctrl_bypass: bool,
     is_probe: bool,
+    keep_mtp_kv: bool,
     round_probs: [f32; MTP_MAX_DRAFT_K],
     d1_ms: f64,
     d_self_ms: f64,
@@ -262,7 +263,9 @@ impl EmbeddedMtpBackend<'_> {
             SingleTokenDecodeOpts::decode(want_logits),
         )?;
         let next = pick(argmax, logits);
-        self.mtp.reset_context(true);
+        if !self.round.keep_mtp_kv {
+            self.mtp.reset_context(true);
+        }
         self.mtp.save_last_target_hc(self.model, 0)?;
         self.pend_len = 0;
         self.mtp.observe_target_tokens(&[next]);
@@ -296,6 +299,14 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
             _ => 0,
         };
         if avail_k == 0 || (self.pend_len == 0 && !self.mtp.has_pending_hc()) {
+            return Ok(None);
+        }
+        if self.dynamic && !self.mtp_ctrl.has_baseline_itl() {
+            // Measure one pure M=1 target step to calibrate live baseline ITL while keeping MTP KV aligned.
+            if self.pend_len == 0 && self.mtp.has_pending_hc() && self.mtp.remaining_ctx() >= 1 {
+                self.mtp.feed_pending_hc(self.model, ctx.cur_tok)?;
+                self.round.keep_mtp_kv = true;
+            }
             return Ok(None);
         }
         let (budget_k, is_probe) = self.mtp_ctrl.plan_max_k(avail_k);
@@ -351,7 +362,7 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
                     )?
                 }
             };
-            let decision = if self.dynamic {
+            let decision = if self.dynamic && !is_probe {
                 self.mtp_ctrl.evaluate_step(&mut session, prob, budget_k)
             } else {
                 DraftStepDecision::Continue

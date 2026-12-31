@@ -110,11 +110,11 @@ fn clamp_prob(p: f64) -> f64 {
     }
 }
 
-fn default_mtp_gate_config(max_k: usize, baseline_itl_ms: f64) -> SpecRuntimeGateConfig {
+fn default_mtp_gate_config(max_k: usize, baseline_itl_ms: Option<f64>) -> SpecRuntimeGateConfig {
     SpecRuntimeGateConfig {
         max_k,
         min_k: 1,
-        baseline_itl_ms: Some(baseline_itl_ms),
+        baseline_itl_ms,
         ..SpecRuntimeGateConfig::default()
     }
 }
@@ -140,7 +140,9 @@ impl MtpAdaptiveKController {
         Self {
             mode,
             max_k: clamped_k,
-            gate: SpecRuntimeGate::new(default_mtp_gate_config(clamped_k, DEFAULT_V0_MS)),
+            // Do not seed SpecRuntimeGate with DEFAULT_V0_MS: wait for real M=1 calibration or
+            // explicit `with_initial_timings` so slower models never mis-trip on a 7.65 ms prior.
+            gate: SpecRuntimeGate::new(default_mtp_gate_config(clamped_k, None)),
             v0: EmaTiming::new(DEFAULT_V0_MS),
             v1: EmaTiming::new(DEFAULT_V1_MS),
             v_slope: EmaTiming::new(DEFAULT_V_SLOPE_MS),
@@ -150,8 +152,8 @@ impl MtpAdaptiveKController {
         }
     }
 
-    /// Overrides initial hardware timing priors and seeds [`SpecRuntimeGate`]'s baseline ITL prior
-    /// before live EMA calibration converges.
+    /// Overrides initial hardware timing priors and seeds [`SpecRuntimeGate`]'s baseline ITL and
+    /// per-`K` round timing priors before live EMA calibration converges.
     #[must_use]
     pub fn with_initial_timings(
         mut self,
@@ -166,7 +168,13 @@ impl MtpAdaptiveKController {
         self.v_slope.hat = v_slope_ms;
         self.d1.hat = d1_ms;
         self.d_self.hat = d_self_ms;
-        self.gate = SpecRuntimeGate::new(default_mtp_gate_config(self.max_k, v0_ms));
+        let mut gate = SpecRuntimeGate::new(default_mtp_gate_config(self.max_k, Some(v0_ms)));
+        for k in 1..=self.max_k {
+            let v_k = v1_ms + ((k - 1) as f64) * v_slope_ms;
+            let d_k = d1_ms + ((k - 1) as f64) * d_self_ms;
+            gate.seed_round_timing_ms(k, v_k + d_k);
+        }
+        self.gate = gate;
         self
     }
 
@@ -184,6 +192,26 @@ impl MtpAdaptiveKController {
         !matches!(self.mode, AdaptiveKMode::Off)
     }
 
+    /// Returns `true` once a live `M=1` or explicitly seeded baseline ITL exists in the gate.
+    #[must_use]
+    pub const fn has_baseline_itl(&self) -> bool {
+        self.gate.has_baseline_itl()
+    }
+
+    /// Current pure-decode baseline ITL estimate in ms/tok from [`SpecRuntimeGate`].
+    #[cfg(test)]
+    #[must_use]
+    pub const fn baseline_itl_ms(&self) -> Option<f64> {
+        self.gate.baseline_itl_ms()
+    }
+
+    /// Dynamic minimum viable draft length from [`SpecRuntimeGate`] (`None` if no `k` can win).
+    #[cfg(test)]
+    #[must_use]
+    pub fn k_min_viable(&self) -> Option<usize> {
+        self.gate.k_min_viable()
+    }
+
     /// Current operating state of the embedded [`SpecRuntimeGate`].
     #[cfg(test)]
     #[must_use]
@@ -191,13 +219,9 @@ impl MtpAdaptiveKController {
         self.gate.state()
     }
 
-    /// Resets prompt/language-dependent state while preserving hardware verify latency estimates
-    /// and [`SpecRuntimeGate`]'s live baseline ITL.
+    /// Resets prompt/language-dependent state while preserving learned hardware draft/verify
+    /// timing EMAs and [`SpecRuntimeGate`]'s baseline + per-`K` timing curves.
     pub fn reset_for_request(&mut self) {
-        (self.d1, self.d_self) = (
-            EmaTiming::new(DEFAULT_D1_MS),
-            EmaTiming::new(DEFAULT_D_SELF_MS),
-        );
         self.cal_scale = 1.0;
         self.gate.reset_for_request();
     }
@@ -289,8 +313,9 @@ impl MtpAdaptiveKController {
         if j > max_j {
             return DraftStepDecision::StopDrop;
         }
+        let floor_k = self.gate.k_min_viable().unwrap_or(1).min(max_j);
         let s_j = s.survival * self.calibrated_alpha(f64::from(p_j));
-        if j >= 2
+        if j > floor_k
             && s_j
                 <= (s.expected_emitted / (self.estimated_t_ms(j - 1) + self.d_self.hat))
                     * self.delta_v_ms(j)
@@ -299,8 +324,9 @@ impl MtpAdaptiveKController {
         }
         (s.accepted_k, s.survival, s.expected_emitted) = (j, s_j, s.expected_emitted + s_j);
         if j >= max_j
-            || s.survival * LOOKAHEAD_DISCOUNT
-                <= (s.expected_emitted / self.estimated_t_ms(j)) * self.delta_t_ms(j + 1)
+            || (j >= floor_k
+                && s.survival * LOOKAHEAD_DISCOUNT
+                    <= (s.expected_emitted / self.estimated_t_ms(j)) * self.delta_t_ms(j + 1))
         {
             DraftStepDecision::StopKeep
         } else {
@@ -514,5 +540,78 @@ mod tests {
         repeat_spec_rounds(&mut off, 15, (&[0.10, 0.10], 0, 0.90, 1.15, 1, 10.8, false));
         assert_eq!(off.gate_state(), SpecGateState::Active { max_k: 2 });
         assert_eq!(off.plan_max_k(3), (2, false));
+    }
+
+    #[test]
+    fn cold_start_does_not_mistrip_slower_model_on_hardcoded_prior() {
+        let mut c = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3);
+        assert!(!c.has_baseline_itl());
+        assert_eq!(c.baseline_itl_ms(), None);
+
+        // On a 10.6 ms model, 8.075 ms/tok (k=3, acc=1 -> 16.15ms / 2) is a 1.31x speedup,
+        // but a hardcoded 7.65 ms prior would compute 0.947x < 0.98 and falsely shrink/trip.
+        repeat_spec_rounds(
+            &mut c,
+            8,
+            (&[0.70, 0.60, 0.50], 1, 0.85, 1.30, 2, 14.0, false),
+        );
+        assert_eq!(c.gate_state(), SpecGateState::Active { max_k: 3 });
+        assert_eq!(c.plan_max_k(3), (3, false));
+
+        // Live M=1 step calibrates real baseline ITL (10.64 ms) and preserves healthy K=3.
+        c.observe_bypass_round(10.64, false);
+        assert!(c.has_baseline_itl());
+        assert!((c.baseline_itl_ms().unwrap() - 10.64).abs() < 1e-6);
+        repeat_spec_rounds(
+            &mut c,
+            4,
+            (&[0.70, 0.60, 0.50], 1, 0.85, 1.30, 2, 14.0, false),
+        );
+        assert_eq!(c.gate_state(), SpecGateState::Active { max_k: 3 });
+    }
+
+    #[test]
+    fn mtp_cliff_curve_anchors_floor_and_preserves_learned_timings() {
+        let mut c = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3).with_gate_config(
+            SpecRuntimeGateConfig {
+                max_k: 3,
+                min_k: 1,
+                baseline_itl_ms: None,
+                min_warmup_rounds: 2,
+                cooldown_steps: 2,
+                max_reprobe_failures: 2,
+                ..SpecRuntimeGateConfig::default()
+            },
+        );
+        c.observe_bypass_round(10.6, false);
+
+        // Learn cliff curve: t(3)=35.15, t(2)=32.50, t(1)=28.85 vs v(0)=10.6 -> k_min_viable=3.
+        repeat_spec_rounds(&mut c, 2, (&[0.6, 0.5, 0.4], 1, 0.85, 1.30, 2, 33.0, false));
+        c.observe_spec_round(&[0.6, 0.5], 1, 0.85, 0.65, 1, 31.0, false);
+        c.observe_spec_round(&[0.6], 1, 0.85, 0.0, 0, 28.0, false);
+        assert_eq!(c.k_min_viable(), Some(3));
+        assert!(matches!(c.gate_state(), SpecGateState::CircuitOpen { .. }));
+
+        // Cooldown reprobes directly at k=3 (not k=1).
+        repeat_bypass_rounds(&mut c, 2, 10.6, true);
+        assert_eq!(c.plan_max_k(3), (3, true));
+
+        // Fast-loop Bellman stopping never truncates below k_min_viable = 3.
+        let mut sess = MtpDraftSession::new();
+        assert_eq!(c.evaluate_step(&mut sess, 0.50, 3), Continue);
+        assert_eq!(c.evaluate_step(&mut sess, 0.25, 3), Continue);
+        assert_eq!(c.evaluate_step(&mut sess, 0.25, 3), StopKeep);
+        assert_eq!(sess.accepted_k, 3);
+
+        // Reset across requests keeps learned d1/d_self/v0/t(k) and skips k=1 death loop.
+        let d1_before = c.d1.hat;
+        let d_self_before = c.d_self.hat;
+        c.reset_for_request();
+        assert_eq!(c.k_min_viable(), Some(3));
+        assert!((c.d1.hat - d1_before).abs() < 1e-12);
+        assert!((c.d_self.hat - d_self_before).abs() < 1e-12);
+        assert_eq!(c.plan_max_k(3), (3, false));
+        repeat_spec_rounds(&mut c, 2, (&[0.6, 0.5, 0.4], 1, 0.85, 1.30, 2, 33.0, false));
+        assert!(matches!(c.gate_state(), SpecGateState::CircuitOpen { .. }));
     }
 }
