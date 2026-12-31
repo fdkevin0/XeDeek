@@ -188,6 +188,7 @@ impl TensorCatalog {
         };
         let embed_key = [
             format!("{dot}embed_tokens.weight"),
+            format!("{dot}embeddings.weight"),
             format!("{dot}embed.weight"),
             "model.embed_tokens.weight".to_owned(),
             "embed_tokens.weight".to_owned(),
@@ -212,6 +213,7 @@ impl TensorCatalog {
         });
         let final_norm_key = [
             format!("{dot}norm.weight"),
+            format!("{dot}norm_f.weight"),
             format!("{dot}final_layernorm.weight"),
             "model.norm.weight".to_owned(),
             "norm.weight".to_owned(),

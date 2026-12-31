@@ -13,8 +13,7 @@ use xedeek_core::quant::lowbit::{
     dequantize_unpack_lowbit,
 };
 use xedeek_core::quant::mxfp8::{
-    dequantize_unpack_fp8_e4m3, dequantize_unpack_mxfp8_g32, pack_fp8_e4m3_deinterleaved_q_gate,
-    pack_fp8_e4m3_from_raw, pack_mxfp8_g32_deinterleaved_q_gate, pack_mxfp8_g32_from_raw,
+    dequantize_unpack_fp8_e4m3, dequantize_unpack_mxfp8_g32, pack_mxfp8_g32_from_raw,
 };
 use xedeek_core::quant::nvfp4::{
     dequantize_unpack_nvfp4_g16, interleave_nvfp4_gate_up, Nvfp4G16Spec,
@@ -30,9 +29,10 @@ pub use crate::mone::{
 };
 use crate::mone::{resolve_mone_safetensors_expert_indices, MoneLayerMap};
 use crate::prequant::{
-    deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, load_fp8_per_channel_matrix,
-    load_nvfp4_matrix, load_prequant_matrix, loader_has_fp8_per_channel, loader_has_mxfp8,
-    loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PackedFp8Matrix, PackedMatrix,
+    deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, extract_pruned_fp8_lm_head_raw,
+    load_deinterleaved_fp8_q_gate_raw, load_fp8_per_channel_matrix, load_nvfp4_matrix,
+    load_prequant_matrix, loader_has_fp8_per_channel, loader_has_mxfp8, loader_has_nvfp4,
+    loader_has_prequant, MoeQuantMode, PackedFp8Kind, PackedFp8Matrix, PackedMatrix,
     PackedNvfp4Matrix,
 };
 use crate::quant_ext::{
@@ -188,6 +188,13 @@ impl PackedLinear {
             cols: m.cols,
             qw: m.qw,
             sc: m.sc,
+        }
+    }
+
+    pub(crate) fn from_fp8_kind(k: PackedFp8Kind) -> Self {
+        match k {
+            PackedFp8Kind::Mxfp8 { rows, cols, qw, sc } => Self::Mxfp8 { rows, cols, qw, sc },
+            PackedFp8Kind::Fp8E4M3 { rows, cols, qw, sc } => Self::Fp8E4M3 { rows, cols, qw, sc },
         }
     }
 
@@ -982,56 +989,18 @@ fn load_deinterleaved_fp8_q_gate(
     expected_hidden: Option<usize>,
     is_mxfp8: bool,
 ) -> Result<(PackedLinear, PackedLinear), HfError> {
-    let (w_sh, w_raw) = loader.load_u8(&format!("{prefix}.weight"))?;
-    let q_dim = n_heads * head_dim;
-    if w_sh.len() != 2 || w_sh[0] != 2 * q_dim || expected_hidden.is_some_and(|h| w_sh[1] != h) {
-        return Err(HfError::InvalidShape(format!(
-            "q_proj {prefix} shape {w_sh:?} expected [{}, {:?}]",
-            2 * q_dim,
-            expected_hidden
-        )));
-    }
-    let hidden = w_sh[1];
-    if is_mxfp8 {
-        let (_, s_raw) = loader.load_u8(&format!("{prefix}.weight_scale"))?;
-        let ((q_qw, q_sc), (g_qw, g_sc)) =
-            pack_mxfp8_g32_deinterleaved_q_gate(&w_raw, &s_raw, n_heads, head_dim, hidden)?;
-        Ok((
-            PackedLinear::Mxfp8 {
-                rows: q_dim,
-                cols: hidden,
-                qw: q_qw,
-                sc: q_sc,
-            },
-            PackedLinear::Mxfp8 {
-                rows: q_dim,
-                cols: hidden,
-                qw: g_qw,
-                sc: g_sc,
-            },
-        ))
-    } else {
-        let s_key = find_fp8_scale_key(loader, prefix).ok_or_else(|| {
-            HfError::MissingAsset(format!("FP8_E4M3 {prefix} missing weight_scale"))
-        })?;
-        let (_, scales) = loader.load_f32(&s_key)?;
-        let ((q_qw, q_sc), (g_qw, g_sc)) =
-            pack_fp8_e4m3_deinterleaved_q_gate(&w_raw, &scales, n_heads, head_dim, hidden)?;
-        Ok((
-            PackedLinear::Fp8E4M3 {
-                rows: q_dim,
-                cols: hidden,
-                qw: q_qw,
-                sc: q_sc,
-            },
-            PackedLinear::Fp8E4M3 {
-                rows: q_dim,
-                cols: hidden,
-                qw: g_qw,
-                sc: g_sc,
-            },
-        ))
-    }
+    let (q, g) = load_deinterleaved_fp8_q_gate_raw(
+        loader,
+        prefix,
+        n_heads,
+        head_dim,
+        expected_hidden,
+        is_mxfp8,
+    )?;
+    Ok((
+        PackedLinear::from_fp8_kind(q),
+        PackedLinear::from_fp8_kind(g),
+    ))
 }
 
 #[expect(
@@ -1753,66 +1722,8 @@ fn extract_pruned_fp8_lm_head(
     row_ids: &[u32],
     is_mxfp8: bool,
 ) -> Result<PackedLinear, HfError> {
-    let (_, _, info) = loader.tensor_info(w_key)?;
-    let (total_rows, cols) = (info.shape[0], info.shape[1]);
-    let mut gathered_w = vec![0u8; row_ids.len() * cols];
-    if is_mxfp8 {
-        let scale_cols = cols / 32;
-        let s_key = format!("{prefix}.weight_scale");
-        let mut gathered_s = vec![0u8; row_ids.len() * scale_cols];
-        gathered_w
-            .par_chunks_mut(cols)
-            .zip(gathered_s.par_chunks_mut(scale_cols))
-            .zip(row_ids.par_iter())
-            .try_for_each(|((dw, ds), &rid)| {
-                let r = rid as usize;
-                if r >= total_rows {
-                    return Err(HfError::InvalidInput(format!(
-                        "row_id {rid} out of bounds for {w_key} total_rows={total_rows}"
-                    )));
-                }
-                loader.read_tensor_range(w_key, (r * cols) as u64, dw)?;
-                loader.read_tensor_range(&s_key, (r * scale_cols) as u64, ds)
-            })?;
-        let (qw, sc) = pack_mxfp8_g32_from_raw(&gathered_w, &gathered_s, row_ids.len(), cols)?;
-        Ok(PackedLinear::Mxfp8 {
-            rows: row_ids.len(),
-            cols,
-            qw,
-            sc,
-        })
-    } else {
-        let s_key = find_fp8_scale_key(loader, prefix).ok_or_else(|| {
-            HfError::MissingAsset(format!("FP8_E4M3 {prefix} missing weight_scale"))
-        })?;
-        let (_, all_scales) = loader.load_f32(&s_key)?;
-        let mut gathered_s = vec![0.0f32; row_ids.len()];
-        gathered_w
-            .par_chunks_mut(cols)
-            .zip(gathered_s.par_iter_mut())
-            .zip(row_ids.par_iter())
-            .try_for_each(|((dw, ds), &rid)| {
-                let r = rid as usize;
-                if r >= total_rows {
-                    return Err(HfError::InvalidInput(format!(
-                        "row_id {rid} out of bounds for {w_key} total_rows={total_rows}"
-                    )));
-                }
-                *ds = if all_scales.len() == 1 {
-                    all_scales[0]
-                } else {
-                    all_scales[r]
-                };
-                loader.read_tensor_range(w_key, (r * cols) as u64, dw)
-            })?;
-        let (qw, sc) = pack_fp8_e4m3_from_raw(&gathered_w, &gathered_s, row_ids.len(), cols)?;
-        Ok(PackedLinear::Fp8E4M3 {
-            rows: row_ids.len(),
-            cols,
-            qw,
-            sc,
-        })
-    }
+    extract_pruned_fp8_lm_head_raw(loader, w_key, prefix, row_ids, is_mxfp8)
+        .map(PackedLinear::from_fp8_kind)
 }
 
 pub(crate) fn extract_pruned_lm_head_for_key<F>(

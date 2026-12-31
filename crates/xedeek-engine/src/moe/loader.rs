@@ -1052,3 +1052,133 @@ pub(crate) fn run_cold_work(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::cold::{
+        eval_cold_experts_m1, ColdMoeSpec, HostColdLayerSource, HostLayerColdExperts,
+        MoneLayerCold, PreparedColdPrefill,
+    };
+    use crate::causal_target::{ExpertByteLens, ExpertQuant};
+    use xedeek_core::quant::nvfp4::{interleave_nvfp4_gate_up, quantize_pack_nvfp4_g16};
+    use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+    use xedeek_cpu::{CpuIsa, CpuMoeEngine};
+    use xedeek_model_io::mone::MoneLayerMap;
+
+    fn make_mone_nvfp4_fixture(
+        h: usize,
+        i: usize,
+    ) -> (
+        HostLayerColdExperts,
+        [f32; 4],
+        [f32; 2],
+        ExpertByteLens,
+        ColdMoeSpec,
+    ) {
+        let gu_src: Vec<f32> = (0..(2 * i * h))
+            .map(|k| ((k % 15) as f32 - 7.0) * 0.02)
+            .collect();
+        let dn_src: Vec<f32> = (0..(h * i))
+            .map(|k| ((k % 11) as f32 - 5.0) * 0.02)
+            .collect();
+        let (g_qw, g_sc, g_s2) = quantize_pack_nvfp4_g16(&gu_src[..i * h], i, h).unwrap();
+        let (u_qw, u_sc, u_s2) = quantize_pack_nvfp4_g16(&gu_src[i * h..], i, h).unwrap();
+        let (gu_qw, gu_sc) = interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, i, h).unwrap();
+        let (dn_qw, dn_sc, d_s2) = quantize_pack_nvfp4_g16(&dn_src, h, i).unwrap();
+        let pad_u32 = |v: &[u32]| [vec![0u32; v.len()], v.to_vec()].concat();
+        let pad_u8 = |v: &[u8]| [vec![0u8; v.len()], v.to_vec()].concat();
+        let cold = HostLayerColdExperts::from_heap(
+            pad_u32(&gu_qw),
+            Vec::new(),
+            pad_u8(&gu_sc),
+            pad_u32(&dn_qw),
+            Vec::new(),
+            pad_u8(&dn_sc),
+        );
+        let lens = ExpertByteLens::compute(ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16, h, i);
+        let spec = ColdMoeSpec {
+            gu_quant: ExpertQuant::Nvfp4G16,
+            dn_quant: ExpertQuant::Nvfp4G16,
+            hidden: h,
+            inter: i,
+            activation: crate::moe::MoeActivation::SwiGlu {
+                gate_cap: 7.0,
+                up_cap: 7.0,
+            },
+        };
+        (cold, [1.0, 1.0, g_s2, u_s2], [1.0, d_s2], lens, spec)
+    }
+
+    #[test]
+    fn mone_cold_eval_mixes_retained_experts_novices_and_zero_novice_parity() {
+        let engine = CpuMoeEngine::with_isa(1, CpuIsa::Scalar);
+        let (h, i) = (64usize, 64usize);
+        let x: Vec<u16> = (0..(2 * h))
+            .map(|k| f32_to_f16_bits(((k % 9) as f32 - 4.0) * 0.1))
+            .collect();
+        let map = MoneLayerMap::from_retained(4, vec![1, 3]).unwrap();
+        let (cold, gu_gs, dn_gs, lens, spec) = make_mone_nvfp4_fixture(h, i);
+        let novices = [vec![0.5f32; h], vec![-0.25f32; h]].concat();
+        let mone = MoneLayerCold::new(&map, Some(novices), h).unwrap();
+        let src = HostColdLayerSource::new(&cold, lens, &gu_gs, &dn_gs).with_mone(Some(&mone));
+
+        let mut ref_e3 = vec![0u16; h];
+        eval_cold_experts_m1(&engine, &src, spec, &[3], &[0.6], &x[..h], &mut ref_e3).unwrap();
+        let mut y_m1 = vec![0u16; h];
+        eval_cold_experts_m1(
+            &engine,
+            &src,
+            spec,
+            &[3, 0],
+            &[0.6, 0.4],
+            &x[..h],
+            &mut y_m1,
+        )
+        .unwrap();
+        let m1_err = y_m1
+            .iter()
+            .zip(&ref_e3)
+            .map(|(&got, &base)| (f16_bits_to_f32(got) - (f16_bits_to_f32(base) + 0.2)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(m1_err <= 2e-3, "MoNE M=1 mix max_err={m1_err}");
+
+        let prep = PreparedColdPrefill::build(
+            &src,
+            spec,
+            [
+                (3usize, &[0usize][..], &[0.6f32][..]),
+                (0usize, &[0usize][..], &[0.4f32][..]),
+                (2usize, &[1usize][..], &[0.8f32][..]),
+            ],
+        )
+        .unwrap()
+        .expect("non-empty prepared prefill");
+        let mut y_pre = vec![0x7E00u16; 2 * h];
+        prep.eval(&engine, spec, 2, &x, &mut y_pre).unwrap();
+        assert_eq!(&y_pre[..h], &y_m1[..]);
+        let tok1_err = y_pre[h..]
+            .iter()
+            .map(|&got| (f16_bits_to_f32(got) - (-0.2)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tok1_err <= 1e-3,
+            "MoNE novice-only token max_err={tok1_err}"
+        );
+
+        let zero_mone = MoneLayerCold::new(&map, None, h).unwrap();
+        let zero_src =
+            HostColdLayerSource::new(&cold, lens, &gu_gs, &dn_gs).with_mone(Some(&zero_mone));
+        let mut y_zero = vec![0x7E00u16; h];
+        eval_cold_experts_m1(
+            &engine,
+            &zero_src,
+            spec,
+            &[0, 2],
+            &[0.5, 0.5],
+            &x[..h],
+            &mut y_zero,
+        )
+        .unwrap();
+        assert_eq!(y_zero, vec![0u16; h]);
+    }
+}

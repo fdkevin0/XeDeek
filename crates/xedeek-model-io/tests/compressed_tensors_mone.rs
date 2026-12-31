@@ -538,3 +538,336 @@ fn mone_original_indexed_does_not_misclassify_when_r_minus_1_retained_and_r_prun
     .unwrap();
     assert_eq!((gu.num_experts(), dn.num_experts()), (5, 5));
 }
+
+type OwnedTensor = (String, &'static str, Vec<usize>, Vec<u8>);
+
+fn push_nvfp4_modelopt(
+    owned: &mut Vec<OwnedTensor>,
+    pfx: &str,
+    rows: usize,
+    cols: usize,
+    seed: usize,
+    s2: f32,
+) {
+    let (qw, sc) = synth_nvfp4_raw(rows, cols, seed);
+    owned.push((format!("{pfx}.weight"), "U8", vec![rows, cols / 2], qw));
+    owned.push((
+        format!("{pfx}.weight_scale"),
+        "F8_E4M3",
+        vec![rows, cols / 16],
+        sc,
+    ));
+    owned.push((
+        format!("{pfx}.weight_scale_2"),
+        "F32",
+        vec![],
+        s2.to_le_bytes().to_vec(),
+    ));
+}
+
+fn nemotron_h_modelopt_config_json(
+    h: usize,
+    moe_i: usize,
+    sh_i: usize,
+    vocab: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "architectures": ["NemotronHForCausalLM"],
+        "model_type": "nemotron_h",
+        "hidden_size": h,
+        "intermediate_size": moe_i,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "vocab_size": vocab,
+        "layers_block_type": ["mamba", "moe", "attention"],
+        "mamba_num_heads": 16,
+        "mamba_head_dim": 16,
+        "ssm_state_size": 128,
+        "n_groups": 1,
+        "conv_kernel": 4,
+        "use_conv_bias": true,
+        "mlp_hidden_act": "relu2",
+        "n_routed_experts": 2,
+        "num_experts_per_tok": 1,
+        "moe_intermediate_size": moe_i,
+        "moe_shared_expert_intermediate_size": sh_i,
+        "n_shared_experts": 1,
+        "routed_scaling_factor": 2.5,
+        "norm_topk_prob": true,
+        "tie_word_embeddings": false,
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "backbone.layers.0.mixer.in_proj": {"quant_algo": "FP8"},
+                "backbone.layers.0.mixer.out_proj": {"quant_algo": "FP8"},
+                "backbone.layers.1.mixer.experts.0.up_proj": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+                "backbone.layers.1.mixer.experts.0.down_proj": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+                "backbone.layers.1.mixer.shared_experts.up_proj": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+                "backbone.layers.1.mixer.shared_experts.down_proj": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+                "lm_head": {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+            }
+        }
+    })
+}
+
+fn push_nemotron_h_mamba_layer0(
+    owned: &mut Vec<OwnedTensor>,
+    h: usize,
+    d_inner: usize,
+    in_dim: usize,
+    conv_dim: usize,
+) {
+    let bf16_ones = |n: usize| [0x80u8, 0x3Fu8].repeat(n);
+    let in_w: Vec<u8> = (0..(in_dim * h))
+        .map(|k| if k % 2 == 0 { 0x38 } else { 0x40 })
+        .collect();
+    let out_w: Vec<u8> = (0..(h * d_inner))
+        .map(|k| if k % 2 == 0 { 0x38 } else { 0xB8 })
+        .collect();
+    for (name, rows, cols, w, ws) in [
+        ("in_proj", in_dim, h, in_w, 0.125f32),
+        ("out_proj", h, d_inner, out_w, 0.25f32),
+    ] {
+        let p = format!("backbone.layers.0.mixer.{name}");
+        owned.push((format!("{p}.weight"), "F8_E4M3", vec![rows, cols], w));
+        owned.push((
+            format!("{p}.weight_scale"),
+            "F32",
+            vec![],
+            ws.to_le_bytes().to_vec(),
+        ));
+        owned.push((
+            format!("{p}.input_scale"),
+            "F32",
+            vec![1],
+            0.1f32.to_le_bytes().to_vec(),
+        ));
+    }
+    owned.push((
+        "backbone.layers.0.mixer.conv1d.weight".into(),
+        "BF16",
+        vec![conv_dim, 1, 4],
+        bf16_ones(conv_dim * 4),
+    ));
+    owned.push((
+        "backbone.layers.0.mixer.conv1d.bias".into(),
+        "BF16",
+        vec![conv_dim],
+        bf16_ones(conv_dim),
+    ));
+    owned.push((
+        "backbone.layers.0.mixer.dt_bias".into(),
+        "BF16",
+        vec![16],
+        bf16_ones(16),
+    ));
+    owned.push((
+        "backbone.layers.0.mixer.A_log".into(),
+        "F32",
+        vec![16],
+        vec![0u8; 64],
+    ));
+    owned.push((
+        "backbone.layers.0.mixer.D".into(),
+        "BF16",
+        vec![16],
+        bf16_ones(16),
+    ));
+    owned.push((
+        "backbone.layers.0.mixer.norm.weight".into(),
+        "BF16",
+        vec![d_inner],
+        bf16_ones(d_inner),
+    ));
+}
+
+fn push_nemotron_h_moe_layer1(owned: &mut Vec<OwnedTensor>, h: usize, moe_i: usize, sh_i: usize) {
+    owned.push((
+        "backbone.layers.1.mixer.gate.weight".into(),
+        "F32",
+        vec![2, h],
+        vec![0u8; 2 * h * 4],
+    ));
+    owned.push((
+        "backbone.layers.1.mixer.gate.e_score_correction_bias".into(),
+        "F32",
+        vec![2],
+        vec![0u8; 8],
+    ));
+    for e in 0..2 {
+        push_nvfp4_modelopt(
+            owned,
+            &format!("backbone.layers.1.mixer.experts.{e}.up_proj"),
+            moe_i,
+            h,
+            10 + e,
+            0.001 + e as f32 * 0.0005,
+        );
+        push_nvfp4_modelopt(
+            owned,
+            &format!("backbone.layers.1.mixer.experts.{e}.down_proj"),
+            h,
+            moe_i,
+            20 + e,
+            0.002 + e as f32 * 0.0005,
+        );
+    }
+    push_nvfp4_modelopt(
+        owned,
+        "backbone.layers.1.mixer.shared_experts.up_proj",
+        sh_i,
+        h,
+        30,
+        0.003,
+    );
+    push_nvfp4_modelopt(
+        owned,
+        "backbone.layers.1.mixer.shared_experts.down_proj",
+        h,
+        sh_i,
+        31,
+        0.004,
+    );
+}
+
+fn write_nemotron_h_modelopt_mixed_fixture(dir: &std::path::Path) {
+    let (h, d_inner, in_dim, conv_dim, moe_i, sh_i, vocab) = (
+        256usize, 256usize, 784usize, 512usize, 192usize, 256usize, 64usize,
+    );
+    fs::write(
+        dir.join("config.json"),
+        nemotron_h_modelopt_config_json(h, moe_i, sh_i, vocab).to_string(),
+    )
+    .unwrap();
+
+    let mut owned: Vec<OwnedTensor> = Vec::new();
+    let bf16_ones = |n: usize| [0x80u8, 0x3Fu8].repeat(n);
+    owned.push((
+        "backbone.embeddings.weight".into(),
+        "BF16",
+        vec![vocab, h],
+        bf16_ones(vocab * h),
+    ));
+    owned.push((
+        "backbone.norm_f.weight".into(),
+        "BF16",
+        vec![h],
+        bf16_ones(h),
+    ));
+    push_nvfp4_modelopt(&mut owned, "lm_head", vocab, h, 3, 0.0025);
+    for l in 0..3 {
+        owned.push((
+            format!("backbone.layers.{l}.norm.weight"),
+            "BF16",
+            vec![h],
+            bf16_ones(h),
+        ));
+    }
+    push_nemotron_h_mamba_layer0(&mut owned, h, d_inner, in_dim, conv_dim);
+    push_nemotron_h_moe_layer1(&mut owned, h, moe_i, sh_i);
+    for (proj, rows, cols) in [
+        ("q_proj", 256, h),
+        ("k_proj", 128, h),
+        ("v_proj", 128, h),
+        ("o_proj", h, 256),
+    ] {
+        owned.push((
+            format!("backbone.layers.2.mixer.{proj}.weight"),
+            "BF16",
+            vec![rows, cols],
+            bf16_ones(rows * cols),
+        ));
+    }
+    for (k, v) in [
+        ("backbone.layers.2.mixer.k_proj.k_scale", 1.0f32),
+        ("backbone.layers.2.mixer.v_proj.v_scale", 1.0f32),
+    ] {
+        owned.push((k.into(), "F32", vec![1], v.to_le_bytes().to_vec()));
+    }
+    owned.push((
+        "mtp.layers.0.norm.weight".into(),
+        "BF16",
+        vec![h],
+        bf16_ones(h),
+    ));
+
+    let refs: Vec<(&str, &str, &[usize], &[u8])> = owned
+        .iter()
+        .map(|(k, dt, sh, b)| (k.as_str(), *dt, sh.as_slice(), b.as_slice()))
+        .collect();
+    fs::write(dir.join("model.safetensors"), build_safetensors(&refs)).unwrap();
+}
+
+#[test]
+fn nemotron_h_modelopt_mixed_precision_fp8_mamba_and_nvfp4_relu2_k192_loads_losslessly() {
+    let dir = tempfile::tempdir().unwrap();
+    write_nemotron_h_modelopt_mixed_fixture(dir.path());
+
+    let man = inspect_hf_dir(dir.path()).expect("inspect nemotron_h modelopt MIXED_PRECISION");
+    assert_eq!(man.family, xedeek_core::ModelFamily::NemotronH);
+    assert_eq!(man.layer_prefix, "backbone.layers.");
+    assert_eq!(man.lm_head_dtype, TensorDType::Nvfp4G16);
+    assert_eq!(
+        (man.gu_dtype, man.dn_dtype),
+        (TensorDType::Nvfp4G16, TensorDType::Nvfp4G16)
+    );
+    assert!((man.config.moe.routed_scaling_factor - 2.5).abs() < 1e-6);
+
+    let loader = SafetensorsLoader::open(dir.path()).unwrap();
+    assert_eq!(
+        probe_linear_dtype(&loader, "backbone.layers.0.mixer.in_proj", TensorDType::F16),
+        TensorDType::Fp8E4M3
+    );
+    assert_eq!(
+        probe_linear_dtype(
+            &loader,
+            "backbone.layers.0.mixer.out_proj",
+            TensorDType::F16
+        ),
+        TensorDType::Fp8E4M3
+    );
+    assert_eq!(
+        probe_linear_dtype(&loader, "backbone.layers.2.mixer.q_proj", TensorDType::F16),
+        TensorDType::F16
+    );
+    let in_p = load_linear(
+        &loader,
+        "backbone.layers.0.mixer.in_proj",
+        TensorDType::F16,
+        (128, 128),
+    )
+    .unwrap();
+    assert_eq!(in_p.dtype(), TensorDType::Fp8E4M3);
+    assert_eq!((in_p.rows(), in_p.cols()), (784, 256));
+    let sc: &[f32] = bytemuck::cast_slice(in_p.scale_bytes());
+    assert_eq!(sc.len(), 784);
+    assert!((sc[0] - 0.125).abs() < 1e-6 && (sc[783] - 0.125).abs() < 1e-6);
+
+    let src = xedeek_model_io::CheckpointSource::open(dir.path()).unwrap();
+    let (up_b, dn_b) = src
+        .load_relu2_moe_experts_layer(
+            &man.layer_prefix,
+            1,
+            2,
+            192,
+            256,
+            MoeQuantMode::W4a16G128,
+            (128, 128),
+        )
+        .unwrap();
+    assert_eq!(
+        (up_b.dtype(), dn_b.dtype()),
+        (TensorDType::Nvfp4G16, TensorDType::Nvfp4G16)
+    );
+    assert_eq!(up_b.global_scales().len(), 2);
+    assert_eq!(dn_b.global_scales().len(), 2);
+    assert!((up_b.global_scales()[0] - 0.001).abs() < 1e-6);
+    assert!((dn_b.global_scales()[1] - 0.0025).abs() < 1e-6);
+
+    let lm = load_linear(&loader, "lm_head", TensorDType::F16, (128, 128)).unwrap();
+    assert_eq!(lm.dtype(), TensorDType::Nvfp4G16);
+    assert!((lm.global_scale() - 0.0025).abs() < 1e-6);
+}
