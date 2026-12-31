@@ -283,7 +283,7 @@ fn add_synth_gguf_blocks(
     dn_q4_0: Vec<u8>,
     ssm_a_vals: &[f32; 4],
 ) -> GgufBuilder {
-    let (hidden, moe_inter, n_heads, d_inner, conv_dim, in_proj_dim) = (
+    let (h, mi, n_heads, d_inner, conv_dim, ind) = (
         SYNTH_HIDDEN as u64,
         SYNTH_MOE_INTER as u64,
         SYNTH_N_HEADS as u64,
@@ -291,89 +291,82 @@ fn add_synth_gguf_blocks(
         SYNTH_CONV_DIM as u64,
         SYNTH_IN_PROJ_DIM as u64,
     );
-    let norm_w = encode_f32_bytes(&vec![1.0; hidden as usize]);
+    let norm_w = encode_f32_bytes(&vec![1.0; h as usize]);
+    let sh_up = "blk.1.ffn_up_shexp.weight";
     let b = (0..4).fold(b, |acc, l| {
         acc.tensor(
             format!("blk.{l}.attn_norm.weight"),
-            vec![hidden],
+            vec![h],
             GgmlType::F32,
             norm_w.clone(),
         )
     });
-    b.zero_tensor("blk.0.ssm_in.weight", vec![hidden, in_proj_dim], GgmlType::F16)
-    .zero_tensor("blk.0.ssm_out.weight", vec![d_inner, hidden], GgmlType::F16)
-    .tensor(
-        "blk.0.ssm_conv1d.weight",
-        vec![4, conv_dim],
-        GgmlType::F32,
-        encode_f32_bytes(&vec![0.25; 4 * conv_dim as usize]),
-    )
-    .tensor(
-        "blk.0.ssm_conv1d.bias",
-        vec![conv_dim],
-        GgmlType::F32,
-        encode_f32_bytes(&vec![0.1; conv_dim as usize]),
-    )
-    .tensor(
-        "blk.0.ssm_a",
-        vec![1, n_heads],
-        GgmlType::F32,
-        encode_f32_bytes(ssm_a_vals),
-    )
-    .tensor(
-        "blk.0.ssm_d",
-        vec![n_heads],
-        GgmlType::F32,
-        encode_f32_bytes(&[1.0; 4]),
-    )
-    .tensor(
-        "blk.0.ssm_dt.bias",
-        vec![n_heads],
-        GgmlType::F32,
-        encode_f32_bytes(&[0.5; 4]),
-    )
-    .tensor(
-        "blk.0.ssm_norm.weight",
-        vec![d_inner],
-        GgmlType::F32,
-        encode_f32_bytes(&vec![1.0; d_inner as usize]),
-    )
-    .zero_tensor("blk.1.ffn_gate_inp.weight", vec![hidden, 2], GgmlType::F32)
-    .tensor(
-        "blk.1.exp_probs_b.bias",
-        vec![2],
-        GgmlType::F32,
-        encode_f32_bytes(&[0.1, -0.1]),
-    )
-    .tensor(
-        "blk.1.ffn_up_exps.weight",
-        vec![hidden, moe_inter, 2],
-        GgmlType::MXFP4,
-        up_mxfp4,
-    )
-    .tensor(
-        "blk.1.ffn_down_exps.weight",
-        vec![moe_inter, hidden, 2],
-        GgmlType::Q4_0,
-        dn_q4_0,
-    )
-    .zero_tensor("blk.1.ffn_up_shexp.weight", vec![hidden, 256], GgmlType::F16)
-    .zero_tensor(
-        "blk.1.ffn_down_shexp.weight",
-        vec![256, hidden],
-        GgmlType::F16,
-    )
-    .zero_tensor("blk.2.attn_q.weight", vec![hidden, 256], GgmlType::F16)
-    .zero_tensor("blk.2.attn_k.weight", vec![hidden, 128], GgmlType::F16)
-    .zero_tensor("blk.2.attn_v.weight", vec![hidden, 128], GgmlType::F16)
-    .zero_tensor("blk.2.attn_output.weight", vec![256, hidden], GgmlType::F16)
-    .zero_tensor("blk.3.ffn_up.weight", vec![hidden, moe_inter], GgmlType::Q8_0)
-    // K = 192 (not % 128!) Q8_0 dense projection must auto-promote losslessly to F16!
-    .zero_tensor(
-        "blk.3.ffn_down.weight",
-        vec![moe_inter, hidden],
-        GgmlType::Q8_0,
-    )
+    b.zero_tensor("blk.0.ssm_in.weight", vec![h, ind], GgmlType::F16)
+        .zero_tensor("blk.0.ssm_out.weight", vec![d_inner, h], GgmlType::F16)
+        .tensor(
+            "blk.0.ssm_conv1d.weight",
+            vec![4, conv_dim],
+            GgmlType::F32,
+            encode_f32_bytes(&vec![0.25; 4 * conv_dim as usize]),
+        )
+        .tensor(
+            "blk.0.ssm_conv1d.bias",
+            vec![conv_dim],
+            GgmlType::F32,
+            encode_f32_bytes(&vec![0.1; conv_dim as usize]),
+        )
+        .tensor(
+            "blk.0.ssm_a",
+            vec![1, n_heads],
+            GgmlType::F32,
+            encode_f32_bytes(ssm_a_vals),
+        )
+        .tensor(
+            "blk.0.ssm_d",
+            vec![n_heads],
+            GgmlType::F32,
+            encode_f32_bytes(&[1.0; 4]),
+        )
+        .tensor(
+            "blk.0.ssm_dt.bias",
+            vec![n_heads],
+            GgmlType::F32,
+            encode_f32_bytes(&[0.5; 4]),
+        )
+        .tensor(
+            "blk.0.ssm_norm.weight",
+            vec![d_inner],
+            GgmlType::F32,
+            encode_f32_bytes(&vec![1.0; d_inner as usize]),
+        )
+        .zero_tensor("blk.1.ffn_gate_inp.weight", vec![h, 2], GgmlType::F32)
+        .tensor(
+            "blk.1.exp_probs_b.bias",
+            vec![2],
+            GgmlType::F32,
+            encode_f32_bytes(&[0.1, -0.1]),
+        )
+        .tensor(
+            "blk.1.ffn_up_exps.weight",
+            vec![h, mi, 2],
+            GgmlType::MXFP4,
+            up_mxfp4,
+        )
+        .tensor(
+            "blk.1.ffn_down_exps.weight",
+            vec![mi, h, 2],
+            GgmlType::Q4_0,
+            dn_q4_0,
+        )
+        .zero_tensor(sh_up, vec![h, 256], GgmlType::F16)
+        .zero_tensor("blk.1.ffn_down_shexp.weight", vec![256, h], GgmlType::F16)
+        .zero_tensor("blk.2.attn_q.weight", vec![h, 256], GgmlType::F16)
+        .zero_tensor("blk.2.attn_k.weight", vec![h, 128], GgmlType::F16)
+        .zero_tensor("blk.2.attn_v.weight", vec![h, 128], GgmlType::F16)
+        .zero_tensor("blk.2.attn_output.weight", vec![256, h], GgmlType::F16)
+        .zero_tensor("blk.3.ffn_up.weight", vec![h, mi], GgmlType::Q8_0)
+        // K = 192 (not % 128!) Q8_0 dense projection must auto-promote losslessly to F16!
+        .zero_tensor("blk.3.ffn_down.weight", vec![mi, h], GgmlType::Q8_0)
 }
 
 fn write_synth_nemotron_h_gguf(path: &Path) {
@@ -407,6 +400,7 @@ fn write_synth_nemotron_h_gguf(path: &Path) {
         -(0.25f32).exp(),
     ];
 
+    let mi32 = moe_inter as u32;
     // 5 total blocks with nextn_predict_layers=1 -> 4 active blocks: M, E, *, -
     let b = GgufBuilder::v3()
         .kv_str("general.architecture", "nemotron_h_moe")
@@ -432,7 +426,7 @@ fn write_synth_nemotron_h_gguf(path: &Path) {
                 0,
             ])),
         )
-        .kv_u32("nemotron_h_moe.expert_feed_forward_length", moe_inter as u32)
+        .kv_u32("nemotron_h_moe.expert_feed_forward_length", mi32)
         .kv_u32("nemotron_h_moe.expert_shared_feed_forward_length", 256)
         .kv_u32("nemotron_h_moe.expert_count", 2)
         .kv_u32("nemotron_h_moe.expert_used_count", 2)
