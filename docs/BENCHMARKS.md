@@ -74,6 +74,7 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `NemoChonk-Nano-95B` | `a770-16g-epyc` | `PASS` | `6/6` | `15.00 GiB` |
 | `gpt-oss-20b` | `a770-16g-epyc` | `PASS` | `6/6` | `11.08 GiB` |
 | `GLM-4.7-Flash` | `a770-16g-epyc` | `PASS` | `6/6` | `14.93 GiB` |
+| `NVIDIA-Nemotron-3.5-Lightning-30B-A3B (NVFP4)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.45 GiB` |
 | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B (Q4_0)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.35 GiB` |
 | `Qwen4-35B-A3B (ModelOpt FP4)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.50 GiB` |
 | `Qwen4-35B-A3B (ISTA Q3_K_XXS)` | `a770-16g-zen4` | `PASS` | `6/6` | `12.38 GiB` |

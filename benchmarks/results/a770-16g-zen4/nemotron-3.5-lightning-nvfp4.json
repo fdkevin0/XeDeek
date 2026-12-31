@@ -1,5 +1,5 @@
 {
-  "git_sha": "79c639f",
+  "git_sha": "c83c33d",
   "hardware": {
     "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
     "bench_16k_decode": {
@@ -23,8 +23,22 @@
       "pp512": 674.94
     }
   },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 16.94,
+    "peak_vram_gib": 15.45
+  },
   "model": "nemotron-3.5-lightning-nvfp4",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-31T04:35:09Z"
+  "timestamp_utc": "2026-12-31T05:00:41Z"
 }

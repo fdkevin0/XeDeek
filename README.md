@@ -38,7 +38,7 @@ Verified Zero-UMD `Direct-xe` (`a770-16g-zen4`: Arc A770 16GB + Ryzen 5 7500F / 
 
 | Model | Alias / Pull | Quant | Host | `pp512` | `tg128@d0` | `tg128@d4096` | Peak VRAM | Qualify |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| [`NVIDIA-Nemotron-3.5-Lightning-30B-A3B (NVFP4)`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4) | `nemotron-3.5-lightning` | `NVFP4_G16+FP8_E4M3` (Native Mamba-2+MoE) | `a770-16g-zen4` | `674.9 tok/s` | `94.0 tok/s` | `94.4 tok/s` (`89.1` d16k) | `15.43 GiB` | `—` |
+| [`NVIDIA-Nemotron-3.5-Lightning-30B-A3B (NVFP4)`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4) | `nemotron-3.5-lightning` | `NVFP4_G16+FP8_E4M3` (Native Mamba-2+MoE) | `a770-16g-zen4` | `674.9 tok/s` | `94.0 tok/s` | `94.4 tok/s` (`89.1` d16k) | `15.43 GiB` | `6/6` |
 | [`NVIDIA-Nemotron-3.5-Lightning-30B-A3B (Q4_0)`](https://huggingface.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF) | `:Q4_0` | `GGUF_Q4_0` (Native Mamba-2+MoE) | `a770-16g-zen4` | `617.5 tok/s` | `85.0 tok/s` | `88.9 tok/s` (`73.3` d16k) | `15.35 GiB` | `6/6` |
 | [`Qwen4-35B-A3B (ModelOpt FP4)`](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local) | `qwen4-35b` | `NVFP4_G16+MXFP8_G32` (Native) | `a770-16g-zen4` | `728.3 tok/s` | `45.9 tok/s` | `46.3 tok/s` (`48.9` MTP) | `15.41 GiB` | `6/6` |
 | [`Qwen4-35B-A3B (ISTA Q3_K_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `:Q3_K_XXS` | `GGUF_Q3_K_XXS` (Native RCO, `256/256`) | `a770-16g-zen4` | `1,119.2 tok/s` | `85.3 tok/s` | `77.5 tok/s` (`90.4` MTP) | `12.38 GiB` | `6/6` |
