@@ -22,6 +22,7 @@ use crate::anthropic::{
     parse_anthropic_request, spawn_anthropic_sse_response,
 };
 use crate::control_routes::json_err;
+use crate::embeddings::handle_daemon_embeddings;
 use crate::lifecycle::DaemonState;
 use crate::openai::{
     openai_error_response, unix_epoch_ms, ValidatedChatRequest, ValidatedCompletionRequest,
@@ -232,6 +233,10 @@ pub fn build_daemon_router_with_auth(
             "/v1/messages",
             post(handle_daemon_anthropic_messages).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
+        .route(
+            "/v1/embeddings",
+            post(handle_daemon_embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .with_state(state);
     let router = if let Some(expected_key) = resolve_api_key(api_key) {
         router.layer(middleware::from_fn_with_state(
@@ -269,19 +274,34 @@ async fn handle_daemon_health(State(state): State<Arc<DaemonState>>) -> Json<Val
 
 async fn handle_daemon_ready(State(state): State<Arc<DaemonState>>) -> Response {
     let snap = state.lifecycle_snapshot();
+    let embed_ids: Vec<String> = state
+        .list_embedding_models()
+        .into_iter()
+        .map(|s| s.model_id.clone())
+        .collect();
     if !state.is_shutting_down() && snap.state == DaemonStateKind::Ready {
         if let Some(session) = state.active_session() {
-            return (
-                StatusCode::OK,
-                Json(json!({
-                    "status": "ready",
-                    "model": session.model_id,
-                    "max_batch_size": session.max_batch_size(),
-                    "available_slots": session.available_slots(),
-                })),
-            )
-                .into_response();
+            let mut body = json!({
+                "status": "ready",
+                "model": session.model_id,
+                "max_batch_size": session.max_batch_size(),
+                "available_slots": session.available_slots(),
+            });
+            if !embed_ids.is_empty() {
+                body["embedding_models"] = json!(embed_ids);
+            }
+            return (StatusCode::OK, Json(body)).into_response();
         }
+    }
+    if !state.is_shutting_down() && !embed_ids.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "embedding_models": embed_ids,
+            })),
+        )
+            .into_response();
     }
     let reason = if state.is_shutting_down() {
         "daemon shutting down".into()
@@ -306,13 +326,30 @@ async fn handle_daemon_ready(State(state): State<Arc<DaemonState>>) -> Response 
 }
 
 async fn handle_daemon_models(State(state): State<Arc<DaemonState>>) -> Json<Value> {
-    let data = if state.lifecycle_snapshot().state == DaemonStateKind::Ready {
-        state
-            .active_session()
-            .map_or_default(|s| vec![json!({ "id": s.model_id, "object": "model" })])
+    let mut data = if state.lifecycle_snapshot().state == DaemonStateKind::Ready {
+        state.active_session().map_or_default(|s| {
+            vec![json!({
+                "id": s.model_id,
+                "object": "model",
+                "owned_by": "xedeek",
+                "capabilities": ["chat", "completions"],
+            })]
+        })
     } else {
         Vec::new()
     };
+    for emb in state.list_embedding_models() {
+        data.push(json!({
+            "id": emb.model_id,
+            "object": "model",
+            "owned_by": "xedeek",
+            "capabilities": ["embeddings"],
+            "device": "cpu",
+            "vram_bytes": emb.info.vram_used_bytes,
+            "dimensions": emb.info.hidden_size,
+            "max_context_length": emb.info.max_ctx,
+        }));
+    }
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -417,18 +454,55 @@ impl InferenceEndpoint {
     }
 }
 
+fn reject_embedding_model_on_chat(
+    state: &DaemonState,
+    metrics: &xedeek_runtime::telemetry::ServerMetrics,
+    raw_body: &[u8],
+    endpoint: InferenceEndpoint,
+) -> Option<Response> {
+    let peek = serde_json::from_slice::<Value>(raw_body).ok()?;
+    let req_model = peek
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let matches_chat = state
+        .active_session()
+        .is_some_and(|chat| chat.model_id == req_model);
+    if matches_chat || state.embedding_session(req_model).is_none() {
+        return None;
+    }
+    let msg = format!(
+        "Model '{req_model}' is an embedding model and does not support text generation; use POST /v1/embeddings"
+    );
+    Some(match endpoint {
+        InferenceEndpoint::AnthropicMessages => {
+            metrics.record_http_rejection(400);
+            anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+        }
+        InferenceEndpoint::OpenAiChat | InferenceEndpoint::OpenAiCompletion => {
+            reject_bad_request(metrics, msg, Some("model_not_chat"))
+        }
+    })
+}
+
 async fn dispatch_inference(
     state: &DaemonState,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     raw_body: Bytes,
     endpoint: InferenceEndpoint,
 ) -> Response {
+    let services = state.services();
+    let t_arrival = Instant::now();
+    if let Some(resp) =
+        reject_embedding_model_on_chat(state, &services.metrics, &raw_body, endpoint)
+    {
+        return resp;
+    }
     let session = match active_session_or_unavailable(state) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
-    let services = state.services();
-    let t_arrival = Instant::now();
     let input = match endpoint.parse_input(&raw_body, &services.metrics) {
         Ok(v) => v,
         Err(resp) => return *resp,

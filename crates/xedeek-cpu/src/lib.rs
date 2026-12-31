@@ -35,9 +35,9 @@ pub use kv_flash::{
 };
 
 pub use sgemm_avx512::{
-    sgemm_nn_rowmajor, sgemm_nn_scalar, sgemm_nt_packed, sgemm_nt_rowmajor,
-    sgemm_nt_rowmajor_scalar, sgemm_nt_scalar, PackedSgemmWeights, SgemmAccum, SgemmEpilogue,
-    SGEMM_MC, SGEMM_PANEL_NR,
+    sgemm_nn_rowmajor, sgemm_nn_rowmajor_isa, sgemm_nn_scalar, sgemm_nt_packed,
+    sgemm_nt_packed_isa, sgemm_nt_rowmajor, sgemm_nt_rowmajor_isa, sgemm_nt_rowmajor_scalar,
+    sgemm_nt_scalar, PackedSgemmWeights, SgemmAccum, SgemmEpilogue, SGEMM_MC, SGEMM_PANEL_NR,
 };
 
 pub use doctor_probe::{

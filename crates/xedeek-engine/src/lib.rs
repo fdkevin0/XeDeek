@@ -28,6 +28,7 @@ pub mod builder;
 pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
 pub(crate) mod drafters;
+pub mod embedding;
 #[path = "device/gdn.rs"]
 pub(crate) mod gdn;
 pub mod kv;
@@ -60,6 +61,7 @@ pub use causal_target::{
     CachedParityOutput, CausalTarget, CustomSpecOutput, CustomSpecRunOutcome, DevSlice,
     ParityOutput, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
 };
+pub use embedding::{finalize_embedding, CpuEmbeddingEngine};
 pub use kv::cold_store::{
     ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats,
     PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,

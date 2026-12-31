@@ -342,3 +342,50 @@ pub trait InferenceEngine: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> Result<GenMetrics, InferenceError>;
 }
+
+/// Static metadata describing a loaded embedding model (for `/v1/models` and validation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingModelInfo {
+    /// Logical model identifier served on `/v1/embeddings` and listed in `/v1/models`.
+    pub model_id: String,
+    /// Native output embedding dimension (`hidden_size`).
+    pub hidden_size: usize,
+    /// Maximum supported input sequence length in tokens.
+    pub max_ctx: usize,
+    /// Human-readable weight precision summary (e.g. `"F32"`, `"Q8_0"`, `"W4A16_G128"`).
+    pub weight_precision: String,
+    /// GPU VRAM allocated by this embedding model (`0` for pure-CPU runners).
+    pub vram_used_bytes: u64,
+}
+
+/// Tokenized batch request handed off to [`EmbeddingEngine::embed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingRequest {
+    /// Batch of non-empty input token-ID sequences (`1..=N`).
+    pub token_ids: Vec<Vec<i32>>,
+    /// Optional Matryoshka Representation Learning (MRL) truncation dimension (`1..=hidden_size`),
+    /// applied before L2 normalization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<usize>,
+}
+
+/// Embedding vectors and token usage returned by [`EmbeddingEngine::embed`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingResponse {
+    /// L2-normalized embedding vector for each input sequence, in input order.
+    pub embeddings: Vec<Vec<f32>>,
+    /// Total prompt tokens across all input sequences.
+    pub prompt_tokens: usize,
+}
+
+/// Async embedding engine abstraction decoupling `/v1/embeddings` HTTP transport from
+/// concrete CPU (0-VRAM) or future hardware embedding runners.
+#[async_trait]
+pub trait EmbeddingEngine: Send + Sync + 'static {
+    /// Returns static model metadata (`hidden_size`, `max_ctx`, `vram_used_bytes`).
+    fn info(&self) -> EmbeddingModelInfo;
+
+    /// Computes last-token pooled, optionally MRL-truncated, L2-normalized embeddings
+    /// for each input token sequence in `req`.
+    async fn embed(&self, req: EmbeddingRequest) -> Result<EmbeddingResponse, InferenceError>;
+}

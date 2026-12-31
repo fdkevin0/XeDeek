@@ -545,6 +545,10 @@ fn detect_lang_layer_prefix(loader: &SafetensorsLoader, extra: &[&str]) -> Strin
         || extra.iter().any(|k| loader.has(k))
     {
         "model.language_model.layers.".to_owned()
+    } else if loader.has("layers.0.input_layernorm.weight")
+        && !loader.has("model.layers.0.input_layernorm.weight")
+    {
+        "layers.".to_owned()
     } else {
         "model.layers.".to_owned()
     }

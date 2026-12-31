@@ -184,6 +184,12 @@ impl BpeTokenizer {
         self.encode_with(text, &EncodeOptions::no_specials())
     }
 
+    /// Encodes `text` with the tokenizer's configured post-processor special tokens
+    /// (e.g. appending `<|endoftext|>` for causal embedding models such as `Qwen3-Embedding`).
+    pub fn encode_with_special_tokens(&self, text: &str) -> Result<Vec<i32>, TokenizerError> {
+        self.encode_with(text, &EncodeOptions::default())
+    }
+
     /// Encode user data without interpreting protocol delimiters.
     pub fn encode_ordinary(&self, text: &str) -> Result<Vec<i32>, TokenizerError> {
         self.encode_with(

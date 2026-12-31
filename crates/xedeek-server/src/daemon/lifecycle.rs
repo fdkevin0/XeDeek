@@ -1,6 +1,7 @@
 //! Single-writer `LifecycleActor` state machine, [`RunnerBackend`] seam,
 //! progress streaming events, and two-tier GPU idle watchdog.
 
+use std::collections::BTreeMap;
 use std::future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -22,7 +23,7 @@ use xedeek_runtime::telemetry::{
 };
 use xedeek_sys::XdgPaths;
 
-use crate::engine_trait::{InferenceEngine, InferenceError};
+use crate::engine_trait::{EmbeddingEngine, EmbeddingModelInfo, InferenceEngine, InferenceError};
 use crate::session::{
     ActivityTracker, DaemonServices, ModelSession, SessionConfig, VisionBackend,
     VisionEncodeCoordinator,
@@ -1124,6 +1125,126 @@ impl LifecycleActor {
     }
 }
 
+/// Loaded CPU-only embedding model session registered on [`DaemonState`] for `POST /v1/embeddings`.
+pub struct EmbeddingSession {
+    /// Canonical model identifier returned in `/v1/embeddings` and `/v1/models`.
+    pub model_id: String,
+    /// Optional additional routing aliases (e.g. original CLI path or short name).
+    aliases: Vec<String>,
+    /// Underlying async [`EmbeddingEngine`] (`0 B` GPU VRAM).
+    engine: Arc<dyn EmbeddingEngine>,
+    /// Checkpoint tokenizer used to encode string inputs into token IDs.
+    tokenizer: Arc<ModelTokenizer>,
+    /// Cached static model metadata (`hidden_size`, `max_ctx`, `vram_used_bytes`).
+    pub info: EmbeddingModelInfo,
+}
+
+impl std::fmt::Debug for EmbeddingSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddingSession")
+            .field("model_id", &self.model_id)
+            .field("aliases", &self.aliases)
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EmbeddingSession {
+    /// Creates an [`EmbeddingSession`] from a loaded [`EmbeddingEngine`] and [`ModelTokenizer`].
+    #[must_use]
+    pub fn new(
+        model_id: impl Into<String>,
+        engine: Arc<dyn EmbeddingEngine>,
+        tokenizer: Arc<ModelTokenizer>,
+    ) -> Self {
+        let model_id = model_id.into();
+        let mut info = engine.info();
+        if info.model_id.is_empty() {
+            info.model_id.clone_from(&model_id);
+        }
+        Self {
+            model_id,
+            aliases: Vec::new(),
+            engine,
+            tokenizer,
+            info,
+        }
+    }
+
+    /// Appends additional routing aliases (ignoring blanks and duplicates).
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: impl IntoIterator<Item = String>) -> Self {
+        for alias in aliases {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty()
+                && trimmed != self.model_id
+                && !self.aliases.iter().any(|a| a == trimmed)
+            {
+                self.aliases.push(trimmed.to_owned());
+            }
+        }
+        self
+    }
+
+    /// Returns `true` when `name` matches [`Self::model_id`] or any configured alias.
+    #[must_use]
+    pub fn matches_name(&self, name: &str) -> bool {
+        self.model_id == name || self.aliases.iter().any(|a| a == name)
+    }
+
+    /// Returns the vocabulary size of the session's bound tokenizer.
+    #[must_use]
+    pub fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
+    }
+
+    /// Encodes a batch of UTF-8 input strings into token-ID sequences on a blocking thread.
+    pub(crate) async fn encode_texts(
+        &self,
+        texts: Vec<String>,
+    ) -> Result<Vec<Vec<i32>>, (axum::http::StatusCode, &'static str, String)> {
+        let tok = Arc::clone(&self.tokenizer);
+        tokio::task::spawn_blocking(move || {
+            let mut batches = Vec::with_capacity(texts.len());
+            for (idx, text) in texts.iter().enumerate() {
+                let ids = tok.encode_with_special_tokens(text).map_err(|e| {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "tokenization_error",
+                        format!("Tokenization error at input index {idx}: {e}"),
+                    )
+                })?;
+                if ids.is_empty() {
+                    return Err((
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "empty_input",
+                        format!("`input` at index {idx} produced zero tokens"),
+                    ));
+                }
+                batches.push(ids);
+            }
+            Ok(batches)
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "embedding tokenization task panicked");
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "tokenization_error",
+                "Internal tokenization error".to_owned(),
+            )
+        })?
+    }
+
+    /// Executes an embedding request against this session's underlying [`EmbeddingEngine`].
+    pub async fn embed(
+        &self,
+        req: crate::engine_trait::EmbeddingRequest,
+    ) -> Result<crate::engine_trait::EmbeddingResponse, InferenceError> {
+        self.engine.embed(req).await
+    }
+}
+
 /// Long-lived daemon state shared across the TCP data-plane router, the UDS
 /// control-plane router, and the background `LifecycleActor`.
 pub struct DaemonState {
@@ -1132,6 +1253,7 @@ pub struct DaemonState {
     session_logger: Arc<SessionLogger>,
     metrics: Arc<ServerMetrics>,
     active_session: Arc<RwLock<Option<Arc<ModelSession>>>>,
+    embedding_models: Arc<RwLock<BTreeMap<String, Arc<EmbeddingSession>>>>,
     lifecycle: Arc<LifecycleHandle>,
     shutdown: CancellationToken,
     activity: Arc<ActivityTracker>,
@@ -1217,6 +1339,7 @@ impl DaemonState {
             session_logger,
             metrics,
             active_session,
+            embedding_models: Arc::new(RwLock::new(BTreeMap::new())),
             lifecycle: Arc::new(handle),
             shutdown,
             activity,
@@ -1293,6 +1416,35 @@ impl DaemonState {
     #[must_use]
     pub fn active_session(&self) -> Option<Arc<ModelSession>> {
         read_unpoison(&self.active_session).clone()
+    }
+
+    /// Registers (or replaces) a CPU-only [`EmbeddingSession`] for `POST /v1/embeddings`.
+    pub fn register_embedding_model(&self, session: Arc<EmbeddingSession>) {
+        write_unpoison(&self.embedding_models).insert(session.model_id.clone(), session);
+    }
+
+    /// Unregisters an [`EmbeddingSession`] by canonical `model_id`, returning it if present.
+    pub fn unregister_embedding_model(&self, model_id: &str) -> Option<Arc<EmbeddingSession>> {
+        write_unpoison(&self.embedding_models).remove(model_id)
+    }
+
+    /// Resolves a loaded [`EmbeddingSession`] by exact `model_id` or alias.
+    #[must_use]
+    pub fn embedding_session(&self, model: &str) -> Option<Arc<EmbeddingSession>> {
+        let guard = read_unpoison(&self.embedding_models);
+        if let Some(exact) = guard.get(model) {
+            return Some(Arc::clone(exact));
+        }
+        guard.values().find(|s| s.matches_name(model)).cloned()
+    }
+
+    /// Returns all registered [`EmbeddingSession`]s in deterministic `model_id` order.
+    #[must_use]
+    pub fn list_embedding_models(&self) -> Vec<Arc<EmbeddingSession>> {
+        read_unpoison(&self.embedding_models)
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Returns the [`LifecycleHandle`] for sending serialized lifecycle commands.

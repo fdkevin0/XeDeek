@@ -175,10 +175,66 @@ fn partition_gguf_tokens(tokens: &[String], token_types: &[i32]) -> PartitionedV
     }
 }
 
+fn build_gguf_post_processor(
+    gguf: &GgufLoader,
+    tokens: &[String],
+    bos_id: Option<u32>,
+    eos_id: Option<u32>,
+) -> Value {
+    let add_bos = gguf
+        .kv_bool("tokenizer.ggml.add_bos_token")
+        .unwrap_or(false);
+    let add_eos = gguf
+        .kv_bool("tokenizer.ggml.add_eos_token")
+        .unwrap_or(false);
+    let bos = add_bos
+        .then(|| bos_id.and_then(|id| token_str_at(tokens, Some(id)).map(|s| (id, s))))
+        .flatten();
+    let eos = add_eos
+        .then(|| eos_id.and_then(|id| token_str_at(tokens, Some(id)).map(|s| (id, s))))
+        .flatten();
+    if bos.is_none() && eos.is_none() {
+        return Value::Null;
+    }
+    let mut single = Vec::with_capacity(3);
+    let mut pair = Vec::with_capacity(4);
+    let mut special_tokens = Map::new();
+    let mut add_special = |id: u32, tok: &str| {
+        special_tokens.entry(tok.to_owned()).or_insert_with(|| {
+            json!({
+                "id": tok,
+                "ids": [id],
+                "tokens": [tok],
+            })
+        });
+        json!({ "SpecialToken": { "id": tok, "type_id": 0 } })
+    };
+    if let Some((id, tok)) = bos {
+        let node = add_special(id, tok);
+        single.push(node.clone());
+        pair.push(node);
+    }
+    single.push(json!({ "Sequence": { "id": "A", "type_id": 0 } }));
+    pair.push(json!({ "Sequence": { "id": "A", "type_id": 0 } }));
+    pair.push(json!({ "Sequence": { "id": "B", "type_id": 0 } }));
+    if let Some((id, tok)) = eos {
+        let node = add_special(id, tok);
+        single.push(node.clone());
+        pair.push(node);
+    }
+    json!({
+        "type": "TemplateProcessing",
+        "single": single,
+        "pair": pair,
+        "special_tokens": special_tokens,
+    })
+}
+
 fn build_gpt2_bpe_spec(
     gguf: &GgufLoader,
     tokens: &[String],
     token_types: &[i32],
+    post_processor: &Value,
 ) -> Result<Value, TokenizerError> {
     let pre = gguf.kv_str("tokenizer.ggml.pre");
     let add_space_prefix = gguf
@@ -219,7 +275,7 @@ fn build_gpt2_bpe_spec(
         "added_tokens": part.added_tokens,
         "normalizer": normalizer,
         "pre_tokenizer": pre_tokenizer,
-        "post_processor": Value::Null,
+        "post_processor": post_processor,
         "decoder": byte_level_stage(false),
         "model": {
             "type": "BPE",
@@ -300,6 +356,7 @@ fn build_llama_spm_spec(
     tokens: &[String],
     token_types: &[i32],
     unk_token: Option<&str>,
+    post_processor: &Value,
 ) -> Result<Value, TokenizerError> {
     let scores = gguf
         .kv_val("tokenizer.ggml.scores")
@@ -394,7 +451,7 @@ fn build_llama_spm_spec(
         "added_tokens": part.added_tokens,
         "normalizer": normalizer,
         "pre_tokenizer": Value::Null,
-        "post_processor": Value::Null,
+        "post_processor": post_processor,
         "decoder": { "type": "Sequence", "decoders": decoders },
         "model": {
             "type": "BPE",
@@ -496,9 +553,10 @@ pub(super) fn build_gguf_tokenizer_parts(
     let model_kind = gguf
         .kv_str("tokenizer.ggml.model")
         .ok_or_else(|| TokenizerError::Chat("GGUF missing `tokenizer.ggml.model` string".into()))?;
+    let post_processor = build_gguf_post_processor(gguf, tokens, bos_id, eos_id);
     let spec = match model_kind {
-        "gpt2" => build_gpt2_bpe_spec(gguf, tokens, &token_types)?,
-        "llama" => build_llama_spm_spec(gguf, tokens, &token_types, unk_str)?,
+        "gpt2" => build_gpt2_bpe_spec(gguf, tokens, &token_types, &post_processor)?,
+        "llama" => build_llama_spm_spec(gguf, tokens, &token_types, unk_str, &post_processor)?,
         other => {
             return Err(TokenizerError::Chat(format!(
                 "unsupported GGUF `tokenizer.ggml.model` {other:?} (expected \"gpt2\" or \"llama\")"

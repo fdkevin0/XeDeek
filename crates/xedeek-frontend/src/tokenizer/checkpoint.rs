@@ -195,6 +195,12 @@ impl ModelTokenizer {
         self.tokenizer.encode(text)
     }
 
+    /// Encode text applying the checkpoint's configured post-processor special tokens
+    /// (e.g. trailing `<|endoftext|>` for `Qwen3-Embedding` Safetensors and GGUF checkpoints).
+    pub fn encode_with_special_tokens(&self, text: &str) -> Result<Vec<i32>, TokenizerError> {
+        self.tokenizer.encode_with_special_tokens(text)
+    }
+
     /// Look up the exact token ID for a single vocabulary entry or special token.
     #[must_use]
     pub fn token_to_id(&self, token: &str) -> Option<i32> {

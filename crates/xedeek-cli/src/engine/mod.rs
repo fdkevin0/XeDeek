@@ -8,21 +8,23 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use xedeek_core::ModelSpec;
+use xedeek_core::{ModelRegistry, ModelSpec};
 pub use xedeek_engine::apply_spec_override;
 use xedeek_engine::{
-    normalize_optional_path, resolve_effective_draft_path, CausalTarget, EngineBuilder,
-    ManagedCausalEngine,
+    normalize_optional_path, resolve_effective_draft_path, CausalTarget, CpuEmbeddingEngine,
+    EngineBuilder, ManagedCausalEngine,
 };
 use xedeek_frontend::tokenizer::{build_byte_level_vocab, ModelTokenizer};
 pub use xedeek_model_io::is_supported_model_path;
 use xedeek_model_io::{is_gguf_model_path, resolve_tokenizer_path, GgufLoader, HfDirManifest};
 use xedeek_server::DaemonConfig;
-use xedeek_server::{InferenceEngine, InferenceError, SessionConfig};
+use xedeek_server::{
+    EmbeddingEngine, EmbeddingSession, InferenceEngine, InferenceError, SessionConfig,
+};
 use xedeek_sys::XdgPaths;
 
 use crate::calibrate::probe_sysfs_vram_and_driver;
-pub use crate::mock::{MockEngine, MockEngineConfig};
+pub use crate::mock::{MockEmbeddingEngine, MockEngine, MockEngineConfig};
 pub use crate::traits::ManagedEngine;
 
 impl<T: CausalTarget + 'static> ManagedEngine for ManagedCausalEngine<T> {
@@ -250,6 +252,83 @@ pub fn load_tokenizer_for_spec(spec: &ModelSpec, mock_engine: bool) -> Result<Ar
         "model spec requires a `tokenizer` path or `tokenizer.json` inside {} unless `--mock-engine` is active",
         spec.model.display()
     )
+}
+
+/// Resolves a registered `models.json` ID or local Safetensors/GGUF path into a loaded
+/// `0 B` GPU VRAM CPU [`EmbeddingSession`].
+pub fn load_embedding_session(
+    model_ref: &str,
+    registry: &ModelRegistry,
+    models_dir: &Path,
+    num_threads: usize,
+    mock_engine: bool,
+) -> Result<Arc<EmbeddingSession>> {
+    let trimmed = model_ref.trim();
+    if trimmed.is_empty() {
+        bail!("embedding model reference must not be empty");
+    }
+    let mut aliases = Vec::new();
+    let (model_id, spec) = if let Some(spec) = registry.get(trimmed) {
+        (trimmed.to_owned(), spec.resolve_paths(models_dir))
+    } else {
+        let direct = Path::new(trimmed);
+        let candidate = if direct.exists() {
+            direct.to_path_buf()
+        } else {
+            let joined = models_dir.join(trimmed);
+            if joined.exists() {
+                joined
+            } else if mock_engine {
+                let engine: Arc<dyn EmbeddingEngine> =
+                    Arc::new(MockEmbeddingEngine::new(trimmed, 128, 4096));
+                let tok = build_mock_tokenizer()?;
+                return Ok(Arc::new(EmbeddingSession::new(trimmed, engine, tok)));
+            } else {
+                bail!(
+                    "embedding model '{trimmed}' not found in models.json or as a local checkpoint path"
+                );
+            }
+        };
+        let derived_id = candidate
+            .file_stem()
+            .or_else(|| candidate.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| trimmed.to_owned());
+        if derived_id != trimmed {
+            aliases.push(trimmed.to_owned());
+        }
+        (derived_id, ModelSpec::new(candidate))
+    };
+
+    let tokenizer = load_tokenizer_for_spec(&spec, mock_engine)?;
+    let engine: Arc<dyn EmbeddingEngine> = if mock_engine && !is_supported_model_path(&spec.model) {
+        Arc::new(MockEmbeddingEngine::new(
+            &model_id,
+            128,
+            spec.max_ctx.unwrap_or(4096),
+        ))
+    } else {
+        Arc::new(
+            CpuEmbeddingEngine::load(&model_id, &spec.model, spec.max_ctx, num_threads)
+                .with_context(|| {
+                    format!(
+                        "failed to load CPU embedding model '{model_id}' from {}",
+                        spec.model.display()
+                    )
+                })?,
+        )
+    };
+    let session = EmbeddingSession::new(model_id, engine, tokenizer).with_aliases(aliases);
+    tracing::info!(
+        model = %session.model_id,
+        hidden_size = session.info.hidden_size,
+        max_ctx = session.info.max_ctx,
+        weight_precision = %session.info.weight_precision,
+        vram_bytes = session.info.vram_used_bytes,
+        "loaded 0-VRAM CPU embedding model"
+    );
+    Ok(Arc::new(session))
 }
 
 #[cfg(test)]

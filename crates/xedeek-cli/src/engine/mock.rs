@@ -7,7 +7,10 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
-use xedeek_server::{GenMetrics, GenerateRequest, InferenceEngine, InferenceError, TokenBatch};
+use xedeek_server::{
+    EmbeddingEngine, EmbeddingModelInfo, EmbeddingRequest, EmbeddingResponse, GenMetrics,
+    GenerateRequest, InferenceEngine, InferenceError, TokenBatch,
+};
 
 use crate::traits::ManagedEngine;
 
@@ -42,6 +45,76 @@ impl Default for MockEngineConfig {
             prefill_ms_per_tok: 0.01,
             decode_ms_per_tok: 0.05,
         }
+    }
+}
+
+/// Deterministic in-process CPU [`EmbeddingEngine`] (`0 B` VRAM) used with `--mock-engine`.
+#[derive(Debug, Clone)]
+pub struct MockEmbeddingEngine {
+    info: EmbeddingModelInfo,
+}
+
+impl MockEmbeddingEngine {
+    /// Creates a deterministic mock embedding engine with `hidden_size` and `max_ctx`.
+    #[must_use]
+    pub fn new(model_id: impl Into<String>, hidden_size: usize, max_ctx: usize) -> Self {
+        Self {
+            info: EmbeddingModelInfo {
+                model_id: model_id.into(),
+                hidden_size,
+                max_ctx,
+                weight_precision: "MOCK".into(),
+                vram_used_bytes: 0,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl EmbeddingEngine for MockEmbeddingEngine {
+    fn info(&self) -> EmbeddingModelInfo {
+        self.info.clone()
+    }
+
+    async fn embed(&self, req: EmbeddingRequest) -> Result<EmbeddingResponse, InferenceError> {
+        if req.token_ids.is_empty() {
+            return Err(InferenceError::InvalidRequest(
+                "`input` must contain at least one item".into(),
+            ));
+        }
+        let mut embeddings = Vec::with_capacity(req.token_ids.len());
+        let mut prompt_tokens = 0usize;
+        for seq in &req.token_ids {
+            if seq.is_empty() {
+                return Err(InferenceError::InvalidRequest(
+                    "embedding input must not be empty".into(),
+                ));
+            }
+            if seq.len() > self.info.max_ctx {
+                return Err(InferenceError::InvalidRequest(format!(
+                    "embedding input length {} exceeds max_ctx {}",
+                    seq.len(),
+                    self.info.max_ctx
+                )));
+            }
+            prompt_tokens = prompt_tokens.saturating_add(seq.len());
+            let mut raw = vec![0.0f32; self.info.hidden_size];
+            let last = *seq.last().unwrap_or(&0) as u64;
+            let seed = seq.iter().fold(last.wrapping_mul(0x9E37_79B9), |acc, &t| {
+                acc.wrapping_mul(31).wrapping_add(t as u64 + 1)
+            });
+            for (i, slot) in raw.iter_mut().enumerate() {
+                let h = seed
+                    .wrapping_add((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    .rotate_left(17);
+                *slot = ((h & 0xFFFF) as f32 / 32768.0) - 1.0;
+            }
+            embeddings.push(xedeek_engine::finalize_embedding(&raw, req.dimensions)?);
+        }
+        Ok(EmbeddingResponse {
+            embeddings,
+            prompt_tokens,
+        })
     }
 }
 

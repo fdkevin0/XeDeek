@@ -23,6 +23,7 @@ use xedeek_server::{
 use xedeek_sys::XdgPaths;
 
 use crate::cli::{apply_cli_gpu_device, DaemonRunArgs, DcBoxCliArgs};
+use crate::engine::load_embedding_session;
 use crate::runner::{ensure_runtime_dir_0700, ProcessRunnerBackend};
 
 /// Handle to a running daemon supervisor instance (used by CLI and Tier 1 integration tests).
@@ -116,10 +117,26 @@ async fn start_daemon_supervisor_with_device(
         )
     })?;
 
+    let embedding_refs = daemon_cfg.embedding_models().to_vec();
+    let models_dir = daemon_cfg.effective_models_dir(&xdg);
+    let moe_cpu_threads = daemon_cfg.moe_cpu_threads;
+    let reg_for_embed = registry.clone();
+
     let backend =
         Arc::new(ProcessRunnerBackend::new(exe_path, xdg.clone(), mock_engine).with_device(device));
     let (state, actor_task) =
         DaemonState::start_with_xdg(daemon_cfg, registry, xdg, backend, config_loader);
+
+    for emb_ref in embedding_refs {
+        let reg = reg_for_embed.clone();
+        let mdir = models_dir.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            load_embedding_session(&emb_ref, &reg, &mdir, moe_cpu_threads, mock_engine)
+        })
+        .await
+        .context("embedding model load task panicked")??;
+        state.register_embedding_model(session);
+    }
 
     let tcp_state = Arc::clone(&state);
     let tcp_task = tokio::spawn(async move { serve_daemon_tcp(listener, tcp_state).await });
@@ -145,6 +162,7 @@ fn config_loader_for(
     xdg: &XdgPaths,
     force_zero_host_kv: bool,
     dc_box_override: DcBoxCliArgs,
+    cli_embedding_models: Vec<String>,
 ) -> ConfigLoader {
     let base: ConfigLoader = if let Some(cfg_path) = daemon_cfg_path {
         let cfg_path = cfg_path.to_path_buf();
@@ -160,7 +178,7 @@ fn config_loader_for(
     } else {
         xdg_config_loader(xdg.clone())
     };
-    if !force_zero_host_kv && !dc_box_override.is_set() {
+    if !force_zero_host_kv && !dc_box_override.is_set() && cli_embedding_models.is_empty() {
         return base;
     }
     Arc::new(move || {
@@ -171,6 +189,9 @@ fn config_loader_for(
         if let Some(dc_box) = dc_box_override.merge_into(daemon.dc_box) {
             daemon.set_dc_box(dc_box)?;
         }
+        if !cli_embedding_models.is_empty() {
+            daemon.add_embedding_models(&cli_embedding_models)?;
+        }
         Ok((daemon, models))
     })
 }
@@ -180,8 +201,13 @@ pub async fn run_daemon_foreground(args: &DaemonRunArgs) -> Result<()> {
     let forwarded_device = apply_cli_gpu_device(args.device.as_deref())?;
     let _ = args.dc_box.override_config()?;
     let xdg = XdgPaths::from_env();
-    let config_loader =
-        config_loader_for(args.config.as_deref(), &xdg, args.zero_host_kv, args.dc_box);
+    let config_loader = config_loader_for(
+        args.config.as_deref(),
+        &xdg,
+        args.zero_host_kv,
+        args.dc_box,
+        args.embedding_models.clone(),
+    );
     let (daemon_cfg, registry) =
         config_loader().context("failed to load daemon.json / models.json configuration")?;
 

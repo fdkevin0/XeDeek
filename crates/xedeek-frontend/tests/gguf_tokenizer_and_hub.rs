@@ -689,3 +689,25 @@ fn optional_real_qwen3_0_6b_gguf_smoke_when_env_set() {
         TensorDType::W4A16G32Asym
     );
 }
+
+#[test]
+fn gguf_add_eos_token_synthesizes_post_processor_for_embedding_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qwen3_embed.gguf");
+    let b = build_gpt2_gguf(Some("qwen2"), "qwen3")
+        .kv_bool("tokenizer.ggml.add_bos_token", false)
+        .kv_bool("tokenizer.ggml.add_eos_token", true);
+    b.write_to(&path);
+
+    let gguf = GgufLoader::open(&path).unwrap();
+    let tok = ModelTokenizer::from_gguf(&gguf, None).unwrap();
+    let eos_id = tok.token_to_id("<|end_of_text|>").unwrap();
+
+    let plain = tok.encode_text("hello").unwrap();
+    let with_special = tok.encode_with_special_tokens("hello").unwrap();
+    assert_ne!(plain.len(), 0);
+    assert_ne!(plain.last(), Some(&eos_id));
+    assert_eq!(with_special.len(), plain.len() + 1);
+    assert_eq!(&with_special[..plain.len()], plain.as_slice());
+    assert_eq!(with_special.last(), Some(&eos_id));
+}

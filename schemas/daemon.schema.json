@@ -38,6 +38,13 @@
       ],
       "minLength": 1
     },
+    "embedding_models": {
+      "description": "Optional CPU-only embedding model references (registered `models.json` IDs or local paths)\nloaded on startup with `0 B` GPU VRAM for `POST /v1/embeddings`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "idle_timeout_secs": {
       "description": "Tier-1 GPU idle timeout in seconds before entering `gt-c0` residency (default `30`).",
       "type": "integer",

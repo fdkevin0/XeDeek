@@ -586,3 +586,114 @@ async fn send_chat_completion_streams_reasoning_and_rejects_malformed_sse_json()
         "unexpected: {err}"
     );
 }
+
+fn write_tiny_embed_checkpoint(dir: &std::path::Path) {
+    let cfg = xedeek_engine::cpu_ref::TinyRefConfig {
+        tie_word_embeddings: true,
+        ..xedeek_engine::cpu_ref::TinyRefConfig::default()
+    };
+    xedeek_engine::cpu_ref::write_synthetic_hf_dir(dir, &cfg, 0xE4BE_D777).unwrap();
+    let tok = json!({
+        "version": "1.0",
+        "model": {
+            "type": "BPE",
+            "byte_level": true,
+            "vocab": xedeek_frontend::tokenizer::build_byte_level_vocab(),
+            "merges": []
+        }
+    });
+    fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_vec(&tok).unwrap(),
+    )
+    .unwrap();
+}
+
+async fn http_post_json(addr: SocketAddr, path: &str, body: &Value) -> (StatusCode, Value) {
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = bytes::Bytes::from(serde_json::to_vec(body).unwrap());
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri(format!("http://127.0.0.1{path}"))
+        .header(hyper::header::HOST, "127.0.0.1")
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(payload))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let raw = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    (status, serde_json::from_slice(&raw).unwrap())
+}
+
+#[tokio::test]
+async fn daemon_serves_real_cpu_embedding_model_with_zero_vram() {
+    let tmp = tempdir().unwrap();
+    let xdg = isolated_xdg(tmp.path());
+    let model_dir = tmp.path().join("tiny-qwen3-embed");
+    write_tiny_embed_checkpoint(&model_dir);
+
+    let mut reg = ModelRegistry::new();
+    reg.insert("tiny-embed", ModelSpec::new(&model_dir))
+        .unwrap();
+    let cfg = DaemonConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        embedding_models: vec!["tiny-embed".into()],
+        moe_cpu_threads: 2,
+        ..DaemonConfig::default()
+    };
+
+    let handle = start_daemon_supervisor(
+        cfg,
+        reg,
+        xdg.clone(),
+        PathBuf::from(env!("CARGO_BIN_EXE_xedeek")),
+        false,
+        xdg_config_loader(xdg.clone()),
+    )
+    .await
+    .expect("start standalone CPU embedding daemon without GPU");
+
+    let (ready_st, ready_body) = http_get_json(handle.addr, "/ready").await;
+    assert_eq!(ready_st, StatusCode::OK);
+    assert_eq!(ready_body["status"], "ready");
+    assert_eq!(ready_body["embedding_models"], json!(["tiny-embed"]));
+
+    let (models_st, models_body) = http_get_json(handle.addr, "/v1/models").await;
+    assert_eq!(models_st, StatusCode::OK);
+    assert_eq!(models_body["data"][0]["id"], "tiny-embed");
+    assert_eq!(models_body["data"][0]["vram_bytes"], 0);
+    assert_eq!(models_body["data"][0]["dimensions"], 128);
+
+    let (emb_st, emb_body) = http_post_json(
+        handle.addr,
+        "/v1/embeddings",
+        &json!({
+            "model": "tiny-embed",
+            "input": ["hello", "world"],
+            "dimensions": 64
+        }),
+    )
+    .await;
+    assert_eq!(emb_st, StatusCode::OK);
+    assert_eq!(emb_body["model"], "tiny-embed");
+    assert_eq!(emb_body["data"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        emb_body["data"][0]["embedding"].as_array().unwrap().len(),
+        64
+    );
+    assert_eq!(emb_body["usage"]["prompt_tokens"], 10);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}

@@ -269,6 +269,10 @@ pub struct DaemonRunArgs {
     /// Optional default `DC-Box` sparse KV flags (`--dc-box`, `--dc-box-min-ctx`, `--dc-box-top-k`).
     #[command(flatten)]
     pub dc_box: DcBoxCliArgs,
+    /// CPU-only embedding model(s) served on `POST /v1/embeddings` with `0 B` GPU VRAM
+    /// (registered `models.json` ID or local Safetensors/GGUF checkpoint path; repeatable).
+    #[arg(long = "embedding-model", value_name = "REF")]
+    pub embedding_models: Vec<String>,
 }
 
 /// Arguments for `xedeek pull <REPO_ID[:QUANT]>`.

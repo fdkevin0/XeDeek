@@ -54,6 +54,10 @@ define_config_with_defaults! {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
         pub default_model: Option<String>,
+        /// Optional CPU-only embedding model references (registered `models.json` IDs or local paths)
+        /// loaded on startup with `0 B` GPU VRAM for `POST /v1/embeddings`.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub embedding_models: Vec<String>,
         /// Tier-1 GPU idle timeout in seconds before entering `gt-c0` residency (default `30`).
         pub idle_timeout_secs: u64 = DEFAULT_IDLE_TIMEOUT_SECS,
         /// Tier-2 idle timeout in seconds before full runner unload (`0` = never auto-unload).
@@ -120,6 +124,10 @@ impl DaemonConfig {
                 .as_deref()
                 .is_none_or(|m| !m.trim().is_empty()),
             "daemon.default_model must not be empty when set",
+        )?;
+        ensure_valid(
+            self.embedding_models.iter().all(|m| !m.trim().is_empty()),
+            "daemon.embedding_models entries must not be empty",
         )?;
         ensure_valid(
             self.kv_cache_disk_gb.is_finite() && self.kv_cache_disk_gb >= 0.0,
@@ -301,6 +309,23 @@ impl DaemonConfig {
     pub fn set_dc_box(&mut self, dc_box: DcBoxConfig) -> Result<(), CoreError> {
         dc_box.validate()?;
         self.dc_box = Some(dc_box);
+        self.validate()
+    }
+
+    /// Returns the configured CPU-only embedding model references.
+    #[must_use]
+    pub fn embedding_models(&self) -> &[String] {
+        &self.embedding_models
+    }
+
+    /// Merges non-empty embedding model references without duplicates and validates the config.
+    pub fn add_embedding_models(&mut self, refs: &[String]) -> Result<(), CoreError> {
+        for model_ref in refs {
+            let trimmed = model_ref.trim();
+            if !trimmed.is_empty() && !self.embedding_models.iter().any(|m| m == trimmed) {
+                self.embedding_models.push(trimmed.to_owned());
+            }
+        }
         self.validate()
     }
 }

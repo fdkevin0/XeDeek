@@ -45,7 +45,7 @@ xedeek daemon install --host 127.0.0.1 --port 8080 --install-bin --enable-linger
 xedeek daemon logs -f | status | ls | use <name> [--no-spec --max-ctx 65536 --save] | unload
 ```
 
-- `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models` (SSE, tools, `image_url`, `logprobs<=20`, `json_schema`, `include_usage`, `ignore_eos`)
+- `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `GET /v1/models` (SSE, tools, `image_url`, `logprobs<=20`, `json_schema`, `include_usage`, `ignore_eos`, 0-VRAM CPU embeddings via `--embedding-model <REF>` or `daemon.json.embedding_models` with MRL `dimensions` and `float`/`base64` encoding)
 - `GET /health`, `GET /ready` (`503` on `fail_fast_on_full`), `GET /metrics`, `GET /api/metrics`, `GET /dashboard`
 - Optional auth: set `XEDEEK_API_KEY` to require `Authorization: Bearer <XEDEEK_API_KEY>` when binding non-loopback HTTP addresses.
 

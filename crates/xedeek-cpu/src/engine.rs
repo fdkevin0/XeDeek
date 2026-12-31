@@ -17,12 +17,13 @@ use crate::lowbit_gguf::{
 use crate::mxfp4_relu2::{eval_mxfp4_relu2_core, eval_mxfp4_relu2_single, Mxfp4EvalReq};
 use crate::nvfp4_avx512::{eval_nvfp4_core, eval_nvfp4_single, Nvfp4EvalReq};
 use crate::scratch::{check_y_out_f16, ScratchBuffers};
+use crate::sgemm_avx512::{sgemm_nt_packed_isa, PackedSgemmWeights, SgemmAccum, SgemmEpilogue};
 use crate::types::{
     resolve_cpu_moe_isa_for, CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuIsa,
     LowBitExpertGroup, LowBitExpertView, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
     Nvfp4ExpertGroup, Nvfp4ExpertView, Relu2ExpertGroup, Relu2ExpertView,
 };
-use xedeek_sys::{pin_current_thread, SpinPool};
+use xedeek_sys::{pin_current_thread, InferenceActiveGuard, SpinPool, SyncMutPtr};
 
 struct EngineState {
     pool: SpinPool,
@@ -608,6 +609,85 @@ impl CpuMoeEngine {
             (m, inter, hidden, gate_cap, up_cap),
             y_out_f16,
         )
+    }
+
+    /// Evaluates a packed FP32 SGEMM `Y[m, n] = A[m, k] * B_packed^T + bias` using the engine's
+    /// persistent [`SpinPool`] (sharding rows across threads when `m > 1`).
+    pub fn sgemm_nt_packed_f32(
+        &self,
+        b_packed: &PackedSgemmWeights,
+        a: &[f32],
+        m: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) -> Result<(), CpuMoeError> {
+        let (n, k) = (b_packed.n(), b_packed.k());
+        let a_req = m
+            .checked_mul(k)
+            .ok_or(CpuMoeError::InvalidArgument("m * k overflow"))?;
+        let y_req = m
+            .checked_mul(n)
+            .ok_or(CpuMoeError::InvalidArgument("m * n overflow"))?;
+        for (what, expected, actual) in [("a_f32", a_req, a.len()), ("out_f32", y_req, out.len())] {
+            if actual < expected {
+                return Err(CpuMoeError::BufferLengthMismatch {
+                    what,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        if let Some(b) = bias {
+            if b.len() < n {
+                return Err(CpuMoeError::BufferLengthMismatch {
+                    what: "bias_f32",
+                    expected: n,
+                    actual: b.len(),
+                });
+            }
+        }
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let isa = self.active_isa();
+        let bias_slice = bias.map(|b| &b[..n]);
+        if m == 1 || self.num_threads <= 1 {
+            sgemm_nt_packed_isa(
+                isa,
+                &a[..a_req],
+                b_packed,
+                m,
+                bias_slice,
+                SgemmAccum::Replace,
+                SgemmEpilogue::None,
+                &mut out[..y_req],
+            );
+            return Ok(());
+        }
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = InferenceActiveGuard::acquire();
+        let out_ptr = SyncMutPtr::new(out.as_mut_ptr());
+        st.pool.run(|tid, nt| {
+            let (r0, r1) = ((m * tid) / nt, (m * (tid + 1)) / nt);
+            if r0 >= r1 {
+                return;
+            }
+            let rows = r1 - r0;
+            // SAFETY: `[r0 * n .. r1 * n]` is strictly disjoint across worker `tid`s and bounded by `y_req <= out.len()`.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(r0 * n), rows * n) };
+            sgemm_nt_packed_isa(
+                isa,
+                &a[r0 * k..r1 * k],
+                b_packed,
+                rows,
+                bias_slice,
+                SgemmAccum::Replace,
+                SgemmEpilogue::None,
+                dst,
+            );
+        });
+        Ok(())
     }
 
     /// Evaluates CPU-side paged cold-KV FlashDecoding into caller-provided `(o_out, lse_out)` buffers.

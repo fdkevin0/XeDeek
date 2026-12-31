@@ -26,6 +26,7 @@ pub mod anthropic;
 pub mod assistant_cache;
 pub mod daemon;
 pub mod daemon_config;
+pub mod embeddings;
 pub mod engine_trait;
 mod forensics;
 pub mod openai;
@@ -42,15 +43,20 @@ pub use control_routes::{
     DaemonModelsResponse, DaemonStatusResponse, ReloadConfigResponse, UdsHttpClient,
     UdsNdjsonStream, UnloadResponse,
 };
+pub use embeddings::{
+    encode_embedding_base64, EmbeddingEncodingFormat, ValidatedEmbeddingInput,
+    ValidatedEmbeddingRequest, MAX_EMBEDDING_BATCH_SIZE,
+};
 pub use engine_trait::{
-    GenMetrics, GenerateRequest, InferenceEngine, InferenceError, MultimodalEmbedding,
-    MultimodalPayload, MultimodalSpanKey, PromptCachePlan, ResponseFormatMode, TokenBatch,
-    TokenLogprob, MAX_TOP_LOGPROBS, MIN_PREFIX_CHECKPOINT_TOKENS,
+    EmbeddingEngine, EmbeddingModelInfo, EmbeddingRequest, EmbeddingResponse, GenMetrics,
+    GenerateRequest, InferenceEngine, InferenceError, MultimodalEmbedding, MultimodalPayload,
+    MultimodalSpanKey, PromptCachePlan, ResponseFormatMode, TokenBatch, TokenLogprob,
+    MAX_TOP_LOGPROBS, MIN_PREFIX_CHECKPOINT_TOKENS,
 };
 pub use lifecycle::{
-    xdg_config_loader, ConfigLoader, DaemonState, LifecycleError, LifecycleHandle,
-    LifecycleProgressEvent, LoadRequest, ReloadConfigResult, RunnerBackend, RunnerControl,
-    RunnerExit, RunnerSpawnRequest, SpawnedRunner, UnloadRequest,
+    xdg_config_loader, ConfigLoader, DaemonState, EmbeddingSession, LifecycleError,
+    LifecycleHandle, LifecycleProgressEvent, LoadRequest, ReloadConfigResult, RunnerBackend,
+    RunnerControl, RunnerExit, RunnerSpawnRequest, SpawnedRunner, UnloadRequest,
 };
 pub use routes::{
     build_daemon_router, build_daemon_router_with_auth, build_daemon_router_with_cors,

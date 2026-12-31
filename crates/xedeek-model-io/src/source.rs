@@ -481,10 +481,11 @@ impl CheckpointSource {
                         "model.embed_tokens.weight",
                         "model.language_model.embed_tokens.weight",
                         "backbone.embeddings.weight",
+                        "embed_tokens.weight",
                     ])
                     .ok_or_else(|| {
                         HfError::MissingAsset(
-                            "missing model.embed_tokens.weight / backbone.embeddings.weight in Safetensors checkpoint".into(),
+                            "missing embed_tokens.weight / backbone.embeddings.weight in Safetensors checkpoint".into(),
                         )
                     })?;
                 load_tensor_f16_bytes(l, key)
@@ -512,6 +513,8 @@ impl CheckpointSource {
                         "model.language_model.embed_tokens"
                     } else if l.has("backbone.embeddings.weight") {
                         "backbone.embeddings"
+                    } else if l.has("embed_tokens.weight") && !l.has("model.embed_tokens.weight") {
+                        "embed_tokens"
                     } else {
                         "model.embed_tokens"
                     }
