@@ -141,7 +141,7 @@ impl MtpAdaptiveKController {
             mode,
             max_k: clamped_k,
             // Do not seed SpecRuntimeGate with DEFAULT_V0_MS: wait for real M=1 calibration or
-            // explicit `with_initial_timings` so slower models never mis-trip on a 7.65 ms prior.
+            // explicit `with_initial_timings` so slower models never falsely trip on a 7.65 ms prior.
             gate: SpecRuntimeGate::new(default_mtp_gate_config(clamped_k, None)),
             v0: EmaTiming::new(DEFAULT_V0_MS),
             v1: EmaTiming::new(DEFAULT_V1_MS),
