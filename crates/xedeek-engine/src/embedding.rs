@@ -72,7 +72,8 @@ impl CpuLinearWeight {
             PackedLinear::W4a16 { .. }
             | PackedLinear::W4a16G32Asym { .. }
             | PackedLinear::Q8 { .. }
-            | PackedLinear::Nvfp4 { .. } => Ok(Self::Quant(HostLinearWeight::try_from(packed)?)),
+            | PackedLinear::Nvfp4 { .. }
+            | PackedLinear::Fp8E4M3 { .. } => Ok(Self::Quant(HostLinearWeight::try_from(packed)?)),
             PackedLinear::F16 { weights, .. } => {
                 let f32_w = decode_f16_le_to_f32(&weights, rows * cols)?;
                 Ok(Self::PackedF32(PackedSgemmWeights::pack(
