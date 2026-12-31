@@ -93,6 +93,21 @@ async fn start_daemon_supervisor_with_device(
     device: Option<String>,
     config_loader: ConfigLoader,
 ) -> Result<DaemonHandle> {
+    let embedding_refs = daemon_cfg.embedding_models().to_vec();
+    let models_dir = daemon_cfg.effective_models_dir(&xdg);
+    let moe_cpu_threads = daemon_cfg.moe_cpu_threads;
+    let mut loaded_embeddings = Vec::with_capacity(embedding_refs.len());
+    for emb_ref in embedding_refs {
+        let reg = registry.clone();
+        let mdir = models_dir.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            load_embedding_session(&emb_ref, &reg, &mdir, moe_cpu_threads, mock_engine)
+        })
+        .await
+        .context("embedding model load task panicked")??;
+        loaded_embeddings.push(session);
+    }
+
     ensure_runtime_dir_0700(&xdg.runtime_dir).with_context(|| {
         format!(
             "failed to prepare runtime directory {}",
@@ -117,24 +132,11 @@ async fn start_daemon_supervisor_with_device(
         )
     })?;
 
-    let embedding_refs = daemon_cfg.embedding_models().to_vec();
-    let models_dir = daemon_cfg.effective_models_dir(&xdg);
-    let moe_cpu_threads = daemon_cfg.moe_cpu_threads;
-    let reg_for_embed = registry.clone();
-
     let backend =
         Arc::new(ProcessRunnerBackend::new(exe_path, xdg.clone(), mock_engine).with_device(device));
     let (state, actor_task) =
         DaemonState::start_with_xdg(daemon_cfg, registry, xdg, backend, config_loader);
-
-    for emb_ref in embedding_refs {
-        let reg = reg_for_embed.clone();
-        let mdir = models_dir.clone();
-        let session = tokio::task::spawn_blocking(move || {
-            load_embedding_session(&emb_ref, &reg, &mdir, moe_cpu_threads, mock_engine)
-        })
-        .await
-        .context("embedding model load task panicked")??;
+    for session in loaded_embeddings {
         state.register_embedding_model(session);
     }
 

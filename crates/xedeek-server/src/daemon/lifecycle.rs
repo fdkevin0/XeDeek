@@ -1423,9 +1423,10 @@ impl DaemonState {
         write_unpoison(&self.embedding_models).insert(session.model_id.clone(), session);
     }
 
-    /// Unregisters an [`EmbeddingSession`] by canonical `model_id`, returning it if present.
-    pub fn unregister_embedding_model(&self, model_id: &str) -> Option<Arc<EmbeddingSession>> {
-        write_unpoison(&self.embedding_models).remove(model_id)
+    /// Returns `true` if at least one CPU embedding model is registered on this daemon.
+    #[must_use]
+    pub fn has_embedding_models(&self) -> bool {
+        !read_unpoison(&self.embedding_models).is_empty()
     }
 
     /// Resolves a loaded [`EmbeddingSession`] by exact `model_id` or alias.

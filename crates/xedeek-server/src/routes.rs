@@ -454,16 +454,25 @@ impl InferenceEndpoint {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ModelPeek {
+    #[serde(default)]
+    model: Option<String>,
+}
+
 fn reject_embedding_model_on_chat(
     state: &DaemonState,
     metrics: &xedeek_runtime::telemetry::ServerMetrics,
     raw_body: &[u8],
     endpoint: InferenceEndpoint,
 ) -> Option<Response> {
-    let peek = serde_json::from_slice::<Value>(raw_body).ok()?;
+    if !state.has_embedding_models() {
+        return None;
+    }
+    let peek: ModelPeek = serde_json::from_slice(raw_body).ok()?;
     let req_model = peek
-        .get("model")
-        .and_then(Value::as_str)
+        .model
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     let matches_chat = state

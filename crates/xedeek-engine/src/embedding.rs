@@ -239,7 +239,7 @@ impl CpuEmbeddingEngine {
                 manifest.fp8_block_size,
             )?);
         }
-        let final_norm = load_final_norm(&source, &manifest.layer_prefix, hidden, false)?;
+        let final_norm = load_final_norm(&source, &manifest.layer_prefix, hidden)?;
 
         let rot_dim = if cfg.mixer.partial_rotary_dim > 0 {
             cfg.mixer.partial_rotary_dim as usize
@@ -699,7 +699,6 @@ fn load_final_norm(
     source: &CheckpointSource,
     layer_prefix: &str,
     hidden: usize,
-    zero_centered: bool,
 ) -> Result<Vec<f32>, EngineError> {
     let candidates: [&str; 3] = if layer_prefix == "layers." {
         [
@@ -721,7 +720,7 @@ fn load_final_norm(
         ]
     };
     let key = source.find_first(&candidates).unwrap_or(candidates[0]);
-    let w = source.load_norm_f32(key, zero_centered)?;
+    let w = source.load_norm_f32(key, false)?;
     if w.len() != hidden {
         return Err(EngineError::InvalidInput(format!(
             "{key} len {} != hidden_size {hidden}",
@@ -743,7 +742,6 @@ fn load_embed_layer(
     let kv_dim = (cfg.num_key_value_heads * cfg.head_dim) as usize;
     let head_dim = cfg.head_dim as usize;
     let inter = cfg.intermediate_size as usize;
-    let zc = false;
     let p = format!("{layer_prefix}{l}");
 
     let q_pfx = format!("{p}.self_attn.q_proj");
@@ -777,8 +775,8 @@ fn load_embed_layer(
     };
 
     let (q_norm, k_norm) = if cfg.mixer.has_qk_norm {
-        let qn = source.load_norm_f32(&format!("{p}.self_attn.q_norm.weight"), zc)?;
-        let kn = source.load_norm_f32(&format!("{p}.self_attn.k_norm.weight"), zc)?;
+        let qn = source.load_norm_f32(&format!("{p}.self_attn.q_norm.weight"), false)?;
+        let kn = source.load_norm_f32(&format!("{p}.self_attn.k_norm.weight"), false)?;
         if qn.len() != head_dim || kn.len() != head_dim {
             return Err(EngineError::InvalidInput(format!(
                 "layer {l} Q/K norm len ({}, {}) != head_dim {head_dim}",
@@ -792,7 +790,7 @@ fn load_embed_layer(
     };
 
     Ok(CpuEmbedLayer {
-        input_norm: source.load_norm_f32(&format!("{p}.input_layernorm.weight"), zc)?,
+        input_norm: source.load_norm_f32(&format!("{p}.input_layernorm.weight"), false)?,
         q_proj: load_cpu_linear(source, &q_pfx, q_dim, hidden, fp8_block)?,
         k_proj: load_cpu_linear(source, &k_pfx, kv_dim, hidden, fp8_block)?,
         v_proj: load_cpu_linear(source, &v_pfx, kv_dim, hidden, fp8_block)?,
@@ -804,7 +802,7 @@ fn load_embed_layer(
         q_norm,
         k_norm,
         post_attn_norm: source
-            .load_norm_f32(&format!("{p}.post_attention_layernorm.weight"), zc)?,
+            .load_norm_f32(&format!("{p}.post_attention_layernorm.weight"), false)?,
         gate_proj: load_cpu_linear(
             source,
             &format!("{p}.mlp.gate_proj"),
