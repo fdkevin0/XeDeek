@@ -557,3 +557,46 @@ fn mamba2_verify_rollback_plan_and_restore_replay_matches_clean_prefix() {
     assert_eq!(conv_spec, conv_clean);
     assert_eq!(ssm_spec, ssm_clean);
 }
+
+#[test]
+fn paged_nemotron_h_hot_slices_collect_moe_layers_in_compact_moe_idx_order() {
+    use super::super::ops::dhc_exec::collect_moe_hot_slices;
+    use crate::moe::HotExpertSlices;
+    use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
+
+    let mut cfg = synth_nemotron_h_cfg();
+    cfg.mixer.mamba2.pattern[3] = NemotronHLayerKind::Moe;
+    let plan = ModelPlan::from_config(&cfg).unwrap();
+    let mut env = SyntheticModelHarness::open();
+    let mut w = env.weights();
+    let layers: Vec<_> = plan
+        .layers
+        .iter()
+        .map(|lp| build_nemotron_h_layer(&mut w, &cfg, lp))
+        .collect();
+
+    let hot = collect_moe_hot_slices(&layers);
+    assert_eq!(hot.len(), 2);
+    assert_ne!(hot[0].gu_qw.addr(), 0);
+    assert_ne!(hot[1].gu_qw.addr(), 0);
+    assert_ne!(hot[0].gu_qw.addr(), hot[1].gu_qw.addr());
+    assert!(hot[0].gu_qw.arena_id().is_some() && hot[1].gu_qw.arena_id().is_some());
+
+    // L2 hot_sketch restore plans swaps indexed by compact moe_idx (0..2), never full layer idx (0..4).
+    let rcfg = ExpertResidencyConfig {
+        num_layers: 2,
+        num_experts: 4,
+        hot_capacity: 2,
+        max_swaps_per_rebalance: 2,
+        ..Default::default()
+    };
+    let mut res = ExpertResidencyTracker::new(rcfg).unwrap();
+    let seeded = res.seed_hot_sketch(&[2, 3, 2, 3], 2);
+    assert_eq!(seeded, 4);
+    let mut swaps = Vec::new();
+    res.plan_prompt_hot_fill(0, 2, &mut swaps, true).unwrap();
+    assert_ne!(swaps.len(), 0);
+    let target: HotExpertSlices = hot[swaps[0].layer_idx as usize];
+    assert_ne!(target.gu_qw.addr(), 0);
+    assert!(target.gu_qw.arena_id().is_some());
+}

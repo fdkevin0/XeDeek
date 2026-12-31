@@ -41,6 +41,22 @@
     }
   },
   "models": {
+    "nemotron-3.5-lightning-nvfp4": {
+      "display_name": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B (NVFP4)",
+      "quant": "NVFP4_G16+FP8_E4M3",
+      "hf_repo": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+      "max_ctx": 16384,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure"]
+    },
+    "nemotron-3.5-lightning-gguf-q4_0": {
+      "display_name": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B (Q4_0)",
+      "quant": "GGUF_Q4_0",
+      "hf_repo": "ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
+      "max_ctx": 32768,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure"]
+    },
     "qwen4-35b-a3b": {
       "display_name": "Qwen4-35B-A3B (ModelOpt FP4)",
       "quant": "NVFP4_G16+MXFP8_G32",

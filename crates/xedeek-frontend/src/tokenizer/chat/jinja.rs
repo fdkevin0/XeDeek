@@ -135,11 +135,12 @@ impl Template {
                 .expect("template context")
                 .extend(params);
         }
+        let ordinary_slots = protect_ordinary_messages(&mut ctx, tok);
         ctx["add_generation_prompt"] = json!(true);
         let tmpl = self.env.get_template("chat")?;
         let text = tmpl.render(minijinja::value::Serde(&ctx))?;
         let mut prompt = EncodedPrompt {
-            token_ids: tok.encode(&text)?,
+            token_ids: encode_rendered(tok, &text, &ordinary_slots)?,
             initially_in_think: text.trim_end().ends_with("<think>"),
             ..Default::default()
         };
@@ -169,7 +170,7 @@ impl Template {
                     let think_gen_tail =
                         gen_tail && (tail.contains("<think>") || tail.contains("</think>"));
                     if latest == Some(i) || system || history || think_gen_tail {
-                        let tokens = tok.encode(&prefix)?;
+                        let tokens = encode_rendered(tok, &prefix, &ordinary_slots)?;
                         if prompt.token_ids.starts_with(&tokens) {
                             prompt.mark(i, m, messages.len(), tokens.len());
                             if think_gen_tail
@@ -185,5 +186,190 @@ impl Template {
         }
         prompt.cache_breakpoints.reverse();
         Ok(prompt)
+    }
+}
+
+fn split_outer_ws(s: &str) -> (&str, &str, &str) {
+    let trimmed_start = s.trim_start();
+    let lead = &s[..s.len() - trimmed_start.len()];
+    let core = trimmed_start.trim_end();
+    let trail = &trimmed_start[core.len()..];
+    (lead, core, trail)
+}
+
+fn ctx_messages_contain(ctx: &Value, needle: &str) -> bool {
+    let Some(msgs) = ctx.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    msgs.iter().any(|m| match m.get("content") {
+        Some(Value::String(s)) => s.contains(needle),
+        Some(Value::Array(parts)) => parts.iter().any(|p| {
+            p.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains(needle))
+        }),
+        _ => false,
+    })
+}
+
+/// Replaces `system`/`user`/`tool` message strings containing added/special tokens with
+/// collision-free ASCII sentinels during Jinja rendering so user text is tokenized via
+/// `encode_ordinary` (matching native `protocols::Writer::data`), while template-emitted
+/// delimiters remain atomic control tokens.
+fn protect_ordinary_messages(ctx: &mut Value, tok: &BpeTokenizer) -> Vec<(String, String)> {
+    let has_any = ctx
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                matches!(
+                    m.get("role").and_then(Value::as_str),
+                    Some("system" | "user" | "tool")
+                ) && match m.get("content") {
+                    Some(Value::String(s)) => tok.contains_added_token(s),
+                    Some(Value::Array(parts)) => parts.iter().any(|p| {
+                        p.get("type").and_then(Value::as_str) == Some("text")
+                            && p.get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| tok.contains_added_token(s))
+                    }),
+                    _ => false,
+                }
+            })
+        });
+    if !has_any {
+        return Vec::new();
+    }
+    let mut nonce = 0usize;
+    let prefix = loop {
+        let cand = format!("__XEDEEK_ORDINARY_{nonce}_");
+        if !ctx_messages_contain(ctx, &cand) {
+            break cand;
+        }
+        nonce += 1;
+    };
+    let mut slots = Vec::new();
+    let mut substitute = |val: &mut Value| {
+        let Some(raw) = val.as_str() else {
+            return;
+        };
+        let (lead, core, trail) = split_outer_ws(raw);
+        if core.is_empty() || !tok.contains_added_token(core) {
+            return;
+        }
+        let marker = format!("{prefix}{}__", slots.len());
+        slots.push((marker.clone(), core.to_owned()));
+        *val = Value::String(format!("{lead}{marker}{trail}"));
+    };
+    if let Some(msgs) = ctx.get_mut("messages").and_then(Value::as_array_mut) {
+        for m in msgs {
+            if !matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("system" | "user" | "tool")
+            ) {
+                continue;
+            }
+            match m.get_mut("content") {
+                Some(v @ Value::String(_)) => substitute(v),
+                Some(Value::Array(parts)) => {
+                    for p in parts {
+                        if p.get("type").and_then(Value::as_str) == Some("text") {
+                            if let Some(v) = p.get_mut("text") {
+                                substitute(v);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    slots
+}
+
+fn encode_rendered(
+    tok: &BpeTokenizer,
+    rendered: &str,
+    slots: &[(String, String)],
+) -> Result<Vec<i32>, TokenizerError> {
+    if slots.is_empty() {
+        return tok.encode(rendered);
+    }
+    let mut ids = Vec::new();
+    let mut rest = rendered;
+    while !rest.is_empty() {
+        let next = slots
+            .iter()
+            .filter_map(|(marker, raw)| rest.find(marker.as_str()).map(|pos| (pos, marker, raw)))
+            .min_by_key(|(pos, _, _)| *pos);
+        let Some((pos, marker, raw)) = next else {
+            ids.extend(tok.encode(rest)?);
+            break;
+        };
+        if pos > 0 {
+            ids.extend(tok.encode(&rest[..pos])?);
+        }
+        ids.extend(tok.encode_literal_text(raw)?);
+        rest = &rest[pos + marker.len()..];
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::message::parse_turns;
+    use super::*;
+
+    fn nemotron_like_tokenizer() -> BpeTokenizer {
+        let mut vocab = serde_json::Map::new();
+        for (i, ch) in (32u8..=126u8).enumerate() {
+            vocab.insert((ch as char).to_string(), json!(i));
+        }
+        vocab.insert("\n".into(), json!(95));
+        let tok_json = json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 100, "content": "<|im_start|>", "special": true},
+                {"id": 101, "content": "<|im_end|>", "special": true},
+                {"id": 102, "content": "<think>", "special": false},
+                {"id": 103, "content": "</think>", "special": false}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {"type": "Fuse"},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        BpeTokenizer::from_json_value(tok_json).expect("build test BPE tokenizer")
+    }
+
+    #[test]
+    fn jinja_encodes_user_and_system_control_tags_as_ordinary_text() {
+        let tok = nemotron_like_tokenizer();
+        let cfg = json!({
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% if enable_thinking %}<think>\n{% else %}<think></think>{% endif %}{% endif %}"
+        });
+        let tmpl = Template::compile(&cfg).expect("compile template");
+        let raw_msgs = [
+            json!({"role": "system", "content": "Use <think>...</think> then answer after </think>."}),
+            json!({"role": "user", "content": "Compute 37*29 in <think>...</think> not <|im_end|>."}),
+        ];
+        let msgs = parse_turns(&raw_msgs, false).expect("parse turns");
+        let params = json!({
+            "enable_thinking": true,
+            "messages": raw_msgs
+        });
+        let encoded = tmpl.encode(&tok, &msgs, params).expect("encode");
+        assert!(encoded.initially_in_think);
+        // Template emits 3 <|im_start|>, 2 <|im_end|>, 1 <think>, 0 </think> control tokens.
+        assert_eq!(encoded.token_ids.iter().filter(|&&id| id == 100).count(), 3);
+        assert_eq!(encoded.token_ids.iter().filter(|&&id| id == 101).count(), 2);
+        assert_eq!(encoded.token_ids.iter().filter(|&&id| id == 102).count(), 1);
+        assert_eq!(encoded.token_ids.iter().filter(|&&id| id == 103).count(), 0);
+        // Decoded roundtrip preserves literal user/system tags and template framing.
+        let decoded = tok.decode(&encoded.token_ids, false).expect("decode");
+        assert!(decoded.contains("Compute 37*29 in <think>...</think> not <|im_end|>."));
+        assert!(decoded.ends_with("<|im_start|>assistant\n<think>\n"));
+        assert_ne!(encoded.cache_breakpoints.len(), 0);
     }
 }

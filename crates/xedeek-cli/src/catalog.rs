@@ -46,6 +46,21 @@ pub struct CuratedModel {
 /// Authoritative curated short-alias table (all repo IDs verified in `benchmarks/matrix.json`).
 pub const CURATED_MODELS: &[CuratedModel] = &[
     CuratedModel {
+        alias: "nemotron-3.5-lightning",
+        extra_aliases: &["nemotron-3.5-lightning-nvfp4", "nemotron-3.5-30b"],
+        display_name: "NVIDIA-Nemotron-3.5-Lightning-30B-A3B",
+        hf_repo: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+        quant: "NVFP4_G16+FP8_E4M3",
+        min_vram_gib: 16,
+        min_ram_gib: 24,
+        peak_vram_gib: 15.43,
+        ctx_8g: 0,
+        ctx_16g: 16_384,
+        ctx_high: 32_768,
+        summary:
+            "Hybrid Mamba-2 + ReLU2 MoE (94.0 tok/s d0 / 89.1 tok/s d16k, 114/128 experts hot, native NVFP4+FP8)",
+    },
+    CuratedModel {
         alias: "qwen4-35b",
         extra_aliases: &["qwen4-35b-a3b"],
         display_name: "Qwen4-35B-A3B",
@@ -521,6 +536,18 @@ mod tests {
 
     #[test]
     fn curated_aliases_resolve_canonical_repos_case_insensitively() {
+        let nemotron =
+            resolve_curated_alias("nemotron-3.5-lightning").expect("nemotron-3.5-lightning");
+        assert_eq!(
+            nemotron.hf_repo,
+            "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
+        );
+        assert_eq!(nemotron.quant, "NVFP4_G16+FP8_E4M3");
+        assert_eq!(
+            resolve_curated_alias("NEMOTRON-3.5-LIGHTNING-NVFP4").map(|m| m.hf_repo),
+            Some(nemotron.hf_repo)
+        );
+
         let qwen4 = resolve_curated_alias("qwen4-35b").expect("qwen4-35b");
         assert_eq!(qwen4.hf_repo, "nvidia/Qwen4-35B-A3B-FP4-Local");
         assert_eq!(qwen4.quant, "NVFP4_G16+MXFP8_G32");

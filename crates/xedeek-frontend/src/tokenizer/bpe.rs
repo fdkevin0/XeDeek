@@ -171,6 +171,14 @@ impl BpeTokenizer {
             .collect()
     }
 
+    /// Returns `true` when `text` contains any declared added/special token string.
+    pub(super) fn contains_added_token(&self, text: &str) -> bool {
+        self.inner
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .any(|(_, t)| !t.content.is_empty() && text.contains(t.content.as_str()))
+    }
+
     /// Encodes `text` into token IDs (matching added/special tokens atomically).
     pub fn encode(&self, text: &str) -> Result<Vec<i32>, TokenizerError> {
         self.encode_with(text, &EncodeOptions::no_specials())
@@ -182,6 +190,42 @@ impl BpeTokenizer {
             text,
             &EncodeOptions::no_specials().with_encode_special_tokens(true),
         )
+    }
+
+    /// Encode user/system/tool message text in Jinja templates without matching any `added_tokens`
+    /// (including `special: false` chat control tags such as `<think>` / `</think>`).
+    pub(super) fn encode_literal_text(&self, text: &str) -> Result<Vec<i32>, TokenizerError> {
+        let opts = EncodeOptions::no_specials().with_encode_special_tokens(true);
+        let non_special: Vec<String> = self
+            .inner
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .filter_map(|(_, t)| {
+                (!t.special && t.content.chars().count() >= 2 && text.contains(t.content.as_str()))
+                    .then_some(t.content)
+            })
+            .collect();
+        if non_special.is_empty() {
+            return self.encode_with(text, &opts);
+        }
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let next = non_special
+                .iter()
+                .filter_map(|tok| rest.find(tok.as_str()).map(|pos| (pos, tok.as_str())))
+                .min_by_key(|&(pos, tok)| pos + tok.len());
+            let Some((pos, tok)) = next else {
+                out.extend(self.encode_with(rest, &opts)?);
+                break;
+            };
+            // Split strictly before the final char of `tok` (e.g. `<think` | `>`) so the added
+            // vocabulary cannot match `tok` while preserving natural preceding BPE merges.
+            let split = pos + tok.char_indices().last().map_or(1, |(idx, _)| idx);
+            out.extend(self.encode_with(&rest[..split], &opts)?);
+            rest = &rest[split..];
+        }
+        Ok(out)
     }
 
     fn encode_with(&self, text: &str, options: &EncodeOptions) -> Result<Vec<i32>, TokenizerError> {

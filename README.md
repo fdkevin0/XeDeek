@@ -5,7 +5,7 @@ Pure Safe Rust LLM inference engine (`7/10` `#![forbid(unsafe_code)]`) for Intel
 ## Highlights
 
 - **Zero-UMD `Direct-xe` default**: Speaks directly to Linux `xe.ko` (`acm-g10` / `bmg-g21`) with embedded `XZFB` AOT kernel packs — no `libsycl`, no Python runtime, and no `intel-level-zero-gpu` / `libze_loader.so.1` required (`spir64` Level Zero JIT fallback included).
-- **Direct HF Safetensors & GGUF v2/v3 ("What You Pull Is What You Run", unified HF Hub cache)**: Zero-copy shares the standard HuggingFace Hub cache (`$HUGGINGFACE_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`) with `hf`/`transformers`/`vLLM`, running pre-quantized checkpoints natively without silent lossy W4/W3 downgrade or `MXFP8 -> Q8_0` transcoding — NVIDIA ModelOpt `MIXED_PRECISION` (`NVFP4_G16+MXFP8_G32`), AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), native GGUF (`Q6_K`/`Q5_K`/`Q4_K`/`IQ4_XS`/`Q3_K`/`IQ3_XXS`/`IQ3_S`/`Q2_K`/`Q2_0`/`IQ2_*`/`MXFP4` + mixed-RCO layers + embedded `blk.{N}.*` MTP), `MXFP4_G32+F16`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, and native Embedded MTP / `DFlash` / `DFlash2` / `EAGLE-3`.
+- **Direct HF Safetensors & GGUF v2/v3 ("What You Pull Is What You Run", unified HF Hub cache)**: Zero-copy shares the standard HuggingFace Hub cache (`$HUGGINGFACE_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`) with `hf`/`transformers`/`vLLM`, running pre-quantized checkpoints natively without silent lossy W4/W3 downgrade or `MXFP8`/`FP8` transcoding — NVIDIA ModelOpt `MIXED_PRECISION` (`NVFP4_G16+MXFP8_G32`, `NVFP4_G16+FP8_E4M3` including hybrid Mamba-2 + ReLU² MoE `nemotron_h`), `compressed-tensors` mixed-precision (`NVFP4_G16+FP8_E4M3`) & model-agnostic `MoNE` (`mone_retained_experts.json`), AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), native GGUF (`Q6_K`/`Q5_K`/`Q4_K`/`Q4_0`/`IQ4_XS`/`Q3_K`/`IQ3_XXS`/`IQ3_S`/`Q2_K`/`Q2_0`/`IQ2_*`/`MXFP4` + mixed-RCO layers + embedded `blk.{N}.*` MTP), `MXFP4_G32+F16`, `NVFP4_G16`, GPTQ, FP8/BF16, and native Embedded MTP / `DFlash` / `DFlash2` / `EAGLE-3`.
 - **Single self-contained binary**: CalVer (`v0.YYYYMMDD.N`) release with `xedeek self update` (SHA-256 verified + automatic `.prev` rollback), `xedeek models --recommend`, and `xedeek run <alias>`.
 
 ## Quick Start
@@ -30,7 +30,7 @@ Or run the zero-UMD distroless container directly (`ghcr.io/fdkevin0/xedeek`, no
 docker run --device=/dev/dri -p 8080:8080 ghcr.io/fdkevin0/xedeek
 ```
 
-Need a recommendation for your GPU VRAM and host RAM? Run `xedeek models --recommend`, or inspect curated aliases (`qwen4-35b`, `qwen3.5-35b`, `qwen3-coder-30b`, `nemochonk-nano`, `glm-4.7-flash`, `gpt-oss-20b`, `qwen3-8b`).
+Need a recommendation for your GPU VRAM and host RAM? Run `xedeek models --recommend`, or inspect curated aliases (`nemotron-3.5-lightning`, `qwen4-35b`, `qwen3.5-35b`, `qwen3-coder-30b`, `nemochonk-nano`, `glm-4.7-flash`, `gpt-oss-20b`, `qwen3-8b`).
 
 ## Headline Benchmarks (Intel Arc A770 16GB)
 
@@ -38,6 +38,8 @@ Verified Zero-UMD `Direct-xe` (`a770-16g-zen4`: Arc A770 16GB + Ryzen 5 7500F / 
 
 | Model | Alias / Pull | Quant | Host | `pp512` | `tg128@d0` | `tg128@d4096` | Peak VRAM | Qualify |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| [`NVIDIA-Nemotron-3.5-Lightning-30B-A3B (NVFP4)`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4) | `nemotron-3.5-lightning` | `NVFP4_G16+FP8_E4M3` (Native Mamba-2+MoE) | `a770-16g-zen4` | `674.9 tok/s` | `94.0 tok/s` | `94.4 tok/s` (`89.1` d16k) | `15.43 GiB` | `—` |
+| [`NVIDIA-Nemotron-3.5-Lightning-30B-A3B (Q4_0)`](https://huggingface.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF) | `:Q4_0` | `GGUF_Q4_0` (Native Mamba-2+MoE) | `a770-16g-zen4` | `617.5 tok/s` | `85.0 tok/s` | `88.9 tok/s` (`73.3` d16k) | `15.35 GiB` | `6/6` |
 | [`Qwen4-35B-A3B (ModelOpt FP4)`](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local) | `qwen4-35b` | `NVFP4_G16+MXFP8_G32` (Native) | `a770-16g-zen4` | `728.3 tok/s` | `45.9 tok/s` | `46.3 tok/s` (`48.9` MTP) | `15.41 GiB` | `6/6` |
 | [`Qwen4-35B-A3B (ISTA Q3_K_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `:Q3_K_XXS` | `GGUF_Q3_K_XXS` (Native RCO, `256/256`) | `a770-16g-zen4` | `1,119.2 tok/s` | `85.3 tok/s` | `77.5 tok/s` (`90.4` MTP) | `12.38 GiB` | `6/6` |
 | [`Qwen4-35B-A3B (ISTA IQ3_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `:IQ3_XXS` | `GGUF_IQ3_XXS` (Native RCO, `256/256`) | `a770-16g-zen4` | `904.4 tok/s` | `88.3 tok/s` (`100.3` MTP) | `80.4 tok/s` (`90.3` MTP) | `13.63 GiB` | `6/6` |

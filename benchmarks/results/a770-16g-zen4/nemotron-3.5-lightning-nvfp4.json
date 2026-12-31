@@ -1,0 +1,30 @@
+{
+  "git_sha": "79c639f",
+  "hardware": {
+    "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
+    "bench_16k_decode": {
+      "tg128@d16384": 89.08
+    },
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
+    "hot_cap": "114/128",
+    "weight_precision": "native (NVFP4_G16+FP8_E4M3+F16)"
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 93.96,
+      "tg128@d4096": 94.36
+    },
+    "load_s": 10.22,
+    "peak_rss_gib": 16.82,
+    "peak_vram_gib": 15.43,
+    "prefill_tok_s": {
+      "pp2048": 676.61,
+      "pp512": 674.94
+    }
+  },
+  "model": "nemotron-3.5-lightning-nvfp4",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-31T04:35:09Z"
+}

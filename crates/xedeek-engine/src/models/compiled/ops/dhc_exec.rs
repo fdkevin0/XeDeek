@@ -19,14 +19,28 @@ use crate::EngineError;
 
 use super::super::{
     args, ChannelMixerWeights, CompiledDispatchCtx, CompiledEngine, CompiledKvStore,
-    CompiledLmMode, CompiledStaticAddrs, DhcExecFlags, ExecBatch, FusedOp, SparseOverrideSource,
-    TokenMixerWeights, WsSlot,
+    CompiledLayerWeights, CompiledLmMode, CompiledStaticAddrs, DhcExecFlags, ExecBatch, FusedOp,
+    SparseOverrideSource, TokenMixerWeights, WsSlot,
 };
 use super::dhc::{
     dhc_mixer_fuses_hc, dispatch_hc_input_norm, dispatch_inject_moe_residual,
     fill_replicated_embeddings, make_packed_step, run_live_dhc_moe,
 };
 use super::{dispatch_fused_op, CompiledBackend};
+
+/// Collects MoE hot-expert weight slices in compact `moe_idx` order (`0..num_moe_layers`) across
+/// `PackedMoe` (DHC), `Moe` (Paged/MLA/Nemotron-H), and `LatentMoe` (WideResidual) layers.
+pub(crate) fn collect_moe_hot_slices(layers: &[CompiledLayerWeights]) -> Vec<HotExpertSlices> {
+    layers
+        .iter()
+        .filter_map(|l| match l.channel_mixer {
+            ChannelMixerWeights::PackedMoe(ref pm) => Some(pm.hot_experts),
+            ChannelMixerWeights::Moe(ref mw) => Some(mw.experts),
+            ChannelMixerWeights::LatentMoe(ref lm) if lm.moe_layer_idx.is_some() => Some(lm.hot),
+            _ => None,
+        })
+        .collect()
+}
 
 /// Borrowed view of host [`CompiledEngine`] resources needed by `Qwen4MtpRunner`.
 pub(crate) struct MtpHostRef<'a> {
@@ -254,13 +268,7 @@ impl CompiledEngine {
     }
 
     pub(crate) fn packed_moe_hot_slices(&self) -> Vec<HotExpertSlices> {
-        self.layers
-            .iter()
-            .map(|l| match l.channel_mixer {
-                ChannelMixerWeights::PackedMoe(ref pm) => pm.hot_experts,
-                _ => HotExpertSlices::default(),
-            })
-            .collect()
+        collect_moe_hot_slices(&self.layers)
     }
 
     pub(crate) fn apply_prompt_hot_fill(

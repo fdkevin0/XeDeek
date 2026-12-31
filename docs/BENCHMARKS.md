@@ -20,6 +20,8 @@ Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetit
 | [`NemoChonk-Nano-95B`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `MXFP4_G32` | `a770-16g-epyc` | `50.3 s` | `92.7 tok/s` | `90.2 tok/s` | `25.6 tok/s` | `25.6 tok/s` | `14.99 GiB` |
 | [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32+F16` | `a770-16g-epyc` | — | `1,412.3 tok/s` | `1,390.8 tok/s` | `110.2 tok/s` | `99.6 tok/s` | `11.08 GiB` |
 | [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `W4A16+F16` | `a770-16g-epyc` | — | `1,338.1 tok/s` | `1,096.0 tok/s` | `80.4 tok/s` | `80.8 tok/s` | `14.90 GiB` |
+| [`NVIDIA-Nemotron-3.5-Lightning-30B-A3B (NVFP4)`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4) | `NVFP4_G16+FP8_E4M3` | `a770-16g-zen4` | `10.2 s` | `674.9 tok/s` | `676.6 tok/s` | `94.0 tok/s` | `94.4 tok/s` | `15.43 GiB` |
+| [`NVIDIA-Nemotron-3.5-Lightning-30B-A3B (Q4_0)`](https://huggingface.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF) | `GGUF_Q4_0` | `a770-16g-zen4` | `11.1 s` | `617.5 tok/s` | `589.4 tok/s` | `85.0 tok/s` | `88.9 tok/s` | `15.35 GiB` |
 | [`Qwen4-35B-A3B (ModelOpt FP4)`](https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local) | `NVFP4_G16+MXFP8_G32` | `a770-16g-zen4` | `11.4 s` | `728.3 tok/s` | `811.0 tok/s` | `45.9 tok/s` | `46.2 tok/s` | `15.41 GiB` |
 | [`Qwen4-35B-A3B (ISTA Q3_K_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `GGUF_Q3_K_XXS` | `a770-16g-zen4` | `10.1 s` | `1,119.2 tok/s` | `1,111.0 tok/s` | `85.3 tok/s` | `77.5 tok/s` | `12.38 GiB` |
 | [`Qwen4-35B-A3B (ISTA IQ3_XXS)`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | `GGUF_IQ3_XXS` | `a770-16g-zen4` | `8.8 s` | `904.4 tok/s` | `900.1 tok/s` | `88.3 tok/s` | `80.4 tok/s` | `13.63 GiB` |
@@ -72,6 +74,7 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `NemoChonk-Nano-95B` | `a770-16g-epyc` | `PASS` | `6/6` | `15.00 GiB` |
 | `gpt-oss-20b` | `a770-16g-epyc` | `PASS` | `6/6` | `11.08 GiB` |
 | `GLM-4.7-Flash` | `a770-16g-epyc` | `PASS` | `6/6` | `14.93 GiB` |
+| `NVIDIA-Nemotron-3.5-Lightning-30B-A3B (Q4_0)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.35 GiB` |
 | `Qwen4-35B-A3B (ModelOpt FP4)` | `a770-16g-zen4` | `PASS` | `6/6` | `15.50 GiB` |
 | `Qwen4-35B-A3B (ISTA Q3_K_XXS)` | `a770-16g-zen4` | `PASS` | `6/6` | `12.38 GiB` |
 | `Qwen4-35B-A3B (ISTA IQ3_XXS)` | `a770-16g-zen4` | `PASS` | `6/6` | `13.63 GiB` |
