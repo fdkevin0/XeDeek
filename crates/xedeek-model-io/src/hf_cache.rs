@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::gguf::shards::{
     discover_external_ple_shard, is_external_ple_filename, is_mmproj_filename,
-    parse_split_gguf_name, ple_filename_precision_rank, resolve_gguf_shards, SplitGgufName,
+    parse_split_gguf_name, resolve_gguf_shards, SplitGgufName,
 };
 use crate::safetensors::{
     hf_snapshot_blobs_dir, resolve_contained_shard_path, validate_safe_rel_path, SafetensorsLoader,
@@ -745,17 +745,124 @@ pub fn select_gguf_repo_files(
     select_gguf_group_by_selector(&mut groups, sel)
 }
 
+const COMPANION_PLE_PRECISION_ORDER: &[&str] = &["q8_0", "bf16", "f16", "q5_1", "iq4_nl"];
+
+fn companion_ple_precision_rank(rfilename: &str) -> usize {
+    let rank_of = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        COMPANION_PLE_PRECISION_ORDER
+            .iter()
+            .position(|tag| lower.contains(tag))
+            .unwrap_or(COMPANION_PLE_PRECISION_ORDER.len())
+    };
+    let leaf = rfilename.rsplit('/').next().unwrap_or(rfilename);
+    let leaf_rank = rank_of(leaf);
+    if leaf_rank < COMPANION_PLE_PRECISION_ORDER.len() {
+        leaf_rank
+    } else {
+        rank_of(rfilename)
+    }
+}
+
 /// Selects the highest-priority standalone external `ngram`/`engram` PLE shard in a GGUF
-/// repository (`BF16 > F16 > Q8_0 > Q5_1 > IQ4_NL > other`), if present.
+/// repository (`Q8_0 > BF16 > F16 > Q5_1 > IQ4_NL > other`), if present.
 #[must_use]
 pub fn select_companion_external_ple_file(repo_files: &[RepoFileEntry]) -> Option<RepoFileEntry> {
     repo_files
         .iter()
         .filter(|e| is_external_ple_filename(&e.rfilename))
         .min_by(|a, b| {
-            ple_filename_precision_rank(&a.rfilename)
-                .cmp(&ple_filename_precision_rank(&b.rfilename))
+            companion_ple_precision_rank(&a.rfilename)
+                .cmp(&companion_ple_precision_rank(&b.rfilename))
                 .then_with(|| a.rfilename.cmp(&b.rfilename))
         })
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(rfilename: &str) -> RepoFileEntry {
+        RepoFileEntry {
+            rfilename: rfilename.to_owned(),
+            size: None,
+        }
+    }
+
+    #[test]
+    fn companion_external_ple_prefers_q8_0_over_bf16_and_f16() {
+        let ista_files = vec![
+            entry("Qwen4-35B-A3B-IQ3_XXS.gguf"),
+            entry("ngram/Qwen4-35B-A3B-ngram-BF16.gguf"),
+            entry("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"),
+        ];
+        assert_eq!(
+            select_companion_external_ple_file(&ista_files)
+                .as_ref()
+                .map(|e| e.rfilename.as_str()),
+            Some("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf")
+        );
+
+        let engram_files = vec![
+            entry("Model-IQ4_XS.gguf"),
+            entry("engram/Model-engram-f16.gguf"),
+            entry("engram/Model-engram-q8_0.gguf"),
+        ];
+        assert_eq!(
+            select_companion_external_ple_file(&engram_files)
+                .as_ref()
+                .map(|e| e.rfilename.as_str()),
+            Some("engram/Model-engram-q8_0.gguf")
+        );
+
+        let bf16_vs_f16 = vec![
+            entry("ngram/Model-ngram-F16.gguf"),
+            entry("ngram/Model-ngram-BF16.gguf"),
+            entry("ngram/Model-ngram-Q5_1.gguf"),
+        ];
+        assert_eq!(
+            select_companion_external_ple_file(&bf16_vs_f16)
+                .as_ref()
+                .map(|e| e.rfilename.as_str()),
+            Some("ngram/Model-ngram-BF16.gguf")
+        );
+
+        let single_bf16 = vec![
+            entry("Model-IQ3_XXS.gguf"),
+            entry("ngram/Model-ngram-BF16.gguf"),
+        ];
+        assert_eq!(
+            select_companion_external_ple_file(&single_bf16)
+                .as_ref()
+                .map(|e| e.rfilename.as_str()),
+            Some("ngram/Model-ngram-BF16.gguf")
+        );
+
+        let split_ple = vec![
+            entry("ngram/Model-ngram-BF16-00001-of-00002.gguf"),
+            entry("ngram/Model-ngram-BF16-00002-of-00002.gguf"),
+            entry("ngram/Model-ngram-Q8_0-00002-of-00002.gguf"),
+            entry("ngram/Model-ngram-Q8_0-00001-of-00002.gguf"),
+        ];
+        assert_eq!(
+            select_companion_external_ple_file(&split_ple)
+                .as_ref()
+                .map(|e| e.rfilename.as_str()),
+            Some("ngram/Model-ngram-Q8_0-00001-of-00002.gguf")
+        );
+    }
+
+    #[test]
+    fn explicit_selector_still_honors_bf16_external_ple_file() {
+        let bf16 = "ngram/Qwen4-35B-A3B-ngram-BF16.gguf";
+        let files = vec![
+            entry("Qwen4-35B-A3B-IQ3_XXS.gguf"),
+            entry(bf16),
+            entry("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"),
+        ];
+        let picked = select_gguf_repo_files(&files, Some(bf16)).expect("explicit BF16");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].rfilename, bf16);
+    }
 }

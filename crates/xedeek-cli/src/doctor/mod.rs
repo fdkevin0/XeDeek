@@ -818,7 +818,8 @@ fn append_bandwidth_checks(
             BaselineHealth::Degraded
         }
     };
-    (bh(d2d_ok && pcie_ok && zebin_pack_ok), bh(ram_ok))
+    // PCIe transfer bottlenecks are reported via `gpu_pcie_bw` and must not fault pure-VRAM GPU ops.
+    (bh(d2d_ok && zebin_pack_ok), bh(ram_ok))
 }
 
 fn evaluate_hardware_op_health(
@@ -1684,5 +1685,161 @@ mod tests {
             profile_outdated_reasons(&stale_bf16, &live),
             vec!["AVX512-BF16"]
         );
+    }
+
+    fn healthy_test_cpu_report() -> CpuDoctorReport {
+        use xedeek_cpu::{CpuHostInfo, CpuIsa, CpuIsaFlags};
+        use xedeek_sys::CpuIsaChoice;
+
+        CpuDoctorReport {
+            host: CpuHostInfo {
+                model: "Test CPU".into(),
+                isa_flags: CpuIsaFlags::default(),
+                active_isa: CpuIsa::Avx512,
+                visible_logical_cores: 16,
+                physical_cores: 8,
+                l3_domains: 1,
+                l3_size: "32M".into(),
+                spin_pool_threads: 8,
+            },
+            host_ram_peak_gb_s: 60.0,
+            host_ram_optimal_gb_s: 58.0,
+            optimal_moe_cpu_threads: 8,
+            recommended_w4a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
+            recommended_w3a16_isa: CpuIsaChoice::Fixed(CpuIsa::Avx512),
+            empty_launch_us: 2.0,
+            thread_scaling: vec![],
+            ple_result: None,
+            op_results: vec![],
+        }
+    }
+
+    fn test_gpu_report_with_bw(
+        d2d_gb_s: f64,
+        pcie_h2d_gb_s: f64,
+        pcie_d2h_gb_s: f64,
+    ) -> GpuDoctorReport {
+        use xedeek_gpu::GpuOpProbeSample;
+
+        GpuDoctorReport {
+            device_name: "Test Arc A770".into(),
+            vendor_id: 0x8086,
+            device_id: 0x56a0,
+            total_eus: 512,
+            core_clock_mhz: 2400,
+            timer_resolution: 52,
+            has_dedicated_bcs: true,
+            d2d_copy_gb_s: d2d_gb_s,
+            pcie_h2d_gb_s,
+            pcie_d2h_gb_s,
+            empty_launch_us: 4.0,
+            ops: vec![
+                GpuOpProbeSample {
+                    category: "gemv".into(),
+                    name: "dense_q8_gemv".into(),
+                    regime: OpRegime::MemoryBandwidth,
+                    bytes_per_launch: 4_000_000,
+                    num_slots: 12,
+                    pool_mib: 48.0,
+                    median_us: 17.5,
+                    min_us: 17.0,
+                    p90_us: 18.0,
+                    achieved_gb_s: 228.6,
+                    pct_of_d2d_bw: 65.9,
+                    correctness: None,
+                },
+                GpuOpProbeSample {
+                    category: "ssm_gdn".into(),
+                    name: "gdn_recurrent_m1".into(),
+                    regime: OpRegime::ReadWriteSymmetric,
+                    bytes_per_launch: 4_000_000,
+                    num_slots: 12,
+                    pool_mib: 48.0,
+                    median_us: 20.0,
+                    min_us: 19.5,
+                    p90_us: 20.5,
+                    achieved_gb_s: 200.0,
+                    pct_of_d2d_bw: 57.7,
+                    correctness: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn slow_pcie_does_not_fault_pure_vram_gpu_ops() {
+        let cpu = healthy_test_cpu_report();
+        let gpu = test_gpu_report_with_bw(346.7, 14.0, 1.96);
+
+        let mut env_checks = Vec::new();
+        let (gpu_base, cpu_base) = append_bandwidth_checks(&cpu, &gpu, true, &mut env_checks);
+        assert_eq!(
+            (gpu_base, cpu_base),
+            (BaselineHealth::Healthy, BaselineHealth::Healthy)
+        );
+
+        let d2d_check = env_checks
+            .iter()
+            .find(|c| c.name == "gpu_d2d_bw")
+            .expect("gpu_d2d_bw check");
+        assert_eq!(d2d_check.status, EnvCheckStatus::Ok);
+
+        let pcie_check = env_checks
+            .iter()
+            .find(|c| c.name == "gpu_pcie_bw")
+            .expect("gpu_pcie_bw check");
+        assert_eq!(pcie_check.status, EnvCheckStatus::Fail);
+        assert!(pcie_check.remediation.is_some());
+
+        let prof = build_hardware_profile(
+            &cpu,
+            &gpu,
+            "xe".into(),
+            true,
+            vec![],
+            "2026-12-31T00:00:00Z".into(),
+        );
+        let summary = DoctorSummary::from_diagnostics(&prof.env_checks, &prof.op_health);
+        assert_eq!(prof.op_health.len(), 2);
+        assert_eq!(prof.op_health[0].status, OpHealthStatus::Ok);
+        assert_eq!(prof.op_health[1].status, OpHealthStatus::Ok);
+        assert_eq!(summary.op_fault, 0);
+        assert_eq!(summary.op_ok, 2);
+    }
+
+    #[test]
+    fn degraded_d2d_or_zebin_pack_still_degrades_gpu_baseline() {
+        let cpu = healthy_test_cpu_report();
+
+        let slow_d2d_gpu = test_gpu_report_with_bw(90.0, 24.0, 24.0);
+        let mut checks_d2d = Vec::new();
+        let (gpu_base_d2d, _) = append_bandwidth_checks(&cpu, &slow_d2d_gpu, true, &mut checks_d2d);
+        assert_eq!(gpu_base_d2d, BaselineHealth::Degraded);
+        let prof_d2d = build_hardware_profile(
+            &cpu,
+            &slow_d2d_gpu,
+            "xe".into(),
+            true,
+            vec![],
+            "2026-12-31T00:00:00Z".into(),
+        );
+        assert_eq!(prof_d2d.op_health[0].status, OpHealthStatus::Fault);
+        assert_eq!(prof_d2d.op_health[1].status, OpHealthStatus::Fault);
+
+        let fast_gpu = test_gpu_report_with_bw(346.7, 24.0, 24.0);
+        let mut checks_zebin = Vec::new();
+        let (gpu_base_zebin, _) =
+            append_bandwidth_checks(&cpu, &fast_gpu, false, &mut checks_zebin);
+        assert_eq!(gpu_base_zebin, BaselineHealth::Degraded);
+        let prof_zebin = build_hardware_profile(
+            &cpu,
+            &fast_gpu,
+            "xe".into(),
+            false,
+            vec![],
+            "2026-12-31T00:00:00Z".into(),
+        );
+        assert_eq!(prof_zebin.op_health[0].status, OpHealthStatus::Fault);
+        assert_eq!(prof_zebin.op_health[1].status, OpHealthStatus::Fault);
     }
 }

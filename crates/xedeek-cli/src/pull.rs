@@ -491,7 +491,21 @@ fn plan_gguf_download(
     });
     if !explicit_aux {
         if let Some(ple) = select_companion_external_ple_file(repo_files) {
-            if !patterns.contains(&ple.rfilename) {
+            if let Some(Ok(SplitGgufName { base, .. })) = parse_split_gguf_name(&ple.rfilename) {
+                let mut shards: Vec<(u32, String)> = repo_files
+                    .iter()
+                    .filter_map(|e| match parse_split_gguf_name(&e.rfilename) {
+                        Some(Ok(s)) if s.base == base => Some((s.index, e.rfilename.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                shards.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, rfile) in shards {
+                    if !patterns.contains(&rfile) {
+                        patterns.push(rfile);
+                    }
+                }
+            } else if !patterns.contains(&ple.rfilename) {
                 patterns.push(ple.rfilename);
             }
         }
@@ -791,6 +805,65 @@ mod tests {
         assert_eq!(
             strip_modelscope_prefix("Qwen/Qwen3-8B:Q4_K_M"),
             ("Qwen/Qwen3-8B:Q4_K_M", false)
+        );
+    }
+
+    #[test]
+    fn plan_gguf_download_prefers_q8_0_companion_ple_and_honors_explicit_file() {
+        let mk = |rfilename: &str| RepoFileEntry {
+            rfilename: rfilename.to_owned(),
+            size: None,
+        };
+        let bf16 = "ngram/Qwen4-35B-A3B-ngram-BF16.gguf";
+        let files = vec![
+            mk("Qwen4-35B-A3B-IQ3_XXS.gguf"),
+            mk("Qwen4-35B-A3B-Q4_K_M.gguf"),
+            mk(bf16),
+            mk("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"),
+        ];
+
+        let (repo, sel_q) = split_pull_repo_and_selector(
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS",
+            None,
+            None,
+        )
+        .unwrap();
+        let (patterns_auto, entry_auto) = plan_gguf_download(repo, &files, sel_q).unwrap();
+        assert_eq!(entry_auto.as_deref(), Some("Qwen4-35B-A3B-IQ3_XXS.gguf"));
+        assert_eq!(
+            patterns_auto,
+            vec![
+                "Qwen4-35B-A3B-IQ3_XXS.gguf",
+                "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+            ]
+        );
+
+        let (repo_f, sel_f) = split_pull_repo_and_selector(
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+            None,
+            Some(bf16),
+        )
+        .unwrap();
+        let (patterns_explicit, entry_explicit) =
+            plan_gguf_download(repo_f, &files, sel_f).unwrap();
+        assert_eq!(entry_explicit.as_deref(), Some(bf16));
+        assert_eq!(patterns_explicit, vec![bf16]);
+
+        let split_files = vec![
+            mk("Qwen4-35B-A3B-IQ3_XXS.gguf"),
+            mk("ngram/Qwen4-35B-A3B-ngram-BF16-00001-of-00002.gguf"),
+            mk("ngram/Qwen4-35B-A3B-ngram-BF16-00002-of-00002.gguf"),
+            mk("ngram/Qwen4-35B-A3B-ngram-Q8_0-00002-of-00002.gguf"),
+            mk("ngram/Qwen4-35B-A3B-ngram-Q8_0-00001-of-00002.gguf"),
+        ];
+        let (patterns_split, _) = plan_gguf_download(repo, &split_files, Some("IQ3_XXS")).unwrap();
+        assert_eq!(
+            patterns_split,
+            vec![
+                "Qwen4-35B-A3B-IQ3_XXS.gguf",
+                "ngram/Qwen4-35B-A3B-ngram-Q8_0-00001-of-00002.gguf",
+                "ngram/Qwen4-35B-A3B-ngram-Q8_0-00002-of-00002.gguf"
+            ]
         );
     }
 }
