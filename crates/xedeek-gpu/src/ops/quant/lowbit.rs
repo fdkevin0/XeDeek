@@ -321,7 +321,11 @@ impl LowBitKernels<'_> {
             256,
         )?;
         let num_tiles = p.inter / 16;
-        let wgs_per_group = ceil_div(num_tiles, 16);
+        let num_k_groups = p.hidden / 256;
+        let wgs_no_sk = p.num_groups * ceil_div(num_tiles, 16);
+        let use_verify =
+            num_k_groups >= 8 && (p.group_stride <= 4 || (p.num_groups <= 64 && wgs_no_sk <= 256));
+        let wgs_per_group = ceil_div(num_tiles, if use_verify { 2 } else { 16 });
         let lut = self.resolve_lut(lut_off)?;
         let params = MoeLowBitGroupedParams {
             x: p.x,
@@ -341,25 +345,30 @@ impl LowBitKernels<'_> {
             num_groups: p.num_groups,
             group_stride: p.group_stride,
             num_tiles,
-            num_k_groups: p.hidden / 256,
+            num_k_groups,
             out_dim: p.inter,
             k_dim: p.hidden,
             gate_cap: p.act_p0,
             up_cap: p.act_p1,
             flags,
         };
+        let hot = if use_verify {
+            HotKernel::MoeLowBitGateUpGroupedVerify { fam }
+        } else {
+            HotKernel::MoeLowBitGateUpGrouped { fam }
+        };
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::MoeLowBitGateUpGrouped { fam },
+            self.0, sink, hot: hot,
             1d(16, (p.num_groups * wgs_per_group) as u32), &params, signal, wait
         )
     }
 
-    /// Launch grouped multi-token XMX DPAS low-bit MoE Down Stage-1 (pair with `MoeW4a16DownReduceStage2`).
-    pub fn moe_grouped_down_stage1<S: ComputeSink + ?Sized>(
-        &self,
+    fn moe_grouped_down_stage1_inner<S: ComputeSink + ?Sized>(
+        self,
         sink: &mut S,
         fmt: ExpertQuant,
         p: &MoeGroupedDownStage1Params,
+        m_hint: Option<i32>,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -373,7 +382,13 @@ impl LowBitKernels<'_> {
             256,
         )?;
         let num_tiles = p.hidden / 16;
-        let wgs_per_group = ceil_div(num_tiles, 16);
+        let num_k_groups = p.inter / 256;
+        let small_m = match m_hint {
+            Some(m) => m <= 4 || (m <= 8 && p.num_groups <= 64),
+            None => p.group_stride <= 4 || p.num_groups <= 64,
+        };
+        let use_verify = num_k_groups >= 2 && small_m;
+        let wgs_per_group = ceil_div(num_tiles, if use_verify { 8 } else { 16 });
         let lut = self.resolve_lut(lut_off)?;
         let params = MoeLowBitGroupedParams {
             x: p.x_mid,
@@ -392,17 +407,34 @@ impl LowBitKernels<'_> {
             num_groups: p.num_groups,
             group_stride: p.group_stride,
             num_tiles,
-            num_k_groups: p.inter / 256,
+            num_k_groups,
             out_dim: p.hidden,
             k_dim: p.inter,
             gate_cap: 0.0,
             up_cap: 0.0,
             flags,
         };
+        let hot = if use_verify {
+            HotKernel::MoeLowBitDownGroupedVerifyStage1 { fam }
+        } else {
+            HotKernel::MoeLowBitDownGroupedStage1 { fam }
+        };
         dispatch_pod!(
-            self.0, sink, hot: HotKernel::MoeLowBitDownGroupedStage1 { fam },
+            self.0, sink, hot: hot,
             1d(16, (p.num_groups * wgs_per_group) as u32), &params, signal, wait
         )
+    }
+
+    /// Launch grouped multi-token XMX DPAS low-bit MoE Down Stage-1 (pair with `MoeW4a16DownReduceStage2`).
+    pub fn moe_grouped_down_stage1<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        fmt: ExpertQuant,
+        p: &MoeGroupedDownStage1Params,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        self.moe_grouped_down_stage1_inner(sink, fmt, p, None, signal, wait)
     }
 
     /// Launch complete 2-stage grouped multi-token low-bit MoE Down + FP32 Stage-2 reduction.
@@ -415,7 +447,7 @@ impl LowBitKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        self.moe_grouped_down_stage1(sink, fmt, s1, None, wait)?;
+        self.moe_grouped_down_stage1_inner(sink, fmt, s1, Some(r.m), None, wait)?;
         sink.append_barrier()?;
         MoeKernels::new(self.0).moe_w4a16_down_reduce_stage2(sink, r, signal, &[])
     }

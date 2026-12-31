@@ -2,9 +2,10 @@
 //! `W4a16Kernels`, `W4a16G32AsymKernels`, `Mxfp4Kernels`, `Nvfp4Kernels`, and `MoeKernels`.
 
 use super::{load_catalog, Fixture};
+use xedeek_core::ExpertQuant;
 use xedeek_gpu::{
     DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, DenseQuantLinearArgs, F16Epilogue,
-    F16LinearArgs, GptOssRouterArgs, KernelCatalog, MoeBuildPrefillHotMetaParams,
+    F16LinearArgs, GptOssRouterArgs, KernelCatalog, LowBitKernels, MoeBuildPrefillHotMetaParams,
     MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
     MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams,
     MoeM1GateUpParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
@@ -631,6 +632,131 @@ fn mxfp4_and_nvfp4_ops_validate_against_schema() {
     let (cat, strict) = load_catalog();
     let mut fx = Fixture::new(strict);
     run_mxfp4_and_nvfp4(&cat, &mut fx);
+    assert!(fx.sink.launch_count() > 0);
+}
+
+struct LowBitGroupedCase {
+    ng: i32,
+    gs: i32,
+    m: i32,
+    inter: i32,
+    hidden: i32,
+    gu: (&'static str, u32),
+    dn: (&'static str, u32),
+}
+
+const LOWBIT_MOE_GROUPED_CASES: &[LowBitGroupedCase] = &[
+    LowBitGroupedCase {
+        ng: 16,
+        gs: 8,
+        m: 2,
+        inter: 512,
+        hidden: 2048,
+        gu: ("gate_up_grouped_verify", 256),
+        dn: ("down_grouped_verify_stage1", 256),
+    },
+    LowBitGroupedCase {
+        ng: 24,
+        gs: 3,
+        m: 3,
+        inter: 512,
+        hidden: 2048,
+        gu: ("gate_up_grouped_verify", 384),
+        dn: ("down_grouped_verify_stage1", 384),
+    },
+    LowBitGroupedCase {
+        ng: 32,
+        gs: 8,
+        m: 4,
+        inter: 512,
+        hidden: 2048,
+        gu: ("gate_up_grouped_verify", 512),
+        dn: ("down_grouped_verify_stage1", 512),
+    },
+    LowBitGroupedCase {
+        ng: 288,
+        gs: 8,
+        m: 64,
+        inter: 512,
+        hidden: 2048,
+        gu: ("gate_up_grouped_xmx", 576),
+        dn: ("down_grouped_xmx_stage1", 2304),
+    },
+    LowBitGroupedCase {
+        ng: 16,
+        gs: 8,
+        m: 2,
+        inter: 256,
+        hidden: 512,
+        gu: ("gate_up_grouped_xmx", 16),
+        dn: ("down_grouped_xmx_stage1", 32),
+    },
+];
+
+fn run_lowbit_moe_grouped(cat: &KernelCatalog, fx: &mut Fixture) {
+    let lut_base = cat.lowbit_lut_addr(0).unwrap();
+    fx.sink
+        .register_range(
+            "lowbit_lut",
+            lut_base,
+            xedeek_core::quant::lowbit_luts::LOWBIT_LUT_TOTAL_BYTES as u64,
+        )
+        .unwrap();
+    let lb = LowBitKernels::new(cat);
+    let (b, g) = (fx.b, fx.grp);
+    for fmt in [
+        ExpertQuant::Iq4Xs,
+        ExpertQuant::Q3K,
+        ExpertQuant::Iq3Xxs,
+        ExpertQuant::Iq3S,
+        ExpertQuant::Q2K,
+        ExpertQuant::Q2_0,
+        ExpertQuant::Iq2Xxs,
+        ExpertQuant::Iq2Xs,
+        ExpertQuant::Iq2S,
+    ] {
+        for c in LOWBIT_MOE_GROUPED_CASES {
+            let gu = pod!(MoeGroupedGateUpParams; x => b[0], experts_qw => b[1], experts_sc => b[2], group_slots => g[0], group_tok_cnt => g[1], group_tok_ids => g[2], group_pair_ids => g[3], out_mid => b[4], num_groups => c.ng, group_stride => c.gs, inter => c.inter, hidden => c.hidden);
+            dispatched!(
+                fx,
+                lb.moe_grouped_gate_up_swiglu(&mut fx.sink, fmt, &gu, None, &[])
+            );
+            let gu_l = fx.sink.last_launch().unwrap();
+            assert!(
+                gu_l.kernel_name.contains(c.gu.0),
+                "{fmt:?} ng={} gs={}: expected `{}`, got `{}`",
+                c.ng,
+                c.gs,
+                c.gu.0,
+                gu_l.kernel_name
+            );
+            assert_eq!(gu_l.group_count.x, c.gu.1);
+
+            let dn = pod!(MoeGroupedDownStage1Params; x_mid => b[4], experts_qw => b[1], experts_sc => b[2], group_slots => g[0], group_tok_cnt => g[1], group_pair_ids => g[3], group_tok_wts => g[4], pair_out_half => b[5], num_groups => c.ng, group_stride => c.gs, hidden => c.hidden, inter => c.inter);
+            let red = args!(MoeDownReduceArgs; pair_out_half => b[5], tok_hot_cnt => b[8], tok_hot_pair_ids => b[9], y => b[6], m => c.m, top_k => 8, hidden => c.hidden, residual_add => Some(b[7]));
+            dispatched!(
+                fx,
+                lb.moe_grouped_down_accum(&mut fx.sink, fmt, &dn, &red, None, &[])
+            );
+            let dn_l = &fx.sink.launches()[fx.sink.launch_count() - 2];
+            assert!(
+                dn_l.kernel_name.contains(c.dn.0),
+                "{fmt:?} m={} ng={}: expected `{}`, got `{}`",
+                c.m,
+                c.ng,
+                c.dn.0,
+                dn_l.kernel_name
+            );
+            assert_eq!(dn_l.group_count.x, c.dn.1);
+        }
+    }
+}
+
+#[test]
+fn lowbit_moe_grouped_verify_and_prefill_validate_against_schema() {
+    let (cat, strict) = load_catalog();
+    let mut fx = Fixture::new(strict);
+    run_lowbit_moe_grouped(&cat, &mut fx);
     assert!(fx.sink.launch_count() > 0);
 }
 

@@ -46,13 +46,35 @@ inline sycl::event launch_moe_lowbit_down_grouped_xmx_stage1(
           SYCL_ESIMD_KERNEL { lowbit::moe_lowbit_grouped_xmx_body<Policy, false>(it, p); });
 }
 
+template <typename Policy, int SPLIT_K>
+inline sycl::event launch_moe_lowbit_gate_up_grouped_verify(
+    sycl::queue& q, const ::xedeek::MoeLowBitGroupedParams& p) {
+  return q.parallel_for(
+      esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups * p.wgs_per_group), 16u),
+      [p](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        lowbit::moe_lowbit_grouped_verify_body<Policy, true, SPLIT_K>(it, p);
+      });
+}
+
+template <typename Policy, int SPLIT_K>
+inline sycl::event launch_moe_lowbit_down_grouped_verify_stage1(
+    sycl::queue& q, const ::xedeek::MoeLowBitGroupedParams& p) {
+  return q.parallel_for(
+      esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups * p.wgs_per_group), 16u),
+      [p](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        lowbit::moe_lowbit_grouped_verify_body<Policy, false, SPLIT_K>(it, p);
+      });
+}
+
 template <typename Policy>
 inline void anchor_moe_lowbit_policy(void (**&out)()) {
   anchor_fns(out, &launch_moe_lowbit_gate_up_swiglu<Policy, 1>,
              &launch_moe_lowbit_gate_up_swiglu<Policy, 8>, &launch_moe_lowbit_down_accum<Policy, 1>,
              &launch_moe_lowbit_down_accum<Policy, 2>,
              &launch_moe_lowbit_gate_up_grouped_xmx<Policy>,
-             &launch_moe_lowbit_down_grouped_xmx_stage1<Policy>);
+             &launch_moe_lowbit_down_grouped_xmx_stage1<Policy>,
+             &launch_moe_lowbit_gate_up_grouped_verify<Policy, 8>,
+             &launch_moe_lowbit_down_grouped_verify_stage1<Policy, 2>);
 }
 
 void anchor_moe_lowbit_kernels(void (**out)()) {

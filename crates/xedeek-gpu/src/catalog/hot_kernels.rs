@@ -16,6 +16,14 @@ const GQA_FLASH: [i32; 3] = [2, 4, 5];
 const M_148: [usize; 3] = [1, 4, 8];
 const M_48: [usize; 2] = [4, 8];
 const M_14: [usize; 2] = [1, 4];
+const MOE_LOWBIT_POLICIES: [&str; 6] = [
+    "11Iq4XsPolicy",
+    "9Q3KPolicy",
+    "12Iq3XxsPolicy",
+    "10Iq3SPolicy",
+    "9Q2KPolicy",
+    "9Iq2Policy",
+];
 const RMS_FAST: [(i32, i32); 4] = [(16, 1), (32, 1), (64, 1), (64, 2)];
 const DF2_RMS_FAST: [(i32, i32); 3] = [(32, 1), (64, 1), (64, 2)];
 
@@ -511,29 +519,39 @@ hot_kernels! {
         }
     },
 
-    // MoeLowBit (36: 6 per family across Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K[+Q2_0], Iq2[XXS/XS/S])
+    // MoeLowBit (48: 8 per family across Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K[+Q2_0], Iq2[XXS/XS/S])
     MoeLowBitGateUpSwiglu { fam: usize, sk8: bool } @ MoeLowBit [12] => fam * 2 + sk8 as usize ; |t, u| {
-        for (fam, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy", "9Q2KPolicy", "9Iq2Policy"].into_iter().enumerate() {
+        for (fam, pol) in MOE_LOWBIT_POLICIES.into_iter().enumerate() {
             for (i, sk) in SK_1_8.into_iter().enumerate() {
                 t.sub(H::MoeLowBitGateUpSwiglu { fam, sk8: i == 1 }, u, &format!("launch_moe_lowbit_gate_up_swigluINS0_6lowbit{pol}ELi{sk}EE"));
             }
         }
     },
     MoeLowBitDownAccum { fam: usize, sk2: bool } @ MoeLowBit [12] => fam * 2 + sk2 as usize ; |t, u| {
-        for (fam, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy", "9Q2KPolicy", "9Iq2Policy"].into_iter().enumerate() {
+        for (fam, pol) in MOE_LOWBIT_POLICIES.into_iter().enumerate() {
             for (i, sk) in SK_1_2.into_iter().enumerate() {
                 t.sub(H::MoeLowBitDownAccum { fam, sk2: i == 1 }, u, &format!("launch_moe_lowbit_down_accumINS0_6lowbit{pol}ELi{sk}EE"));
             }
         }
     },
     MoeLowBitGateUpGrouped { fam: usize } @ MoeLowBit [6] => fam ; |t, u| {
-        for (fam, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy", "9Q2KPolicy", "9Iq2Policy"].into_iter().enumerate() {
+        for (fam, pol) in MOE_LOWBIT_POLICIES.into_iter().enumerate() {
             t.sub(H::MoeLowBitGateUpGrouped { fam }, u, &format!("launch_moe_lowbit_gate_up_grouped_xmxINS0_6lowbit{pol}EE"));
         }
     },
+    MoeLowBitGateUpGroupedVerify { fam: usize } @ MoeLowBit [6] => fam ; |t, u| {
+        for (fam, pol) in MOE_LOWBIT_POLICIES.into_iter().enumerate() {
+            t.sub(H::MoeLowBitGateUpGroupedVerify { fam }, u, &format!("launch_moe_lowbit_gate_up_grouped_verifyINS0_6lowbit{pol}ELi8EE"));
+        }
+    },
     MoeLowBitDownGroupedStage1 { fam: usize } @ MoeLowBit [6] => fam ; |t, u| {
-        for (fam, pol) in ["11Iq4XsPolicy", "9Q3KPolicy", "12Iq3XxsPolicy", "10Iq3SPolicy", "9Q2KPolicy", "9Iq2Policy"].into_iter().enumerate() {
+        for (fam, pol) in MOE_LOWBIT_POLICIES.into_iter().enumerate() {
             t.sub(H::MoeLowBitDownGroupedStage1 { fam }, u, &format!("launch_moe_lowbit_down_grouped_xmx_stage1INS0_6lowbit{pol}EE"));
+        }
+    },
+    MoeLowBitDownGroupedVerifyStage1 { fam: usize } @ MoeLowBit [6] => fam ; |t, u| {
+        for (fam, pol) in MOE_LOWBIT_POLICIES.into_iter().enumerate() {
+            t.sub(H::MoeLowBitDownGroupedVerifyStage1 { fam }, u, &format!("launch_moe_lowbit_down_grouped_verify_stage1INS0_6lowbit{pol}ELi2EE"));
         }
     },
 }

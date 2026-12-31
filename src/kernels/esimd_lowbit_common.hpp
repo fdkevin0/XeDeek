@@ -1132,6 +1132,24 @@ ESIMD_INLINE void moe_lowbit_m1_down_accum_body(sycl::nd_item<1> item,
   }
 }
 
+template <typename Policy, bool kIsGateUp, int MB, typename LoadAFn>
+ESIMD_INLINE void dpas_grouped_kgroup(const uint32_t* slot_qw, const uint8_t* slot_sc,
+                                      size_t base_tile, size_t w_ts, size_t s_ts, size_t w_blk,
+                                      size_t s_blk, int kg, LoadAFn&& load_a,
+                                      esimd::simd<float, MB * 8>& c0_0,
+                                      esimd::simd<float, MB * 8>& c0_1,
+                                      esimd::simd<float, MB * 8>& c1_0,
+                                      esimd::simd<float, MB * 8>& c1_1, uint32_t flags) {
+  Policy::template dpas_kgroup_accum<MB>(slot_qw + base_tile * w_ts + kg * w_blk,
+                                         slot_sc + base_tile * s_ts + kg * s_blk, load_a, c0_0,
+                                         c0_1, flags);
+  if constexpr (kIsGateUp) {
+    Policy::template dpas_kgroup_accum<MB>(slot_qw + (base_tile + 1u) * w_ts + kg * w_blk,
+                                           slot_sc + (base_tile + 1u) * s_ts + kg * s_blk, load_a,
+                                           c1_0, c1_1, flags);
+  }
+}
+
 template <typename Policy, bool kIsGateUp>
 ESIMD_INLINE void moe_lowbit_grouped_xmx_body(sycl::nd_item<1> item,
                                               const ::xedeek::MoeLowBitGroupedParams& p) {
@@ -1179,18 +1197,9 @@ ESIMD_INLINE void moe_lowbit_grouped_xmx_body(sycl::nd_item<1> item,
           return esimd::slm_block_load<sycl::half, 128>(Policy::kSlmLutBytes +
                                                         static_cast<uint32_t>(step) * 256u);
         };
-        if constexpr (kIsGateUp) {
-          Policy::template dpas_kgroup_accum<8>(slot_qw + base_tile * w_ts + kg * w_blk,
-                                                slot_sc + base_tile * s_ts + kg * s_blk, load_a,
-                                                c0_0, c0_1, p.flags);
-          Policy::template dpas_kgroup_accum<8>(slot_qw + (base_tile + 1u) * w_ts + kg * w_blk,
-                                                slot_sc + (base_tile + 1u) * s_ts + kg * s_blk,
-                                                load_a, c1_0, c1_1, p.flags);
-        } else {
-          Policy::template dpas_kgroup_accum<8>(slot_qw + base_tile * w_ts + kg * w_blk,
-                                                slot_sc + base_tile * s_ts + kg * s_blk, load_a,
-                                                c0_0, c0_1, p.flags);
-        }
+        dpas_grouped_kgroup<Policy, kIsGateUp, 8>(slot_qw, slot_sc, base_tile, w_ts, s_ts, w_blk,
+                                                  s_blk, kg, load_a, c0_0, c0_1, c1_0, c1_1,
+                                                  p.flags);
       }
       esimd::barrier();
     }
@@ -1210,6 +1219,149 @@ ESIMD_INLINE void moe_lowbit_grouped_xmx_body(sycl::nd_item<1> item,
         }
       }
     }
+  }
+}
+
+// Split-K MB=4 DPAS grouped MoE verify kernel (direct L1 activation loads, zero K-loop barriers).
+// GateUp uses SPLIT_K=8 (2-row-half SLM reduction -> 4 KiB); Down uses SPLIT_K=2 (4-row -> 4 KiB).
+template <typename Policy, bool kIsGateUp, int SPLIT_K>
+ESIMD_INLINE void moe_lowbit_grouped_verify_body(sycl::nd_item<1> item,
+                                                 const ::xedeek::MoeLowBitGroupedParams& p) {
+  static_assert(SPLIT_K > 1 && (16 % SPLIT_K) == 0);
+  constexpr int kMB = 4;
+  constexpr int kWgTiles = 16 / SPLIT_K;
+  constexpr uint32_t kLutB = Policy::kSlmLutBytes;
+  constexpr uint32_t kThreadBytes = 256u;
+  esimd::slm_init<kLutB + 16u * kThreadBytes>();
+
+  const int wg_id = static_cast<int>(item.get_group(0));
+  const int g = wg_id / p.wgs_per_group;
+  const int wg_in_g = wg_id - g * p.wgs_per_group;
+  const int32_t slot = p.group_slots[g];
+  const int cnt = p.group_tok_cnt[g];
+  if (slot < 0 || cnt <= 0) return;
+
+  const int lid = static_cast<int>(item.get_local_id(0));
+  if constexpr (kLutB > 0u) Policy::load_lut(p.lut, lid, 16, p.flags);
+
+  const int local_nt = lid / SPLIT_K;
+  const int s = lid % SPLIT_K;
+  const int nt = wg_in_g * kWgTiles + local_nt;
+  const bool valid_nt = (nt < p.num_tiles);
+  const int kg_begin = (s * p.num_k_groups) / SPLIT_K;
+  const int kg_end = ((s + 1) * p.num_k_groups) / SPLIT_K;
+
+  const uint32_t* slot_qw = moe_detail::expert_plane(p.experts_qw, slot, p.expert_qw_stride);
+  const uint8_t* slot_sc =
+      moe_detail::expert_plane(static_cast<const uint8_t*>(p.experts_sc), slot, p.expert_sc_stride);
+  const size_t w_blk = Policy::u32_per_blk(p.flags);
+  const size_t s_blk = Policy::sc_per_blk(p.flags);
+  const size_t w_ts = static_cast<size_t>(p.num_k_groups) * w_blk;
+  const size_t s_ts = static_cast<size_t>(p.num_k_groups) * s_blk;
+  const size_t safe_nt = static_cast<size_t>(valid_nt ? nt : 0);
+  const size_t base_tile = kIsGateUp ? (2u * safe_nt) : safe_nt;
+
+  const int32_t* g_in = p.group_in_ids + static_cast<size_t>(g) * p.group_stride;
+  const int32_t* g_pairs = p.group_pair_ids + static_cast<size_t>(g) * p.group_stride;
+  const float* g_wts =
+      kIsGateUp ? nullptr : (p.group_tok_wts + static_cast<size_t>(g) * p.group_stride);
+  const auto* x_p = static_cast<const sycl::half*>(p.x);
+  auto* out_mat = static_cast<sycl::half*>(p.y);
+  const uint32_t my_slm = kLutB + static_cast<uint32_t>(lid) * kThreadBytes;
+  const uint32_t grp_slm = kLutB + static_cast<uint32_t>(local_nt * SPLIT_K) * kThreadBytes;
+
+  for (int tok_base = 0; tok_base < cnt; tok_base += kMB) {
+    const int valid_m = ((cnt - tok_base) < kMB) ? (cnt - tok_base) : kMB;
+    const sycl::half* r0 = x_p + static_cast<size_t>(g_in[tok_base]) * p.k_dim;
+    const sycl::half* r1 =
+        (valid_m > 1) ? (x_p + static_cast<size_t>(g_in[tok_base + 1]) * p.k_dim) : r0;
+    const sycl::half* r2 =
+        (valid_m > 2) ? (x_p + static_cast<size_t>(g_in[tok_base + 2]) * p.k_dim) : r0;
+    const sycl::half* r3 =
+        (valid_m > 3) ? (x_p + static_cast<size_t>(g_in[tok_base + 3]) * p.k_dim) : r0;
+
+    esimd::simd<float, kMB * 8> c0_0 = 0.0f, c0_1 = 0.0f, c1_0 = 0.0f, c1_1 = 0.0f;
+    if (valid_nt && kg_begin < kg_end) {
+      for (int kg = kg_begin; kg < kg_end; ++kg) {
+        const size_t kg_k = static_cast<size_t>(kg) * 256u;
+        auto load_a = [&](int step) XEDEEK_ESIMD_LAMBDA {
+          const size_t k_off = kg_k + static_cast<size_t>(step) * 16u;
+          esimd::simd<sycl::half, kMB * 16> A;
+          const auto a0 = esimd::block_load<sycl::half, 16>(r0 + k_off, kActProps);
+          A.select<16, 1>(0) = a0;
+          A.select<16, 1>(16) =
+              (valid_m > 1) ? esimd::block_load<sycl::half, 16>(r1 + k_off, kActProps) : a0;
+          A.select<16, 1>(32) =
+              (valid_m > 2) ? esimd::block_load<sycl::half, 16>(r2 + k_off, kActProps) : a0;
+          A.select<16, 1>(48) =
+              (valid_m > 3) ? esimd::block_load<sycl::half, 16>(r3 + k_off, kActProps) : a0;
+          return A;
+        };
+        dpas_grouped_kgroup<Policy, kIsGateUp, kMB>(slot_qw, slot_sc, base_tile, w_ts, s_ts, w_blk,
+                                                    s_blk, kg, load_a, c0_0, c0_1, c1_0, c1_1,
+                                                    p.flags);
+      }
+    }
+
+    if constexpr (kIsGateUp) {
+      auto reduce_gu_half = [&](auto base_c) XEDEEK_ESIMD_LAMBDA {
+        constexpr int kBase = base_c.value;
+        const int pair_cnt = ((valid_m - kBase) < 2) ? (valid_m - kBase) : 2;
+        if (valid_nt) {
+          esimd::slm_block_store<float, 16>(my_slm, moe_detail::join_dpas_row16(c0_0, c0_1, kBase));
+          esimd::slm_block_store<float, 16>(my_slm + 64u,
+                                            moe_detail::join_dpas_row16(c1_0, c1_1, kBase));
+          if (pair_cnt > 1) {
+            esimd::slm_block_store<float, 16>(my_slm + 128u,
+                                              moe_detail::join_dpas_row16(c0_0, c0_1, kBase + 1));
+            esimd::slm_block_store<float, 16>(my_slm + 192u,
+                                              moe_detail::join_dpas_row16(c1_0, c1_1, kBase + 1));
+          }
+        }
+        esimd::barrier();
+        if (valid_nt && s < pair_cnt) {
+          const int r = kBase + s;
+          const uint32_t row_off = static_cast<uint32_t>(s) * 128u;
+          const auto g_sum =
+              moe_detail::slm_reduce_splitk_vec16<SPLIT_K>(grp_slm + row_off, kThreadBytes);
+          const auto u_sum =
+              moe_detail::slm_reduce_splitk_vec16<SPLIT_K>(grp_slm + row_off + 64u, kThreadBytes);
+          const size_t dst_off = static_cast<size_t>(g_pairs[tok_base + r]) * p.out_dim +
+                                 static_cast<size_t>(nt) * 16u;
+          esimd::block_store<sycl::half, 16>(
+              out_mat + dst_off, moe_detail::eval_swiglu16(g_sum, u_sum, p.gate_cap, p.up_cap),
+              kStoreProps);
+        }
+      };
+      reduce_gu_half(std::integral_constant<int, 0>{});
+      if (valid_m > 2) {
+        esimd::barrier();
+        reduce_gu_half(std::integral_constant<int, 2>{});
+      }
+    } else {
+      if (valid_nt) {
+#pragma unroll
+        for (int r = 0; r < kMB; ++r) {
+          if (r < valid_m) {
+            esimd::slm_block_store<float, 16>(my_slm + static_cast<uint32_t>(r) * 64u,
+                                              moe_detail::join_dpas_row16(c0_0, c0_1, r));
+          }
+        }
+      }
+      esimd::barrier();
+      if (valid_nt) {
+        for (int r = s; r < valid_m; r += SPLIT_K) {
+          const auto sum = moe_detail::slm_reduce_splitk_vec16<SPLIT_K>(
+              grp_slm + static_cast<uint32_t>(r) * 64u, kThreadBytes);
+          const size_t dst_off = static_cast<size_t>(g_pairs[tok_base + r]) * p.out_dim +
+                                 static_cast<size_t>(nt) * 16u;
+          esimd::block_store<sycl::half, 16>(out_mat + dst_off,
+                                             esimd::simd<sycl::half, 16>(sum * g_wts[tok_base + r]),
+                                             kStoreProps);
+        }
+      }
+    }
+    if (tok_base + kMB < cnt) esimd::barrier();
   }
 }
 

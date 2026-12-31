@@ -376,72 +376,128 @@ fn verify_moe_lowbit_format(g: &mut GpuTestCtx, fmt: ExpertQuant, hidden: usize,
         );
     }
 
-    let (xm, resm) = (
-        f16_vec(BATCH_M * hidden, 311, 0.12),
-        f16_vec(BATCH_M * hidden, 617, 0.1),
-    );
-    let mut routes = Vec::with_capacity(BATCH_M * GRP_K);
+    let mut run_grouped_case =
+        |label: &str,
+         batch_m: usize,
+         stride: usize,
+         pad_inactive: usize,
+         caps: (f32, f32),
+         routes: &[(usize, usize, usize, f32)]| {
+            let (xm, resm) = (
+                f16_vec(batch_m * hidden, 311 + batch_m * 17, 0.12),
+                f16_vec(batch_m * hidden, 617 + batch_m * 29, 0.1),
+            );
+            let mut meta =
+                GroupedMoeMeta::from_routes(3, batch_m, GRP_K, stride, routes.iter().copied());
+            for _ in 0..pad_inactive {
+                meta.slots.push(-1);
+                meta.cnt.push(0);
+                meta.tok_ids.extend(std::iter::repeat_n(0, stride));
+                meta.pair_ids.extend(std::iter::repeat_n(0, stride));
+                meta.tok_wts.extend(std::iter::repeat_n(0.0, stride));
+            }
+            let grp = meta.upload_bufs(g);
+            let d_xm = g.up(&xm);
+            let d_resm = g.up(&resm);
+            let d_tok_cnt = g.up(&meta.tok_hot_cnt);
+            let d_tok_pids = g.up(&meta.tok_hot_pair_ids);
+            let d_midg = g.alloc_zeroed(batch_m * GRP_K * inter * 2).addr;
+            let d_pair = g.alloc_zeroed(batch_m * GRP_K * hidden * 2).addr;
+            let d_ym = g.alloc(batch_m * hidden * 2);
+            {
+                let (lb, cmd) = (LowBitKernels::new(&g.catalog), g.rt.compute().unwrap());
+                lb.moe_grouped_gate_up_swiglu(
+                    cmd,
+                    fmt,
+                    &gu_w.grp_gu(d_xm, grp, d_midg, (inter, hidden), caps),
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let red = moe_down_reduce_args(
+                    d_pair,
+                    (d_tok_cnt, d_tok_pids),
+                    d_ym.addr,
+                    (batch_m, GRP_K, hidden),
+                    Some(d_resm),
+                );
+                lb.moe_grouped_down_accum(
+                    cmd,
+                    fmt,
+                    &dn_w.grp_dn(d_midg, grp, d_pair, (hidden, inter)),
+                    &red,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            }
+            let exp_m: Vec<f32> = (0..batch_m)
+                .flat_map(|t| {
+                    let (r0, r1) = (routes[t * 2], routes[t * 2 + 1]);
+                    ref_row(
+                        &xm[t * hidden..(t + 1) * hidden],
+                        &[r0.2 as i32, r1.2 as i32],
+                        &[r0.3, r1.3],
+                        &resm[t * hidden..(t + 1) * hidden],
+                        caps,
+                    )
+                })
+                .collect();
+            g.sync_assert_f16(
+                &format!(
+                    "moe_lowbit_{label} {fmt:?} M={batch_m} H={hidden} I={inter} cap={}",
+                    caps.0
+                ),
+                d_ym,
+                &exp_m,
+                0.05,
+                0.99999,
+            );
+        };
+
+    // M=2 verify (DeviceHotBatchMeta stride=8 with inactive slot=-1 padding, cnt in {1,2})
+    let routes_m2 = [
+        (0, 0, 0, 0.65),
+        (0, 1, 1, 0.35),
+        (1, 0, 0, 0.42),
+        (1, 1, 2, 0.58),
+    ];
+    run_grouped_case("verify_m2", 2, 8, 13, (0.0, 0.0), &routes_m2);
+    run_grouped_case("verify_m2_cap", 2, 8, 13, (20.0, 20.0), &routes_m2);
+
+    // M=3 verify (CSR stride=3, cnt in {1,2,3})
+    let routes_m3 = [
+        (0, 0, 0, 0.60),
+        (0, 1, 1, 0.40),
+        (1, 0, 0, 0.55),
+        (1, 1, 1, 0.45),
+        (2, 0, 0, 0.35),
+        (2, 1, 2, 0.65),
+    ];
+    run_grouped_case("verify_m3", 3, 3, 0, (0.0, 0.0), &routes_m3);
+
+    // M=4 verify (stride=8, exercises cnt=4 [both 2-row halves], cnt=3 [odd half], cnt=1 + inactive)
+    let routes_m4 = [
+        (0, 0, 0, 0.70),
+        (0, 1, 1, 0.30),
+        (1, 0, 0, 0.52),
+        (1, 1, 1, 0.48),
+        (2, 0, 0, 0.44),
+        (2, 1, 1, 0.56),
+        (3, 0, 0, 0.61),
+        (3, 1, 2, 0.39),
+    ];
+    run_grouped_case("verify_m4", 4, 8, 5, (0.0, 0.0), &routes_m4);
+
+    // M=12 grouped (exercises multi-chunk tok_base += 4 on GateUp verify & Prefill Down Stage-1)
+    let mut routes_m12 = Vec::with_capacity(BATCH_M * GRP_K);
     for t in 0..BATCH_M {
         let wt0 = 0.45 + 0.03 * (t as f32);
         let (e0, e1) = if t < 10 { (0, 1 + (t % 2)) } else { (1, 2) };
-        routes.push((t, 0, e0, wt0));
-        routes.push((t, 1, e1, 1.0 - wt0));
+        routes_m12.push((t, 0, e0, wt0));
+        routes_m12.push((t, 1, e1, 1.0 - wt0));
     }
-    let meta = GroupedMoeMeta::from_routes(3, BATCH_M, GRP_K, BATCH_M, routes.iter().copied());
-    let grp = meta.upload_bufs(g);
-    let d_xm = g.up(&xm);
-    let d_resm = g.up(&resm);
-    let d_tok_cnt = g.up(&meta.tok_hot_cnt);
-    let d_tok_pids = g.up(&meta.tok_hot_pair_ids);
-    let d_midg = g.alloc_zeroed(BATCH_M * GRP_K * inter * 2).addr;
-    let d_pair = g.alloc_zeroed(BATCH_M * GRP_K * hidden * 2).addr;
-    let d_ym = g.alloc(BATCH_M * hidden * 2);
-    {
-        let (lb, cmd) = (LowBitKernels::new(&g.catalog), g.rt.compute().unwrap());
-        lb.moe_grouped_gate_up_swiglu(
-            cmd,
-            fmt,
-            &gu_w.grp_gu(d_xm, grp, d_midg, (inter, hidden), (0.0, 0.0)),
-            None,
-            &[],
-        )
-        .unwrap();
-        let red = moe_down_reduce_args(
-            d_pair,
-            (d_tok_cnt, d_tok_pids),
-            d_ym.addr,
-            (BATCH_M, GRP_K, hidden),
-            Some(d_resm),
-        );
-        lb.moe_grouped_down_accum(
-            cmd,
-            fmt,
-            &dn_w.grp_dn(d_midg, grp, d_pair, (hidden, inter)),
-            &red,
-            None,
-            &[],
-        )
-        .unwrap();
-    }
-    let exp_m: Vec<f32> = (0..BATCH_M)
-        .flat_map(|t| {
-            let (r0, r1) = (routes[t * 2], routes[t * 2 + 1]);
-            ref_row(
-                &xm[t * hidden..(t + 1) * hidden],
-                &[r0.2 as i32, r1.2 as i32],
-                &[r0.3, r1.3],
-                &resm[t * hidden..(t + 1) * hidden],
-                (0.0, 0.0),
-            )
-        })
-        .collect();
-    g.sync_assert_f16(
-        &format!("moe_lowbit_grouped {fmt:?} H={hidden} I={inter}"),
-        d_ym,
-        &exp_m,
-        0.05,
-        0.99999,
-    );
+    run_grouped_case("grouped", BATCH_M, BATCH_M, 0, (0.0, 0.0), &routes_m12);
 }
 
 #[test]
