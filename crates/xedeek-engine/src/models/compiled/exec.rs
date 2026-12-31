@@ -1022,6 +1022,9 @@ impl CompiledEngine {
             }
             self.snapshot_gdn_slot0()?;
         }
+        if pass == MoePass::Verify && self.planes.mamba2.is_some() {
+            self.snapshot_mamba2_slot0(tokens)?;
+        }
         if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
             kv.ensure_tokens_slot(0, self.runtime.compute()?, pos_start + m)?;
         }
@@ -1149,6 +1152,88 @@ impl CompiledEngine {
                     ChannelMixerWeights::LatentMoe(ref m) => m.hot,
                     _ => unreachable!("moe_layer_indices invariant"),
                 },
+            )?;
+        }
+        if let Some(mamba2_planes) = self.planes.mamba2 {
+            self.rollback_mamba2_slot0(mamba2_planes, prev_m, n_valid)?;
+        }
+        Ok(())
+    }
+
+    fn snapshot_mamba2_slot0(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
+        let Some(mamba2_planes) = self.planes.mamba2 else {
+            return Ok(());
+        };
+        if self.spec.mamba2_rollback.is_none() {
+            let ctx = self.runtime.context().clone();
+            self.spec.mamba2_rollback = Some(super::ops::mamba2::Mamba2SpecRollback::allocate(
+                &ctx,
+                &self.state_arena,
+                mamba2_planes,
+            )?);
+        }
+        if let Some(rb) = self.spec.mamba2_rollback.as_mut() {
+            rb.snapshot_slot0(
+                &self.state_arena,
+                mamba2_planes,
+                self.runtime.compute()?,
+                tokens,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn rollback_mamba2_slot0(
+        &mut self,
+        mamba2_planes: [usize; 2],
+        prev_m: usize,
+        n_valid: usize,
+    ) -> Result<(), EngineError> {
+        use super::ops::mamba2::{plan_mamba2_commit, Mamba2CommitAction};
+        let action = plan_mamba2_commit(prev_m, n_valid, self.spec.last_verify_pos_start);
+        if matches!(action, Mamba2CommitAction::NoOp) {
+            return Ok(());
+        }
+        let mut replay_toks = [0i32; MAX_VERIFY_M];
+        {
+            let rb = self
+                .spec
+                .mamba2_rollback
+                .as_ref()
+                .ok_or_else(|| EngineError::Runtime("missing Mamba2SpecRollback".into()))?;
+            rb.restore_slot0(
+                &mut self.state_arena,
+                mamba2_planes,
+                self.runtime.compute()?,
+            )?;
+            replay_toks[..n_valid].copy_from_slice(&rb.verify_tokens()[..n_valid]);
+        }
+        self.cache.last_slot_argmax[0] = None;
+        if let Mamba2CommitAction::RestoreAndReplay { pos_start, n_valid } = action {
+            if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
+                kv.truncate_to_tokens(pos_start);
+                kv.ensure_tokens_slot(0, self.runtime.compute()?, pos_start + n_valid)?;
+            }
+            if let Some(dc) = self.cache.dc_box.as_mut() {
+                dc.truncate_and_clear(pos_start);
+            }
+            self.stage_tokens_embed(0, pos_start, &replay_toks[..n_valid])?;
+            let pass = if n_valid == 1 {
+                MoePass::Decode
+            } else {
+                MoePass::Prefill
+            };
+            self.run_on_compute(
+                ExecBatch::Single {
+                    slot: 0,
+                    m: n_valid,
+                    pos_start,
+                },
+                CompiledLmMode::Skip,
+                pass,
+                (false, false, false),
+                &[],
+                None,
             )?;
         }
         Ok(())

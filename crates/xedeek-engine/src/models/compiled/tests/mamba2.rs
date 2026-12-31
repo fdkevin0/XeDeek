@@ -492,3 +492,68 @@ fn nemotron_h_compiled_engine_offline_m1_m4_zero_hazards_and_state_arena_prefix_
     assert!(m1_launches >= 10);
     assert!(m4_launches >= 10);
 }
+
+#[test]
+fn mamba2_verify_rollback_plan_and_restore_replay_matches_clean_prefix() {
+    use super::super::ops::mamba2::{plan_mamba2_commit, Mamba2CommitAction};
+
+    assert_eq!(plan_mamba2_commit(4, 4, 10), Mamba2CommitAction::NoOp);
+    assert_eq!(
+        plan_mamba2_commit(4, 0, 10),
+        Mamba2CommitAction::RestoreOnly
+    );
+    assert_eq!(
+        plan_mamba2_commit(4, 2, 10),
+        Mamba2CommitAction::RestoreAndReplay {
+            pos_start: 10,
+            n_valid: 2,
+        }
+    );
+
+    // Verify numerical equivalence: prefill(0..3) -> snapshot -> verify(m=4 with 2 rejected)
+    // -> restore snapshot + replay(n_valid=2 at pos=3) == clean prefill(0..5) with zero drift.
+    let p = synth_mamba2_ref_params();
+    let in_dim = p.in_proj_dim();
+    let accepted_5: Vec<f32> = (0..5 * in_dim)
+        .map(|i| (((i * 29 + 5) % 41) as f32 - 20.0) * 0.03)
+        .collect();
+    let mut verify_rows = accepted_5[3 * in_dim..5 * in_dim].to_vec();
+    let rejected_2: Vec<f32> = (0..2 * in_dim)
+        .map(|i| ((i as f32) * 0.37).cos() * 2.5)
+        .collect();
+    verify_rows.extend_from_slice(&rejected_2);
+
+    let mut conv_clean = vec![0.0f32; 4 * p.conv_dim()];
+    let mut ssm_clean = vec![0.0f32; p.d_inner() * p.d_state];
+    let _ = mamba2_ref_forward(&p, &accepted_5, 5, 0, &mut conv_clean, &mut ssm_clean);
+
+    let mut conv_spec = vec![0.0f32; 4 * p.conv_dim()];
+    let mut ssm_spec = vec![0.0f32; p.d_inner() * p.d_state];
+    let _ = mamba2_ref_forward(
+        &p,
+        &accepted_5[..3 * in_dim],
+        3,
+        0,
+        &mut conv_spec,
+        &mut ssm_spec,
+    );
+
+    // Pre-verify snapshot, speculative verify with 2 rejected draft tokens, then restore + replay.
+    let conv_snap = conv_spec.clone();
+    let ssm_snap = ssm_spec.clone();
+    let _ = mamba2_ref_forward(&p, &verify_rows, 4, 3, &mut conv_spec, &mut ssm_spec);
+    assert!(max_abs_diff(&ssm_spec, &ssm_clean) > 1e-2);
+
+    conv_spec.copy_from_slice(&conv_snap);
+    ssm_spec.copy_from_slice(&ssm_snap);
+    let _ = mamba2_ref_forward(
+        &p,
+        &verify_rows[..2 * in_dim],
+        2,
+        3,
+        &mut conv_spec,
+        &mut ssm_spec,
+    );
+    assert_eq!(conv_spec, conv_clean);
+    assert_eq!(ssm_spec, ssm_clean);
+}

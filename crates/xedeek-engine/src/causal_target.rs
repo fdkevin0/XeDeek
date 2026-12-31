@@ -174,7 +174,7 @@ impl DevSlice {
             .ok_or_else(|| L0Error::InvalidArgument("DevSlice::checked_addr mismatch".into()))
     }
 
-    fn checked_slab_offset(self, arena: &DeviceArena, len: usize) -> L0Result<usize> {
+    pub(crate) fn checked_slab_offset(self, arena: &DeviceArena, len: usize) -> L0Result<usize> {
         let id = self.require_arena_id()?;
         let end = self
             .inner_off

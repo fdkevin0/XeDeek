@@ -3,13 +3,14 @@
 
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_gpu::{
-    ComputeSink, Mamba2Conv1dParams, Mamba2GatedGroupRmsNormParams, Mamba2Kernels,
-    Mamba2SsdScanParams,
+    ComputeSink, DeviceBuffer, ImmediateList, L0Context, Mamba2Conv1dParams,
+    Mamba2GatedGroupRmsNormParams, Mamba2Kernels, Mamba2SsdScanParams,
 };
 
 use crate::arena_upload::WeightPass;
-use crate::causal_target::DevSlice;
+use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::linear_dispatch::LinearWeight;
+use crate::state::StateArena;
 use crate::telemetry::op_profiler::{
     OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT,
 };
@@ -24,6 +25,101 @@ pub(crate) const fn mamba2_layer_state_bytes(cfg: &ModelConfig) -> (usize, usize
     let conv_bytes = (m2.conv_k as usize) * (m2.conv_dim() as usize) * 2;
     let ssm_bytes = (m2.d_inner() as usize) * (m2.ssm_state_size as usize) * 4;
     (conv_bytes, ssm_bytes)
+}
+
+/// Action decided by [`plan_mamba2_commit`] on speculative `Verify` completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mamba2CommitAction {
+    /// All draft tokens were accepted (`n_valid == prev_m`); live Mamba-2 state is already exact.
+    NoOp,
+    /// Zero tokens accepted (`n_valid == 0 < prev_m`); restore pre-verify snapshot only.
+    RestoreOnly,
+    /// Partial accept (`0 < n_valid < prev_m`); restore snapshot and replay `n_valid` accepted tokens.
+    RestoreAndReplay { pos_start: usize, n_valid: usize },
+}
+
+/// Pure decision function for Mamba-2 speculative verify rollback.
+#[must_use]
+pub(crate) const fn plan_mamba2_commit(
+    prev_m: usize,
+    n_valid: usize,
+    pos_start: usize,
+) -> Mamba2CommitAction {
+    if n_valid >= prev_m {
+        Mamba2CommitAction::NoOp
+    } else if n_valid == 0 {
+        Mamba2CommitAction::RestoreOnly
+    } else {
+        Mamba2CommitAction::RestoreAndReplay { pos_start, n_valid }
+    }
+}
+
+/// Lazily allocated slot-0 D2D snapshot buffers for lossless Mamba-2 speculative `Verify` rollback.
+pub(crate) struct Mamba2SpecRollback {
+    d_conv_snap: DeviceBuffer,
+    d_ssm_snap: DeviceBuffer,
+    conv_bytes: usize,
+    ssm_bytes: usize,
+    last_verify_tokens: [i32; MAX_VERIFY_M],
+}
+
+impl Mamba2SpecRollback {
+    pub(crate) fn allocate(
+        ctx: &L0Context,
+        state_arena: &StateArena,
+        planes: [usize; 2],
+    ) -> Result<Self, EngineError> {
+        let conv_bytes = state_arena
+            .slot_reserved_bytes(planes[0])
+            .ok_or_else(|| EngineError::Runtime("missing mamba2.conv plane".into()))?;
+        let ssm_bytes = state_arena
+            .slot_reserved_bytes(planes[1])
+            .ok_or_else(|| EngineError::Runtime("missing mamba2.ssm plane".into()))?;
+        Ok(Self {
+            d_conv_snap: DeviceBuffer::alloc_aligned(ctx, conv_bytes.max(64))?,
+            d_ssm_snap: DeviceBuffer::alloc_aligned(ctx, ssm_bytes.max(64))?,
+            conv_bytes,
+            ssm_bytes,
+            last_verify_tokens: [0; MAX_VERIFY_M],
+        })
+    }
+
+    pub(crate) fn snapshot_slot0(
+        &mut self,
+        state_arena: &StateArena,
+        planes: [usize; 2],
+        list: &mut ImmediateList,
+        tokens: &[i32],
+    ) -> Result<(), EngineError> {
+        if tokens.len() > MAX_VERIFY_M {
+            return Err(EngineError::Runtime(format!(
+                "Mamba2SpecRollback verify tokens {} > {MAX_VERIFY_M}",
+                tokens.len()
+            )));
+        }
+        self.last_verify_tokens[..tokens.len()].copy_from_slice(tokens);
+        state_arena.copy_slot_to_buf(planes[0], 0, &mut self.d_conv_snap, list, self.conv_bytes)?;
+        state_arena.copy_slot_to_buf(planes[1], 0, &mut self.d_ssm_snap, list, self.ssm_bytes)?;
+        list.append_barrier()?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_slot0(
+        &self,
+        state_arena: &mut StateArena,
+        planes: [usize; 2],
+        list: &mut ImmediateList,
+    ) -> Result<(), EngineError> {
+        state_arena.copy_buf_to_slot(planes[0], 0, &self.d_conv_snap, list, self.conv_bytes)?;
+        state_arena.copy_buf_to_slot(planes[1], 0, &self.d_ssm_snap, list, self.ssm_bytes)?;
+        list.append_barrier()?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) const fn verify_tokens(&self) -> &[i32; MAX_VERIFY_M] {
+        &self.last_verify_tokens
+    }
 }
 
 /// Device weight slices for one Mamba-2 SSD layer.

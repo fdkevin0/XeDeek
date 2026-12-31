@@ -156,7 +156,7 @@ impl LayerColdBank {
         eid: usize,
         hot_slots: usize,
         lens: ExpertByteLens,
-        nvfp4: (bool, bool),
+        nvfp4: (usize, bool),
     ) -> Result<(HotExpertSlices, ExpertSwapPayload<'_>), EngineError> {
         match self {
             Self::Hybrid(o) => Ok((
@@ -650,6 +650,23 @@ impl MoeExecConfig {
     pub(crate) fn lens_for(&self, gq: ExpertQuant, dq: ExpertQuant) -> ExpertByteLens {
         let gated = !matches!(self.activation, MoeActivation::ClampedRelu2 { .. });
         ExpertByteLens::compute_with_gated(gq, dq, self.hidden, self.inter, gated)
+    }
+
+    /// Returns `(gu_gs_floats, has_dn_gs)` for NVFP4 global-scale swaps on a `(gq, dq)` layer.
+    #[must_use]
+    pub(crate) const fn swap_nvfp4_flags(&self, gq: ExpertQuant, dq: ExpertQuant) -> (usize, bool) {
+        let gu_f = if matches!(gq, ExpertQuant::Nvfp4G16) {
+            self.activation.nvfp4_gu_gs_floats()
+        } else {
+            0
+        };
+        (gu_f, matches!(dq, ExpertQuant::Nvfp4G16))
+    }
+
+    /// Per-expert NVFP4 `gate_up`/`up` global scale byte stride (`4` or `8`).
+    #[must_use]
+    pub(crate) const fn nvfp4_gu_gs_bytes(&self) -> usize {
+        self.activation.nvfp4_gu_gs_bytes()
     }
 
     #[must_use]

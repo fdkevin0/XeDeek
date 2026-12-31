@@ -935,6 +935,52 @@ impl StateArena {
         )?;
         Ok(())
     }
+
+    /// Copies the leading `len` bytes of `(descriptor_idx, slot)` D2D into an external `DeviceBuffer`.
+    pub(crate) fn copy_slot_to_buf(
+        &self,
+        descriptor_idx: usize,
+        slot: usize,
+        dst: &mut xedeek_gpu::DeviceBuffer,
+        list: &mut xedeek_gpu::ImmediateList,
+        len: usize,
+    ) -> Result<(), EngineError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let slice = self.slice(descriptor_idx, slot).ok_or_else(|| {
+            EngineError::Runtime(format!(
+                "missing StateArena slice idx={descriptor_idx} slot={slot}"
+            ))
+        })?;
+        let src_off = slice.checked_slab_offset(&self.arena, len)?;
+        let src_slab = self.arena.slab(slice.alloc().slab_idx)?;
+        list.copy_d2d_at(dst, 0, src_slab, src_off, len, None, &[])?;
+        Ok(())
+    }
+
+    /// Copies `len` bytes D2D from an external `DeviceBuffer` back into `(descriptor_idx, slot)`.
+    pub(crate) fn copy_buf_to_slot(
+        &mut self,
+        descriptor_idx: usize,
+        slot: usize,
+        src: &xedeek_gpu::DeviceBuffer,
+        list: &mut xedeek_gpu::ImmediateList,
+        len: usize,
+    ) -> Result<(), EngineError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let slice = self.slice(descriptor_idx, slot).ok_or_else(|| {
+            EngineError::Runtime(format!(
+                "missing StateArena slice idx={descriptor_idx} slot={slot}"
+            ))
+        })?;
+        let dst_off = slice.checked_slab_offset(&self.arena, len)?;
+        let dst_slab = self.arena.slab_mut(slice.alloc().slab_idx)?;
+        list.copy_d2d_at(dst_slab, dst_off, src, 0, len, None, &[])?;
+        Ok(())
+    }
 }
 
 fn resolve_state_arena(

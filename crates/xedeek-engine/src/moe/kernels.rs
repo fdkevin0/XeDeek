@@ -459,6 +459,20 @@ impl Default for MoeActivation {
 }
 
 impl MoeActivation {
+    /// Per-expert NVFP4 `gate_up`/`up` global scale float count (`1` for non-gated `ClampedRelu2`, `2` for gated).
+    #[must_use]
+    pub(crate) const fn nvfp4_gu_gs_floats(self) -> usize {
+        match self {
+            Self::ClampedRelu2 { .. } => 1,
+            Self::SwiGlu { .. } | Self::GptOssSwiGlu { .. } => 2,
+        }
+    }
+
+    /// Per-expert NVFP4 `gate_up`/`up` global scale byte stride (`4` or `8`).
+    #[must_use]
+    pub(crate) const fn nvfp4_gu_gs_bytes(self) -> usize {
+        self.nvfp4_gu_gs_floats() * 4
+    }
     #[inline]
     const fn params(self) -> (f32, f32) {
         match self {

@@ -1042,6 +1042,7 @@ pub(crate) struct CompiledSpecState {
     pub(crate) mtp: Option<Box<EmbeddedMtpState>>,
     pub(crate) aux: AuxCaptureBuf,
     pub(crate) gdn_rollback: Option<GdnSpecRollback>,
+    pub(crate) mamba2_rollback: Option<ops::mamba2::Mamba2SpecRollback>,
     pub(crate) last_verify_pos_start: usize,
     pub(crate) last_verify_m: usize,
 }

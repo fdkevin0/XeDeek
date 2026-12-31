@@ -138,12 +138,12 @@ impl PcieDsts<'_> {
         }
     }
 
-    fn plane_bytes(&self, lens: ExpertByteLens) -> [usize; 6] {
+    fn plane_bytes(&self, lens: ExpertByteLens, gu_gs_bytes: usize) -> [usize; 6] {
         let (pb, a) = (lens.as_bytes_array(), self.addrs());
         [
             pb[0],
             pb[1],
-            usize::from(a[2] != 0) * 8,
+            usize::from(a[2] != 0) * gu_gs_bytes,
             pb[2],
             usize::from(a[4] != 0) * 4,
             pb[3],
@@ -231,6 +231,7 @@ pub(super) struct SplitWaveStaging {
     ev_wc: [Event; 2],
     ev_wm: [Event; 2],
     pcie_miss_cap: usize,
+    gu_gs_bytes: usize,
     wave_max_groups: usize,
     wave_max_m: usize,
     wave_meta_bytes: usize,
@@ -243,7 +244,7 @@ impl SplitWaveStaging {
         ctx: &L0Context,
         ev_pool: &EventPool,
         lens: ExpertByteLens,
-        quants: (ExpertQuant, ExpertQuant),
+        (gu_q, dn_q, gu_gs_bytes): (ExpertQuant, ExpertQuant, usize),
         pcie_miss_cap: usize,
         max_chunk_m: usize,
     ) -> Result<Self, EngineError> {
@@ -256,9 +257,9 @@ impl SplitWaveStaging {
         let eb = [
             pb[0],
             pb[1],
-            usize::from(quants.0 == ExpertQuant::Nvfp4G16) * 8,
+            usize::from(gu_q == ExpertQuant::Nvfp4G16) * gu_gs_bytes,
             pb[2],
-            usize::from(quants.1 == ExpertQuant::Nvfp4G16) * 4,
+            usize::from(dn_q == ExpertQuant::Nvfp4G16) * 4,
             pb[3],
         ];
         let stride: usize = eb.iter().sum();
@@ -277,6 +278,7 @@ impl SplitWaveStaging {
             ev_wc: [ev()?, ev()?],
             ev_wm: [ev()?, ev()?],
             pcie_miss_cap: cap,
+            gu_gs_bytes,
             wave_max_groups,
             wave_max_m: max_chunk_m,
             wave_meta_bytes,
@@ -312,7 +314,7 @@ impl SplitWaveStaging {
         let eb = [
             pb[0],
             pb[1],
-            usize::from(self.d_pcie_dsts[2].is_some()) * 8,
+            usize::from(self.d_pcie_dsts[2].is_some()) * self.gu_gs_bytes,
             pb[2],
             usize::from(self.d_pcie_dsts[4].is_some()) * 4,
             pb[3],
@@ -354,10 +356,11 @@ pub(super) fn packed_can_stream(
     pk: &PackedWaveStaging,
     dsts: &[DevSlice; 6],
     lens: ExpertByteLens,
+    gu_gs_bytes: usize,
 ) -> bool {
     let exp_b = lens.total_bytes();
     let d = PcieDsts::Arena(dsts);
-    let eb = d.plane_bytes(lens);
+    let eb = d.plane_bytes(lens, gu_gs_bytes);
     let stride: usize = eb.iter().sum();
     pk.pcie_miss_cap >= 2
         && exp_b > 0
@@ -380,7 +383,9 @@ pub(crate) struct ColdWaveEnv<'a, 'b> {
 impl ColdWaveEnv<'_, '_> {
     fn can_stream_waves(&self) -> bool {
         let (exp_b, cap) = (self.lens.total_bytes(), self.pk.pcie_miss_cap);
-        let eb = self.dsts.plane_bytes(self.lens);
+        let eb = self
+            .dsts
+            .plane_bytes(self.lens, self.spec.activation.nvfp4_gu_gs_bytes());
         let stride: usize = eb.iter().sum();
         cap >= 2
             && exp_b > 0
@@ -424,7 +429,7 @@ struct ColdWaveGeom {
     io: [DevSlice; 3],
 }
 
-fn stage_wave_bytes(
+pub(super) fn stage_wave_bytes(
     stage: &mut [u8],
     host: &HostLayerColdExperts,
     lens: ExpertByteLens,
@@ -437,10 +442,11 @@ fn stage_wave_bytes(
     for i in 1..6 {
         offs[i] = offs[i - 1] + bank_exp * eb[i - 1];
     }
+    let gu_stride = eb[2] / 4;
     for (i, ge) in wave.iter().enumerate() {
         let raws = host.view_raw_bytes(ge.expert_id, lens)?;
         let gg: &[u8] = if eb[2] > 0 {
-            cast_slice(&lgs.0[2 * ge.expert_id..2 * ge.expert_id + 2])
+            cast_slice(&lgs.0[gu_stride * ge.expert_id..gu_stride * (ge.expert_id + 1)])
         } else {
             &[]
         };
@@ -524,7 +530,9 @@ impl ColdWaveOps for LiveWaveOps<'_, '_, '_> {
     }
 
     fn plane_bytes(&self) -> [usize; 6] {
-        self.env.dsts.plane_bytes(self.env.lens)
+        self.env
+            .dsts
+            .plane_bytes(self.env.lens, self.env.spec.activation.nvfp4_gu_gs_bytes())
     }
 
     fn bank_exp(&self) -> usize {

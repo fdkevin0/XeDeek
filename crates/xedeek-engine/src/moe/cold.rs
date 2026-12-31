@@ -1126,23 +1126,21 @@ impl<'a> HostColdLayerSource<'a> {
     }
 
     /// Builds a [`ExpertSwapPayload::Packed`] for `eid` with optional NVFP4 global scales.
+    ///
+    /// `gu_gs_floats` is `0` when `gate_up`/`up` is not NVFP4, `1` for non-gated `ReLU^2` NVFP4,
+    /// and `2` for paired gated NVFP4.
     pub(crate) fn swap_payload(
         &self,
         eid: usize,
-        has_gu_gs: bool,
+        gu_gs_floats: usize,
         has_dn_gs: bool,
     ) -> Result<ExpertSwapPayload<'a>, EngineError> {
         let raws = self.host.view_raw_bytes(eid, self.lens)?;
-        let gu_stride = if !self.dn_gs.is_empty() && self.gu_gs.len() == self.dn_gs.len() {
-            1
-        } else {
-            2
-        };
-        let gu_gs = has_gu_gs.then(|| {
+        let gu_gs = (gu_gs_floats > 0).then(|| {
             static DEF: [f32; 2] = [1.0, 1.0];
             self.gu_gs
-                .get(eid * gu_stride..(eid + 1) * gu_stride)
-                .unwrap_or(&DEF[..gu_stride])
+                .get(eid * gu_gs_floats..(eid + 1) * gu_gs_floats)
+                .unwrap_or(&DEF[..gu_gs_floats.min(2)])
         });
         let dn_gs = has_dn_gs.then(|| self.dn_gs.get(eid).copied().unwrap_or(1.0));
         Ok(ExpertSwapPayload::Packed { raws, gu_gs, dn_gs })
@@ -1666,5 +1664,68 @@ mod tests {
         eval_cold_experts_m1(&engine, &nv_src, nv_spec, &[0], &[1.0], &x, &mut y_nv).unwrap();
         assert!(y_nv.iter().all(|&b| f16_bits_to_f32(b).is_finite()));
         assert!(y_nv.iter().any(|&b| f16_bits_to_f32(b).abs() > 1e-4));
+    }
+
+    #[test]
+    fn stage_wave_bytes_nvfp4_relu2_1float_stride_stages_last_expert_without_oob() {
+        let lens =
+            ExpertByteLens::compute_non_gated(ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16, 64, 64);
+        let num_experts = 4usize;
+        let host = HostLayerColdExperts::from_heap(
+            vec![0x11u32; num_experts * lens.gu_qw_u32()],
+            Vec::new(),
+            vec![0x22u8; num_experts * lens.gu_sc],
+            vec![0x33u32; num_experts * lens.dn_qw_u32()],
+            Vec::new(),
+            vec![0x44u8; num_experts * lens.dn_sc],
+        );
+        let gu_gs = [1.25f32, 2.5, 3.75, 4.5];
+        let dn_gs = [0.5f32, 0.75, 1.0, 1.25];
+        let pb = lens.as_bytes_array();
+        let gu_gs_b =
+            crate::moe::MoeActivation::ClampedRelu2 { clamp_scale: 0.0 }.nvfp4_gu_gs_bytes();
+        assert_eq!(gu_gs_b, 4);
+        let eb = [pb[0], pb[1], gu_gs_b, pb[2], 4, pb[3]];
+        let bank_exp = 2usize;
+        let stride: usize = eb.iter().sum();
+        let mut stage = vec![0u8; 2 * bank_exp * stride];
+        let wave = [
+            crate::moe::plan::WaveExpertPlan {
+                expert_id: 1,
+                wave_slot: 0,
+                token_indices: Vec::new(),
+                route_weights: Vec::new(),
+            },
+            crate::moe::plan::WaveExpertPlan {
+                expert_id: num_experts - 1,
+                wave_slot: 1,
+                token_indices: Vec::new(),
+                route_weights: Vec::new(),
+            },
+        ];
+        let offs = super::super::waves::stage_wave_bytes(
+            &mut stage,
+            &host,
+            lens,
+            (&gu_gs, &dn_gs),
+            &wave,
+            (bank_exp, eb, 0),
+        )
+        .unwrap();
+        assert_eq!(&stage[offs[2]..offs[2] + 4], &gu_gs[1].to_le_bytes());
+        assert_eq!(&stage[offs[2] + 4..offs[2] + 8], &gu_gs[3].to_le_bytes());
+        assert_eq!(&stage[offs[4]..offs[4] + 4], &dn_gs[1].to_le_bytes());
+        assert_eq!(&stage[offs[4] + 4..offs[4] + 8], &dn_gs[3].to_le_bytes());
+        // Verify swap_payload uses explicit stride even when dn_gs is empty (mixed NVFP4-up + non-NVFP4-down).
+        let src = super::HostColdLayerSource::new(&host, lens, &gu_gs, &[]);
+        let payload = src.swap_payload(num_experts - 1, 1, false).unwrap();
+        assert!(matches!(
+            payload,
+            super::ExpertSwapPayload::Packed {
+                gu_gs: Some(&[4.5]),
+                dn_gs: None,
+                ..
+            }
+        ));
     }
 }
