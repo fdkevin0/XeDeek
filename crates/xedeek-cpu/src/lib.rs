@@ -41,8 +41,10 @@ pub use sgemm_avx512::{
 };
 
 pub use doctor_probe::{
-    read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuHostInfo, CpuIsaFlags,
-    CpuOpBenchSample, OpCorrectnessResult, PleMmapBenchSample, ThreadScaleSample,
+    compute_cold_l3_target_bytes, detect_total_llc_bytes, detect_total_llc_bytes_in,
+    parse_sysfs_cache_size_bytes, read_cpu_model, resolve_cold_l3_target_bytes,
+    run_cpu_doctor_probe, CpuDoctorReport, CpuHostInfo, CpuIsaFlags, CpuOpBenchSample,
+    OpCorrectnessResult, PleMmapBenchSample, ThreadScaleSample, MIN_COLD_L3_TARGET_BYTES,
 };
 pub use engine::CpuMoeEngine;
 pub use error::CpuMoeError;

@@ -6,9 +6,26 @@
 //! paths in automatic mode while still allowing explicit `--spec` overrides.
 
 use xedeek_core::{ModelConfig, ModelFamily, TensorDType};
+use xedeek_gpu::GpuArchSpec;
+use xedeek_sys::HardwareProfile;
 
-/// Default sustained VRAM bandwidth assumed for Intel Arc A770 (`GB/s`).
-pub const DEFAULT_VRAM_BANDWIDTH_GB_S: f64 = 380.0;
+/// Resolves sustained device VRAM bandwidth (`GB/s`) from a calibrated [`HardwareProfile`],
+/// falling back to `0.65 * GpuArchSpec::theoretical_bw_gb_s` when uncalibrated.
+#[must_use]
+pub fn resolve_vram_bandwidth_gb_s(
+    profile: Option<&HardwareProfile>,
+    gpu_arch: Option<&GpuArchSpec>,
+) -> f64 {
+    if let Some(bw) = profile
+        .map(|p| p.gpu.d2d_copy_gb_s)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return bw;
+    }
+    gpu_arch
+        .unwrap_or(GpuArchSpec::default_fallback())
+        .estimated_sustained_bw_gb_s()
+}
 
 /// Speculative drafter architecture evaluated by [`evaluate_spec_roofline`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +116,19 @@ impl SpecRooflineInput {
             draft_k: draft_k.clamp(1, 7),
             draft_vram_reserve_bytes,
             vram_cap_bytes,
-            vram_bandwidth_gb_s: DEFAULT_VRAM_BANDWIDTH_GB_S,
+            vram_bandwidth_gb_s: resolve_vram_bandwidth_gb_s(None, None),
         }
+    }
+
+    /// Injects sustained VRAM bandwidth from a calibrated [`HardwareProfile`] (or
+    /// `0.65 * GpuArchSpec::theoretical_bw_gb_s` when uncalibrated).
+    #[must_use]
+    pub fn with_hardware_profile(
+        self,
+        profile: Option<&HardwareProfile>,
+        gpu_arch: Option<&GpuArchSpec>,
+    ) -> Self {
+        self.with_bandwidth_gb_s(resolve_vram_bandwidth_gb_s(profile, gpu_arch))
     }
 
     /// Overrides the sustained device memory bandwidth (`GB/s`) when a measured profile is available.
@@ -337,7 +365,7 @@ pub fn evaluate_spec_roofline(input: &SpecRooflineInput) -> SpecRooflineVerdict 
 
     // Pure single-token decode latency: VRAM weight sweep + CPU cold-expert sweep + launch floor.
     let vram_ms = (active_gb * (1.0 - cold_fraction)) / bw * 1000.0;
-    // Host DDR5 CPU MoE throughput is ~10x slower than Arc A770 GDDR6 per active byte.
+    // Host DDR5 CPU MoE throughput is ~10x slower than discrete GDDR6 per active byte.
     let cpu_cold_ms = (active_gb * cold_fraction) / (bw * 0.10) * 1000.0;
     let launch_floor_ms = 0.04 * (input.num_layers as f64);
     let target_step_ms = (vram_ms + cpu_cold_ms + launch_floor_ms).max(0.5);

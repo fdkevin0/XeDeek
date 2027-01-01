@@ -15,6 +15,7 @@ use self::spirv_cache::{
     derived_cache_arch, derived_cache_path_in_dir, load_derived_cache, persist_derived_cache,
     resolve_derived_cache_path,
 };
+use crate::arch_spec::{GpuArchSpec, DEFAULT_XE_CORES};
 use crate::cmdlist::{ImmediateList, L0Runtime, QueueKind};
 use crate::context::L0Context;
 use crate::discovery::KernelSource;
@@ -283,6 +284,7 @@ fn supports_indirect_slots<'a>(family: &str, names: impl IntoIterator<Item = &'a
 /// [`Self::from_zebin_pack_offline`]) for testing without `libze_loader.so.1`.
 pub struct KernelCatalog {
     ctx: Option<L0Context>,
+    arch_xe_cores: u32,
     source: Option<LazyCatalogSource>,
     base_origin: Option<KernelLoadOrigin>,
     spirv_jit_units: AtomicUsize,
@@ -351,13 +353,23 @@ impl KernelCatalog {
     /// Every resulting [`Kernel`] carries its parsed `.ze_info` execution environment and
     /// [`crate::ZeArgSchema`] list so [`crate::RecordingComputeSink`] enforces full ABI parity.
     pub fn from_zebin_pack_offline(pack: &ZebinPack) -> L0Result<Self> {
-        let catalog = Self::empty(None, None, None);
+        let mut catalog = Self::empty(None, None, None);
+        if let Some(spec) = GpuArchSpec::from_target_name(pack.device_arch()) {
+            catalog.arch_xe_cores = spec.xe_cores;
+        }
         for (unit, bundle) in pack.iter_bundles() {
             let entry = Self::build_unit_entry_offline(bundle)?;
             let _ = catalog.units[unit.id() as usize].set(entry);
         }
         catalog.populate_hot_kernels(None);
         Ok(catalog)
+    }
+
+    /// Returns the target GPU's Xe-core count used for occupancy-aware Split-K dispatch thresholds.
+    #[inline]
+    #[must_use]
+    pub const fn xe_cores(&self) -> u32 {
+        self.arch_xe_cores
     }
 
     /// Returns `true` if this catalog was constructed offline without a live [`L0Context`].
@@ -749,8 +761,12 @@ impl KernelCatalog {
             .map(|_| AtomicU32::new(HOT_UNSET))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let arch_xe_cores = ctx
+            .as_ref()
+            .map_or(DEFAULT_XE_CORES, |c| c.device_info().xe_cores());
         Self {
             ctx,
+            arch_xe_cores,
             source,
             base_origin,
             spirv_jit_units: AtomicUsize::new(0),

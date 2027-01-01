@@ -89,11 +89,30 @@ pub fn parse_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
     xedeek_core::parse_meminfo_kb_field(meminfo, "MemAvailable:")?.checked_mul(1024)
 }
 
+/// Parses `MemTotal` in bytes from Linux `/proc/meminfo` text.
+#[must_use]
+pub fn parse_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    xedeek_core::parse_meminfo_kb_field(meminfo, "MemTotal:")?.checked_mul(1024)
+}
+
+/// Parses `MemTotal` in bytes from a Linux `/proc/meminfo`-formatted file.
+#[must_use]
+pub fn read_host_ram_bytes_from(meminfo_path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(meminfo_path).ok()?;
+    parse_meminfo_total_bytes(&text)
+}
+
 /// Returns Linux `MemAvailable` in bytes from `/proc/meminfo`, or `None` if unavailable.
 #[must_use]
 pub fn host_mem_available_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_meminfo_available_bytes(&text)
+}
+
+/// Returns Linux `MemTotal` in bytes from `/proc/meminfo`, or `None` if unavailable.
+#[must_use]
+pub fn host_mem_total_bytes() -> Option<u64> {
+    read_host_ram_bytes_from(Path::new("/proc/meminfo"))
 }
 
 /// Read-only memory-mapped file handle with explicit kernel paging hints (`madvise`).

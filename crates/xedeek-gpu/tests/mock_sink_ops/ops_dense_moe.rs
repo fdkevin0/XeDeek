@@ -970,13 +970,30 @@ fn assert_moe_occupancy_matrix_all_14_formats(cat: &KernelCatalog, fx: &mut Fixt
             (64, 288, MoeExecutionRegime::PrefillXmx),
         ] {
             let (gu_kg, dn_kg, gs) = (hidden / ka, inter / ka, if m == 1 { 0 } else { 8 });
+            let xe_cores = cat.xe_cores();
             assert_eq!(
-                classify_moe_regime(q, MoeProjection::GateUpSwiGlu, Some(m), ng, gs, gu_kg),
+                classify_moe_regime(
+                    q,
+                    MoeProjection::GateUpSwiGlu,
+                    Some(m),
+                    ng,
+                    gs,
+                    gu_kg,
+                    xe_cores
+                ),
                 want,
                 "GU regime mismatch for {q:?} M={m}"
             );
             assert_eq!(
-                classify_moe_regime(q, MoeProjection::DownStage1, Some(m), ng, gs, dn_kg),
+                classify_moe_regime(
+                    q,
+                    MoeProjection::DownStage1,
+                    Some(m),
+                    ng,
+                    gs,
+                    dn_kg,
+                    xe_cores
+                ),
                 want,
                 "DN regime mismatch for {q:?} M={m}"
             );
@@ -1007,4 +1024,65 @@ fn moe_orthogonal_matrix_enforces_small_batch_verify_occupancy_across_all_14_for
     let mut fx = Fixture::new(strict);
     assert_moe_occupancy_matrix_all_14_formats(&cat, &mut fx);
     assert!(fx.sink.launch_count() > 0);
+}
+
+#[test]
+fn classify_moe_regime_scales_occupancy_threshold_by_arch_xe_cores() {
+    use xedeek_core::ExpertQuant;
+    use xedeek_gpu::{GpuArchSpec, INTEL_PCI_VENDOR_ID};
+
+    let acm_g10 = GpuArchSpec::from_pci_id(INTEL_PCI_VENDOR_ID, 0x56a0).unwrap();
+    let bmg_g21 = GpuArchSpec::from_pci_id(INTEL_PCI_VENDOR_ID, 0xe20b).unwrap();
+    let acm_g11 = GpuArchSpec::from_pci_id(INTEL_PCI_VENDOR_ID, 0x56a5).unwrap();
+
+    // 96 groups is <= 4*32 (128) on ACM-G10 (Verify), but > 4*20 (80) on BMG-G21 (PrefillXmx).
+    assert_eq!(
+        classify_moe_regime(
+            ExpertQuant::W4A16G128,
+            MoeProjection::GateUpSwiGlu,
+            Some(4),
+            96,
+            8,
+            16,
+            acm_g10.xe_cores,
+        ),
+        MoeExecutionRegime::SmallBatchVerify
+    );
+    assert_eq!(
+        classify_moe_regime(
+            ExpertQuant::W4A16G128,
+            MoeProjection::GateUpSwiGlu,
+            Some(4),
+            96,
+            8,
+            16,
+            bmg_g21.xe_cores,
+        ),
+        MoeExecutionRegime::PrefillXmx
+    );
+    // 40 groups is <= 4*20 (80) on BMG-G21 (Verify), but > 4*8 (32) on ACM-G11 (PrefillXmx).
+    assert_eq!(
+        classify_moe_regime(
+            ExpertQuant::W4A16G128,
+            MoeProjection::GateUpSwiGlu,
+            Some(4),
+            40,
+            8,
+            16,
+            bmg_g21.xe_cores,
+        ),
+        MoeExecutionRegime::SmallBatchVerify
+    );
+    assert_eq!(
+        classify_moe_regime(
+            ExpertQuant::W4A16G128,
+            MoeProjection::GateUpSwiGlu,
+            Some(4),
+            40,
+            8,
+            16,
+            acm_g11.xe_cores,
+        ),
+        MoeExecutionRegime::PrefillXmx
+    );
 }

@@ -1,5 +1,8 @@
 //! Heterogeneous CPU/GPU MoE wave makespan planner.
 
+use xedeek_gpu::GpuArchSpec;
+use xedeek_sys::HardwareProfile;
+
 use crate::policy::PolicyError;
 
 /// Storage residency class of an expert weight tensor.
@@ -86,6 +89,14 @@ impl CostCurve {
         }
     }
 
+    const fn with_knee_and_tail_mult(self, knee: f64, tail_mult: f64) -> Self {
+        Self {
+            knee,
+            tail_slope: self.slope * tail_mult,
+            ..self
+        }
+    }
+
     /// Evaluates the piecewise-linear curve at `x` (returns `0.0` when `x <= 0.0`).
     #[must_use]
     pub fn eval(&self, x: f64) -> f64 {
@@ -163,18 +174,40 @@ impl DeviceTopologyProfile {
         }
     }
 
-    /// Intel Arc A770 16GB + AMD Ryzen 5 7500F decode topology profile.
+    /// Builds a calibrated dedicated-VRAM decode/prefill topology profile from measured hardware
+    /// bandwidths `(vram_bw_gb_s, pcie_h2d_gb_s, host_ram_gb_s)` and launch floors
+    /// `(gpu_launch_us, cpu_launch_us)`.
     #[must_use]
-    pub const fn a770_7500f() -> Self {
+    pub fn from_measured_bandwidths(
+        (vram_bw_gb_s, pcie_h2d_gb_s, host_ram_gb_s): (f64, f64, f64),
+        (gpu_launch_us, cpu_launch_us): (f64, f64),
+        expert_bytes: usize,
+        bank_experts: usize,
+        resident_host_mirror: bool,
+    ) -> Self {
+        let ref_bytes = StageCalibration::REFERENCE_BYTES as f64;
+        let vram_bw = vram_bw_gb_s.max(1.0);
+        let pcie_bw = pcie_h2d_gb_s.max(1.0);
+        let host_bw = host_ram_gb_s.max(1.0);
+        let h2d_us = ref_bytes / (pcie_bw * 1_000.0);
+        // Host mmap -> pinned staging reads and writes host DRAM (~0.55x sequential read peak).
+        let mmap_stage_us = ref_bytes / (host_bw * 0.55 * 1_000.0);
+        let gpu_sweep_us = ref_bytes / (vram_bw * 1_000.0);
+        let cpu_sweep_us = ref_bytes / (host_bw * 1_000.0);
+        let gpu_intercept = gpu_launch_us.max(4.0).max(gpu_sweep_us);
+        let cpu_intercept = cpu_launch_us.max(15.0).max(cpu_sweep_us * 0.8);
+        let gpu_slope = (gpu_sweep_us * 0.12).max(0.25);
+        let cpu_slope = (cpu_sweep_us * 0.12).max(1.0);
+        let bank_bytes = bank_experts.saturating_mul(expert_bytes);
         Self::dedicated(
-            8 * StageCalibration::REFERENCE_BYTES,
-            8,
-            true,
+            bank_bytes,
+            bank_experts,
+            resident_host_mirror,
             StageCalibration {
-                cpu_kernel: CostCurve::pw(32.4, 4.6, 32.0, 4.0),
-                gpu_kernel: CostCurve::pw(5.2, 0.7, 32.0, 0.35),
-                h2d: CostCurve::linear(95.0),
-                mmap_stage: CostCurve::linear(70.0),
+                cpu_kernel: CostCurve::pw(cpu_intercept, cpu_slope, 32.0, cpu_slope * 0.87),
+                gpu_kernel: CostCurve::pw(gpu_intercept, gpu_slope, 32.0, gpu_slope * 0.5),
+                h2d: CostCurve::linear(h2d_us),
+                mmap_stage: CostCurve::linear(mmap_stage_us),
                 cpu_dma_overlap: CostCurve::linear(0.03),
                 gpu_dma_overlap: CostCurve::linear(0.02),
                 shared_bytes_per_us: 0.0,
@@ -182,23 +215,67 @@ impl DeviceTopologyProfile {
         )
     }
 
-    /// Calibrated A770 + 7500F cold prefill profile scaled to `expert_bytes`.
+    /// Builds a dedicated-VRAM topology profile from a calibrated [`HardwareProfile`],
+    /// falling back to `0.65 * GpuArchSpec::theoretical_bw_gb_s` when uncalibrated.
     #[must_use]
-    pub(crate) const fn a770_7500f_prefill(expert_bytes: usize, bank_experts: usize) -> Self {
-        Self::dedicated(
-            bank_experts * expert_bytes,
+    pub fn from_hardware_profile(
+        profile: Option<&HardwareProfile>,
+        gpu_arch: Option<&GpuArchSpec>,
+        expert_bytes: usize,
+        bank_experts: usize,
+        resident_host_mirror: bool,
+    ) -> Self {
+        let fallback_spec = gpu_arch.unwrap_or(GpuArchSpec::default_fallback());
+        let vram_bw = profile
+            .map(|p| p.gpu.d2d_copy_gb_s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| fallback_spec.estimated_sustained_bw_gb_s());
+        let pcie_bw = profile
+            .map(|p| p.gpu.pcie_h2d_gb_s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(20.0);
+        let host_bw = profile
+            .map(|p| {
+                if p.cpu.host_ram_optimal_gb_s.is_finite() && p.cpu.host_ram_optimal_gb_s > 0.0 {
+                    p.cpu.host_ram_optimal_gb_s
+                } else {
+                    p.cpu.host_ram_peak_gb_s
+                }
+            })
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(45.0);
+        let gpu_launch = profile
+            .map(|p| p.gpu.empty_launch_us)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(5.0);
+        let cpu_launch = profile
+            .map(|p| p.cpu.empty_launch_us)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(20.0);
+        Self::from_measured_bandwidths(
+            (vram_bw, pcie_bw, host_bw),
+            (gpu_launch, cpu_launch),
+            expert_bytes,
             bank_experts,
-            false,
-            StageCalibration {
-                cpu_kernel: CostCurve::pw(20.0, 5.2, 16.0, 6.4),
-                gpu_kernel: CostCurve::pw(12.0, 0.7, 32.0, 0.35),
-                h2d: CostCurve::linear(225.0),
-                mmap_stage: CostCurve::linear(145.0),
-                cpu_dma_overlap: CostCurve::linear(0.75),
-                gpu_dma_overlap: CostCurve::linear(0.02),
-                shared_bytes_per_us: 0.0,
-            },
+            resident_host_mirror,
         )
+    }
+
+    /// Cold-prefill dedicated-VRAM topology profile scaled to `expert_bytes` and `bank_experts`,
+    /// derived from [`HardwareProfile`] (or `0.65 * GpuArchSpec::theoretical_bw_gb_s` fallback).
+    #[must_use]
+    pub fn prefill_from_hardware_profile(
+        profile: Option<&HardwareProfile>,
+        gpu_arch: Option<&GpuArchSpec>,
+        expert_bytes: usize,
+        bank_experts: usize,
+    ) -> Self {
+        let mut prof =
+            Self::from_hardware_profile(profile, gpu_arch, expert_bytes, bank_experts, false);
+        // Prefill concurrent CPU + PCIe DMA contends more strongly on host DRAM channels.
+        prof.costs.cpu_dma_overlap = CostCurve::linear(0.15);
+        prof.costs.cpu_kernel = prof.costs.cpu_kernel.with_knee_and_tail_mult(16.0, 1.2);
+        prof
     }
 }
 

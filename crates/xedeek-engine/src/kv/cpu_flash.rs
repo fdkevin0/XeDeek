@@ -832,19 +832,13 @@ mod tests {
 
         let cpu = CpuMoeEngine::new(1);
         let dir = tempdir().unwrap();
-        let mut mla_store =
-            ColdBlockStore::new_temp(dir.path(), ColdPageGeometry::MlaAbsorbed, 4).unwrap();
+        let mla_geom = ColdPageGeometry::MlaAbsorbed(crate::kv::DcBoxLayout::new(512, 64).unwrap());
+        let mut mla_store = ColdBlockStore::new_temp(dir.path(), mla_geom, 4).unwrap();
         let q = vec![0.0f32; 8 * 128];
-        assert!(eval_cold_block_store_attention(
-            &mut mla_store,
-            ColdPageGeometry::MlaAbsorbed,
-            &cpu,
-            &q,
-            8,
-            0.1,
-            &[],
-        )
-        .is_err());
+        assert!(
+            eval_cold_block_store_attention(&mut mla_store, mla_geom, &cpu, &q, 8, 0.1, &[],)
+                .is_err()
+        );
 
         assert!(merge_hot_and_cold_attention(&[0.0; 4], &[0.0; 2], &[0.0; 2], &[0.0], 2).is_err());
     }

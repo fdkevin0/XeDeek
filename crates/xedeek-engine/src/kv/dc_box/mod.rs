@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 
 use xedeek_cpu::dc_box::{
     build_dc_box_f32, score_dc_boxes_batch, score_dc_boxes_mla_batch, DcBoxScores,
-    DC_BOX_BLOCK_TOKENS, DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM, DC_BOX_SUB_BOXES_PER_PAGE,
+    DC_BOX_BLOCK_TOKENS, DC_BOX_SUB_BOXES_PER_PAGE,
 };
 
 use crate::kv::{KvError, KV_PAGE_TOKENS};
@@ -18,9 +18,9 @@ pub use xedeek_core::DcBoxConfig;
 
 pub use crate::kv::cold_store::{
     ColdBlockKey, ColdBlockRequest, ColdBlockStore as DcBoxColdArchive,
-    ColdPageGeometry as DcBoxPageGeometry, ColdStoreStats as DcBoxArchiveStats, PlannedIoBlock,
-    PreIoReadPlan, ResolvedBlockSource, COLD_BLOCK_HEADER_BYTES as DC_BOX_COLD_HEADER_BYTES,
-    MLA_KV_SCALE_GROUPS as DC_BOX_MLA_KV_GROUPS,
+    ColdPageGeometry as DcBoxPageGeometry, ColdStoreStats as DcBoxArchiveStats, DcBoxLayout,
+    PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
+    COLD_BLOCK_HEADER_BYTES as DC_BOX_COLD_HEADER_BYTES,
 };
 pub use crate::kv::working_set::{
     expand_and_coalesce_spans, BankId, CoalescedPageRun, CoalescedSpanPlan, L4WorkingSetConfig,
@@ -138,6 +138,7 @@ enum DcBoxStorage {
         planes: Vec<BoxPlane>,
     },
     MlaAbsorbed {
+        layout: DcBoxLayout,
         c_planes: Vec<BoxPlane>,
         pe_planes: Vec<BoxPlane>,
     },
@@ -181,22 +182,28 @@ impl DcBoxIndex {
         })
     }
 
-    /// Creates an absorbed MLA `DC-Box` index for `num_layers × max_pages` (`c_KV[512]`, `k_pe[64]`).
-    pub fn new_mla(num_layers: usize, max_pages: usize) -> Result<Self, KvError> {
+    /// Creates an absorbed MLA `DC-Box` index for `num_layers × max_pages` using `layout`.
+    pub fn new_mla(
+        num_layers: usize,
+        max_pages: usize,
+        layout: DcBoxLayout,
+    ) -> Result<Self, KvError> {
         if num_layers == 0 || max_pages == 0 {
             return Err(KvError::InvalidPlan(
                 "DcBoxIndex::new_mla requires positive layers and max_pages",
             ));
         }
+        layout.validate()?;
         Ok(Self {
             num_layers,
             max_pages,
             storage: DcBoxStorage::MlaAbsorbed {
+                layout,
                 c_planes: (0..num_layers)
-                    .map(|_| BoxPlane::new(max_pages, DC_BOX_MLA_KV_LORA_DIM))
+                    .map(|_| BoxPlane::new(max_pages, layout.kv_lora_dim))
                     .collect(),
                 pe_planes: (0..num_layers)
-                    .map(|_| BoxPlane::new(max_pages, DC_BOX_MLA_K_PE_DIM))
+                    .map(|_| BoxPlane::new(max_pages, layout.k_pe_dim))
                     .collect(),
             },
         })
@@ -209,6 +216,7 @@ impl DcBoxIndex {
             DcBoxStorage::MlaAbsorbed {
                 c_planes,
                 pe_planes,
+                ..
             } => {
                 c_planes.iter_mut().for_each(BoxPlane::reset);
                 pe_planes.iter_mut().for_each(BoxPlane::reset);
@@ -251,7 +259,7 @@ impl DcBoxIndex {
         Ok(())
     }
 
-    /// Indexes one 64-token (or partial trailing) absorbed MLA page `(c_kv[n, 512], k_pe[n, 64])`.
+    /// Indexes one 64-token (or partial trailing) absorbed MLA page `(c_kv[n, kv_lora_dim], k_pe[n, k_pe_dim])`.
     pub fn update_mla_page(
         &mut self,
         layer: usize,
@@ -260,6 +268,7 @@ impl DcBoxIndex {
         k_pe: &[f32],
     ) -> Result<(), KvError> {
         let DcBoxStorage::MlaAbsorbed {
+            layout,
             c_planes,
             pe_planes,
         } = &mut self.storage
@@ -268,13 +277,13 @@ impl DcBoxIndex {
                 "update_mla_page called on GQA DC-Box index",
             ));
         };
-        let n_tokens = c_kv.len() / DC_BOX_MLA_KV_LORA_DIM;
+        let n_tokens = c_kv.len() / layout.kv_lora_dim;
         if layer >= self.num_layers
             || page_idx >= self.max_pages
             || c_kv.is_empty()
-            || !c_kv.len().is_multiple_of(DC_BOX_MLA_KV_LORA_DIM)
-            || !k_pe.len().is_multiple_of(DC_BOX_MLA_K_PE_DIM)
-            || n_tokens != k_pe.len() / DC_BOX_MLA_K_PE_DIM
+            || !c_kv.len().is_multiple_of(layout.kv_lora_dim)
+            || !k_pe.len().is_multiple_of(layout.k_pe_dim)
+            || n_tokens != k_pe.len() / layout.k_pe_dim
             || n_tokens > KV_PAGE_TOKENS
         {
             return Err(KvError::InvalidPlan("invalid DC-Box MLA page update"));
@@ -339,6 +348,7 @@ impl DcBoxIndex {
         num_pages: usize,
     ) -> Result<Vec<DcBoxScores>, KvError> {
         let DcBoxStorage::MlaAbsorbed {
+            layout,
             c_planes,
             pe_planes,
         } = &self.storage
@@ -351,25 +361,26 @@ impl DcBoxIndex {
             return Err(KvError::InvalidPlan("DC-Box MLA score bounds exceeded"));
         }
         if q_nope_abs.is_empty()
-            || !q_nope_abs.len().is_multiple_of(DC_BOX_MLA_KV_LORA_DIM)
-            || !q_pe.len().is_multiple_of(DC_BOX_MLA_K_PE_DIM)
+            || !q_nope_abs.len().is_multiple_of(layout.kv_lora_dim)
+            || !q_pe.len().is_multiple_of(layout.k_pe_dim)
         {
             return Err(KvError::InvalidPlan(
-                "DC-Box MLA query dimensions must align with (512, 64)",
+                "DC-Box MLA query dimensions must align with DcBoxLayout",
             ));
         }
-        let n_heads = q_nope_abs.len() / DC_BOX_MLA_KV_LORA_DIM;
-        if n_heads != q_pe.len() / DC_BOX_MLA_K_PE_DIM {
+        let n_heads = q_nope_abs.len() / layout.kv_lora_dim;
+        if n_heads != q_pe.len() / layout.k_pe_dim {
             return Err(KvError::InvalidPlan(
                 "DC-Box MLA q_nope_abs and q_pe head counts must match",
             ));
         }
+        let (cd, pd) = (layout.kv_lora_dim, layout.k_pe_dim);
         score_heads_to_pages(num_pages, n_heads, |h, num_subs, sub_scores| {
             let (c_min, c_max, c_sc) = c_planes[layer].slices(num_subs);
             let (pe_min, pe_max, pe_sc) = pe_planes[layer].slices(num_subs);
             score_dc_boxes_mla_batch(
-                &q_nope_abs[h * DC_BOX_MLA_KV_LORA_DIM..(h + 1) * DC_BOX_MLA_KV_LORA_DIM],
-                &q_pe[h * DC_BOX_MLA_K_PE_DIM..(h + 1) * DC_BOX_MLA_K_PE_DIM],
+                &q_nope_abs[h * cd..(h + 1) * cd],
+                &q_pe[h * pd..(h + 1) * pd],
                 c_min,
                 c_max,
                 c_sc,

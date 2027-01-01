@@ -800,7 +800,10 @@ mod packets_tests {
         assert_eq!(XeGen::from_device_id(0x7d55), None);
         assert_eq!(XeGen::from_arch("bmg-g21"), Some(XeGen::Xe2));
         assert_eq!(XeGen::from_arch("spir64"), None);
-        assert_eq!(XeGen::Gen125.pat_table(), XePatTable::dg2());
+        assert_eq!(
+            super::device::pat_table_for(XeGen::Gen125),
+            XePatTable::dg2()
+        );
     }
 
     #[test]

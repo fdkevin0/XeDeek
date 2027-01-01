@@ -16,7 +16,8 @@ use xedeek_model_io::{
     PleRamQuant,
 };
 use xedeek_sys::{
-    CalibrationStore, DispatchPolicy, HardwareProfileStore, VramCalibrationLookupStatus, XdgPaths,
+    CalibrationStore, DispatchPolicy, HardwareProfile, HardwareProfileStore,
+    VramCalibrationLookupStatus, XdgPaths,
 };
 
 use crate::causal_actor::CompiledRunner;
@@ -113,8 +114,11 @@ impl<'a> EngineBuilder<'a> {
             )));
         }
         let (ple_quant, kv_quant) = parse_quant_modes(cfg.spec)?;
-        let cpu_threads =
-            effective_moe_cpu_threads(cfg.runtime.moe_cpu_threads, apply_dispatch_policy(cfg.xdg));
+        let hw_profile = resolve_hardware_profile(cfg.xdg);
+        let cpu_threads = effective_moe_cpu_threads(
+            cfg.runtime.moe_cpu_threads,
+            apply_dispatch_policy_from(hw_profile.as_ref()),
+        );
         let kv_cache_dir = (cfg.runtime.kv_cache_disk_gb > 0.0).then(|| {
             cfg.runtime.kv_cache_dir.map_or_else(
                 || cfg.xdg.kv_cache_dir_for_model(cfg.model_id),
@@ -175,6 +179,7 @@ impl<'a> EngineBuilder<'a> {
             cfg.spec,
             raw_draft,
             vram_cap,
+            hw_profile.as_ref(),
         );
         warn_ignored_spec_options(cfg.model_id, family.as_str(), caps, cfg.spec);
         let opts = build_compiled_options(
@@ -244,6 +249,7 @@ pub fn effective_spec_enabled(
         return raw_draft.is_some();
     };
     let vram_cap = resolve_vram_cap_bytes(spec, xdg, Some(Box::new(gpu_fingerprint_probe)));
+    let hw_profile = resolve_hardware_profile(xdg);
     resolve_gated_draft(
         model_id,
         &m.config,
@@ -251,6 +257,7 @@ pub fn effective_spec_enabled(
         spec,
         raw_draft,
         vram_cap,
+        hw_profile.as_ref(),
     )
     .0
     .is_some()
@@ -410,8 +417,8 @@ fn gate_draft_by_roofline<'a>(
     weight_dtype: Option<TensorDType>,
     spec: &ModelSpec,
     effective_draft: Option<&'a Path>,
-    draft_reserve_bytes: u64,
-    vram_cap_bytes: u64,
+    (draft_reserve_bytes, vram_cap_bytes): (u64, u64),
+    hw_profile: Option<&HardwareProfile>,
 ) -> Option<&'a Path> {
     let draft_path = effective_draft?;
     let strategy = if draft_path == spec.model {
@@ -428,14 +435,23 @@ fn gate_draft_by_roofline<'a>(
         SpecStrategy::Eagle3 => 3,
         SpecStrategy::DFlash2 => 4,
     });
-    match evaluate_spec_roofline(&SpecRooflineInput::from_model_config_with_dtype(
-        cfg,
-        weight_dtype,
-        strategy,
-        draft_k,
-        draft_reserve_bytes,
-        vram_cap_bytes,
-    )) {
+    let gpu_arch = hw_profile.and_then(|p| {
+        xedeek_gpu::GpuArchSpec::from_pci_id(
+            p.fingerprint.gpu_vendor_id,
+            p.fingerprint.gpu_device_id,
+        )
+    });
+    match evaluate_spec_roofline(
+        &SpecRooflineInput::from_model_config_with_dtype(
+            cfg,
+            weight_dtype,
+            strategy,
+            draft_k,
+            draft_reserve_bytes,
+            vram_cap_bytes,
+        )
+        .with_hardware_profile(hw_profile, gpu_arch),
+    ) {
         SpecRooflineVerdict::Allow { .. } => Some(draft_path),
         SpecRooflineVerdict::Skip {
             predicted_speedup,
@@ -461,6 +477,7 @@ fn resolve_gated_draft<'a>(
     spec: &'a ModelSpec,
     effective_draft: Option<&'a Path>,
     vram_cap_bytes: Option<u64>,
+    hw_profile: Option<&HardwareProfile>,
 ) -> (Option<&'a Path>, u64, SpecDecodeConfig) {
     let raw_reserve = effective_draft.map_or(0, |_| {
         estimate_draft_vram_reserve_bytes(
@@ -474,8 +491,11 @@ fn resolve_gated_draft<'a>(
         manifest_gu_dtype,
         spec,
         effective_draft,
-        raw_reserve,
-        vram_cap_bytes.unwrap_or(15 * 1024 * 1024 * 1024),
+        (
+            raw_reserve,
+            vram_cap_bytes.unwrap_or(15 * 1024 * 1024 * 1024),
+        ),
+        hw_profile,
     );
     let (default_k, default_mode) = if gated.is_some() {
         (5, "calibrated")
@@ -496,20 +516,33 @@ fn resolve_gated_draft<'a>(
     )
 }
 
-fn select_dispatch_policy_for(
-    store: &HardwareProfileStore,
+fn select_hardware_profile_for<'a>(
+    store: &'a HardwareProfileStore,
     cpu_model: &str,
     cpuset_cores: usize,
-) -> Option<DispatchPolicy> {
+) -> Option<&'a HardwareProfile> {
     let target = cpuset_cores.max(1);
     store
         .iter()
         .filter(|p| p.fingerprint.cpu_model == cpu_model && p.fingerprint.cpuset_cores == target)
         .max_by(|a, b| a.updated_at_utc.cmp(&b.updated_at_utc))
-        .map(|p| p.dispatch_policy)
 }
 
+#[cfg(test)]
+fn select_dispatch_policy_for(
+    store: &HardwareProfileStore,
+    cpu_model: &str,
+    cpuset_cores: usize,
+) -> Option<DispatchPolicy> {
+    select_hardware_profile_for(store, cpu_model, cpuset_cores).map(|p| p.dispatch_policy)
+}
+
+#[cfg(test)]
 fn resolve_dispatch_policy(xdg: &XdgPaths) -> Option<DispatchPolicy> {
+    resolve_hardware_profile(xdg).map(|p| p.dispatch_policy)
+}
+
+fn resolve_hardware_profile(xdg: &XdgPaths) -> Option<HardwareProfile> {
     let store = HardwareProfileStore::load_or_empty(xdg.hardware_profile_path())
         .ok()
         .filter(|s| !s.is_empty())?;
@@ -517,15 +550,15 @@ fn resolve_dispatch_policy(xdg: &XdgPaths) -> Option<DispatchPolicy> {
         xedeek_cpu::read_cpu_model(),
         xedeek_sys::detect_cpu_topology().cpu_order.len().max(1),
     );
-    let policy = select_dispatch_policy_for(&store, &cpu_model, cpuset_cores);
-    if policy.is_none() {
+    let profile = select_hardware_profile_for(&store, &cpu_model, cpuset_cores).cloned();
+    if profile.is_none() {
         tracing::warn!(cpu_model = %cpu_model, cpuset_cores, "no hardware_profile.json entry matches host CPU/cpuset; run `xedeek doctor --tune` to refresh");
     }
-    policy
+    profile
 }
 
-fn apply_dispatch_policy(xdg: &XdgPaths) -> Option<DispatchPolicy> {
-    let policy = resolve_dispatch_policy(xdg)?;
+fn apply_dispatch_policy_from(profile: Option<&HardwareProfile>) -> Option<DispatchPolicy> {
+    let policy = profile?.dispatch_policy;
     xedeek_cpu::set_cpu_moe_isa_policy(policy.cpu_moe_w4a16_isa, policy.cpu_moe_w3a16_isa);
     tracing::info!(
         optimal_moe_cpu_threads = policy.optimal_moe_cpu_threads,
@@ -876,10 +909,13 @@ mod tests {
 
     #[test]
     fn vram_cap_lookup_matches_device_and_driver_and_rejects_mismatch() {
+        let dev_name = xedeek_gpu::GpuArchSpec::from_pci_id(0x8086, 0x56a0)
+            .expect("acm-g10")
+            .display_name;
         let mut store = CalibrationStore::new();
         store
             .upsert(xedeek_sys::VramCalibrationRecord {
-                device: "Intel(R) Arc(TM) A770 Graphics".into(),
+                device: dev_name.into(),
                 driver: "l0-xe-7.0.0".into(),
                 peak_no_evict_mb: 16_000,
                 safe_cap_mb: 15_744,
@@ -887,19 +923,11 @@ mod tests {
             .expect("upsert");
         let mut spec = ModelSpec::new("/models/qwen4-35b-a3b");
         assert_eq!(
-            resolve_vram_cap_bytes_for(
-                &spec,
-                &store,
-                Some(("Intel(R) Arc(TM) A770 Graphics", "l0-xe-7.0.0"))
-            ),
+            resolve_vram_cap_bytes_for(&spec, &store, Some((dev_name, "l0-xe-7.0.0"))),
             Some(15_744 * 1024 * 1024)
         );
         assert_eq!(
-            resolve_vram_cap_bytes_for(
-                &spec,
-                &store,
-                Some(("Intel(R) Arc(TM) A770 Graphics", "l0-xe-6.12.0"))
-            ),
+            resolve_vram_cap_bytes_for(&spec, &store, Some((dev_name, "l0-xe-6.12.0"))),
             None
         );
         assert_eq!(resolve_vram_cap_bytes_for(&spec, &store, None), None);
@@ -931,8 +959,8 @@ mod tests {
             None,
             &auto_spec,
             Some(draft_dir),
-            2 * 1024 * 1024 * 1024,
-            15 * 1024 * 1024 * 1024,
+            (2 * 1024 * 1024 * 1024, 15 * 1024 * 1024 * 1024),
+            None,
         )
         .is_none());
         let mut forced = auto_spec;
@@ -944,8 +972,8 @@ mod tests {
                 None,
                 &forced,
                 Some(draft_dir),
-                2 * 1024 * 1024 * 1024,
-                15 * 1024 * 1024 * 1024,
+                (2 * 1024 * 1024 * 1024, 15 * 1024 * 1024 * 1024),
+                None,
             ),
             Some(draft_dir)
         );
@@ -956,8 +984,8 @@ mod tests {
                 None,
                 &ModelSpec::new(model_dir),
                 Some(model_dir),
-                0,
-                15 * 1024 * 1024 * 1024,
+                (0, 15 * 1024 * 1024 * 1024),
+                None,
             ),
             Some(model_dir)
         );

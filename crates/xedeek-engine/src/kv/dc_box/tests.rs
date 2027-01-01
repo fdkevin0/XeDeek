@@ -10,11 +10,15 @@ use rand::RngExt as _;
 use rand::SeedableRng as _;
 use rand_chacha::ChaCha8Rng;
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_cpu::dc_box::{DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM};
 use xedeek_sys::{ApstKeepaliveConfig, NvmeApstKeepalive, DIRECT_BLOCK_ALIGN};
 
 use super::*;
 use crate::kv::KV_PAGE_TOKENS;
+
+const TEST_MLA_LAYOUT: DcBoxLayout = DcBoxLayout {
+    kv_lora_dim: 512,
+    k_pe_dim: 64,
+};
 
 fn apply_rope_half_split(vec: &mut [f32], pos: usize, rot_dim: usize, theta: f32) {
     let half = rot_dim / 2;
@@ -91,10 +95,15 @@ fn verify_gqa_zero_ub_underestimation(
     }
 }
 
-fn verify_mla_zero_ub_underestimation(seed: u64, n_heads: usize, num_pages: usize) {
+fn verify_mla_zero_ub_underestimation_with(
+    seed: u64,
+    n_heads: usize,
+    num_pages: usize,
+    layout: DcBoxLayout,
+) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut index = DcBoxIndex::new_mla(1, num_pages).unwrap();
-    let (cd, pd) = (DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM);
+    let mut index = DcBoxIndex::new_mla(1, num_pages, layout).unwrap();
+    let (cd, pd) = (layout.kv_lora_dim, layout.k_pe_dim);
     let pages: Vec<(Vec<f32>, Vec<f32>)> = (0..num_pages)
         .map(|p| {
             let c_buf = rand_f32s(&mut rng, KV_PAGE_TOKENS * cd, 1.0);
@@ -137,6 +146,10 @@ fn verify_mla_zero_ub_underestimation(seed: u64, n_heads: usize, num_pages: usiz
             "MLA UB underestimated at page {p}"
         );
     }
+}
+
+fn verify_mla_zero_ub_underestimation(seed: u64, n_heads: usize, num_pages: usize) {
+    verify_mla_zero_ub_underestimation_with(seed, n_heads, num_pages, TEST_MLA_LAYOUT);
 }
 
 fn assert_pruned_and_recalled(scores: &[DcBoxScores], num_pages: usize, needle_pages: &[usize]) {
@@ -189,11 +202,11 @@ fn verify_mla_pruning_and_needle_recall(needle_pages: &[usize]) {
     let (num_pages, n_heads, cd, pd) = (
         128usize,
         4usize,
-        DC_BOX_MLA_KV_LORA_DIM,
-        DC_BOX_MLA_K_PE_DIM,
+        TEST_MLA_LAYOUT.kv_lora_dim,
+        TEST_MLA_LAYOUT.k_pe_dim,
     );
     let mut rng = ChaCha8Rng::seed_from_u64(0x1650_00AA);
-    let mut index = DcBoxIndex::new_mla(1, num_pages).unwrap();
+    let mut index = DcBoxIndex::new_mla(1, num_pages, TEST_MLA_LAYOUT).unwrap();
     let q_nope: Vec<f32> = (0..n_heads * cd)
         .map(|i| if i % 3 == 0 { 0.6 } else { -0.4 })
         .collect();
@@ -297,10 +310,10 @@ fn verify_gqa_archive_roundtrip(kv_quant: KvQuantMode, head_dim: usize) {
 
 fn verify_mla_archive_roundtrip_and_corruption() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut archive =
-        DcBoxColdArchive::new_temp(tmp.path(), DcBoxPageGeometry::MlaAbsorbed, 64).unwrap();
+    let geom = DcBoxPageGeometry::MlaAbsorbed(TEST_MLA_LAYOUT);
+    let mut archive = DcBoxColdArchive::new_temp(tmp.path(), geom, 64).unwrap();
     assert_eq!(archive.disk_block_bytes() % DIRECT_BLOCK_ALIGN, 0);
-    let [c_b, sc_b, pe_b] = DcBoxPageGeometry::mla_plane_bytes();
+    let [c_b, sc_b, pe_b] = TEST_MLA_LAYOUT.mla_plane_bytes();
     let key = ColdBlockKey::new(2, 0, 9);
     let (c_kv, c_sc, k_pe) = (
         deterministic_bytes(c_b, 101),
@@ -596,10 +609,45 @@ fn expand_and_coalesce_spans_handles_sub_box_page_boundaries_dedup_and_filtering
 }
 
 #[test]
+fn dc_box_mla_layout_supports_dynamic_model_dims_and_enforces_32_alignment() {
+    let custom = DcBoxLayout::new(256, 32).unwrap();
+    assert_eq!(custom.kv_scale_groups(), 8);
+    assert_eq!(custom.total_dim(), 288);
+    assert_eq!(
+        custom.mla_plane_bytes(),
+        [
+            KV_PAGE_TOKENS * 256,
+            KV_PAGE_TOKENS * 8 * 2,
+            KV_PAGE_TOKENS * 32 * 2
+        ]
+    );
+    verify_mla_zero_ub_underestimation_with(0x1650_0256, 4, 8, custom);
+
+    assert!(DcBoxLayout::new(0, 64).is_err());
+    assert!(DcBoxLayout::new(500, 64).is_err());
+    assert!(DcBoxLayout::new(512, 48).is_err());
+
+    let mut cfg = xedeek_core::ModelConfig::default();
+    cfg.mixer.kv_lora_rank = 384;
+    cfg.mixer.qk_rope_head_dim = 96;
+    assert_eq!(
+        DcBoxLayout::from_model_config(&cfg).unwrap(),
+        DcBoxLayout {
+            kv_lora_dim: 384,
+            k_pe_dim: 96,
+        }
+    );
+}
+
+#[test]
 fn dc_box_archive_apst_keepalive_wires_activity_tracker_deterministically() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut archive =
-        DcBoxColdArchive::new_temp(tmp.path(), DcBoxPageGeometry::MlaAbsorbed, 16).unwrap();
+    let mut archive = DcBoxColdArchive::new_temp(
+        tmp.path(),
+        DcBoxPageGeometry::MlaAbsorbed(TEST_MLA_LAYOUT),
+        16,
+    )
+    .unwrap();
     assert!(
         !archive
             .enable_apst_keepalive(ApstKeepaliveConfig::default())

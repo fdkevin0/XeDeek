@@ -3,7 +3,7 @@
 
 use xedeek_core::{ModelConfig, ModelFamily};
 use xedeek_engine::policy::{
-    evaluate_spec_roofline, SpecRooflineInput, SpecStrategy, DEFAULT_VRAM_BANDWIDTH_GB_S,
+    evaluate_spec_roofline, resolve_vram_bandwidth_gb_s, SpecRooflineInput, SpecStrategy,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -162,6 +162,7 @@ fn roofline_allows_positive_speedup_paths_from_benchmarks() {
 
 #[test]
 fn roofline_speedup_is_monotonic_in_active_weight_bytes_and_handles_degenerate_inputs() {
+    let fallback_bw = resolve_vram_bandwidth_gb_s(None, None);
     let small = evaluate_spec_roofline(&SpecRooflineInput {
         family: ModelFamily::Qwen3Dense,
         strategy: SpecStrategy::DFlash2,
@@ -171,7 +172,7 @@ fn roofline_speedup_is_monotonic_in_active_weight_bytes_and_handles_degenerate_i
         draft_k: 4,
         draft_vram_reserve_bytes: 2 * GIB,
         vram_cap_bytes: 15 * GIB,
-        vram_bandwidth_gb_s: DEFAULT_VRAM_BANDWIDTH_GB_S,
+        vram_bandwidth_gb_s: fallback_bw,
     });
     let large = evaluate_spec_roofline(&SpecRooflineInput {
         family: ModelFamily::Qwen3Dense,
@@ -182,7 +183,7 @@ fn roofline_speedup_is_monotonic_in_active_weight_bytes_and_handles_degenerate_i
         draft_k: 4,
         draft_vram_reserve_bytes: 2 * GIB,
         vram_cap_bytes: 15 * GIB,
-        vram_bandwidth_gb_s: DEFAULT_VRAM_BANDWIDTH_GB_S,
+        vram_bandwidth_gb_s: fallback_bw,
     });
     assert!(large.predicted_speedup() > small.predicted_speedup());
 

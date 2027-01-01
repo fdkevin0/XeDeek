@@ -91,6 +91,20 @@ pub const MAX_GDN_BATCH_SIZE: usize = 4;
 pub(crate) const COMPILED_PREFILL_CHUNK_M: usize = 256;
 pub(crate) const COMPILED_HEAD_DIM_GQA64: usize = 64;
 pub(crate) const GPT_OSS_SWIGLU_ALPHA: f32 = 1.702;
+
+#[inline]
+pub(crate) const fn cfg_uses_bias_router(cfg: &ModelConfig) -> bool {
+    cfg.moe.uses_bias_router
+        || cfg.moe.swiglu_limit > 0.0
+        || matches!(cfg.family, xedeek_core::ModelFamily::GptOssMoe)
+}
+
+#[inline]
+pub(crate) const fn cfg_supports_mutable_m1_graph(cfg: &ModelConfig) -> bool {
+    cfg.mixer.supports_mutable_m1_graph
+        || cfg.mixer.attn_sinks
+        || matches!(cfg.family, xedeek_core::ModelFamily::GptOssMoe)
+}
 /// Maximum tokens per WideResidual (`NemoChonk`) prefill chunk.
 pub(crate) const NEMOCHONK_PREFILL_CHUNK_M: usize = 128;
 pub(crate) const NEMOCHONK_MAX_TOPK: usize = 16;

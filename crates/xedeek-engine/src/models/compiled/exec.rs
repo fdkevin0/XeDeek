@@ -391,7 +391,7 @@ impl CompiledEngine {
             || self.attn_res.is_some()
             || self.program.is_wide_res()
             || self.cache.dc_box.is_some()
-            || self.cfg.head_dim != 64
+            || !super::cfg_supports_mutable_m1_graph(&self.cfg)
             || matches!(self.kv_store, CompiledKvStore::Paged(_))
             || self
                 .moe

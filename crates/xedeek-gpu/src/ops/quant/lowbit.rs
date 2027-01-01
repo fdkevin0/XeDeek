@@ -331,6 +331,7 @@ impl LowBitKernels<'_> {
             p.num_groups,
             p.group_stride,
             num_k_groups,
+            self.0.xe_cores(),
         );
         let resolved = resolve_moe_kernel(
             fmt,
@@ -398,6 +399,7 @@ impl LowBitKernels<'_> {
             p.num_groups,
             p.group_stride,
             num_k_groups,
+            self.0.xe_cores(),
         );
         let resolved = resolve_moe_kernel(
             fmt,

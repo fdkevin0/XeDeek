@@ -10,13 +10,13 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xedeek_gpu::intel_gpu_arch;
 use xedeek_gpu::{
-    xe_direct_supports_arch, xe_direct_supports_arch_auto, GpuBackendSelection, L0Error,
+    intel_gpu_arch, xe_direct_supports_arch, xe_direct_supports_arch_auto, GpuBackendSelection,
+    L0Error, INTEL_PCI_VENDOR_ID,
 };
 use xedeek_sys::{EnvCheckStatus, EnvDiagnostic};
 
-const INTEL_VENDOR_ID: u32 = 0x8086;
+const INTEL_VENDOR_ID: u32 = INTEL_PCI_VENDOR_ID;
 const PCI_CLASS_BRIDGE: u64 = 0x060400;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -431,6 +431,42 @@ fn parse_gt_s(raw: &str) -> Option<f64> {
     let token = raw.split_whitespace().next()?;
     let val: f64 = token.parse().ok()?;
     (val.is_finite() && val > 0.0).then_some(val)
+}
+
+/// Theoretical unidirectional PCIe payload bandwidth (`GB/s`, `1e9` bytes/s) for `(gt_s, width)`.
+#[must_use]
+pub(crate) fn pcie_theoretical_bw_gb_s(gt_s: f64, width: u32) -> Option<f64> {
+    if !gt_s.is_finite() || gt_s <= 0.0 || width == 0 {
+        return None;
+    }
+    let w = f64::from(width);
+    let bw = if gt_s <= 5.5 {
+        // PCIe 1.0/2.0: 8b/10b encoding (10 bits per byte).
+        gt_s * w / 10.0
+    } else if gt_s <= 40.0 {
+        // PCIe 3.0/4.0/5.0: 128b/130b encoding.
+        gt_s * w * (128.0 / 130.0) / 8.0
+    } else {
+        // PCIe 6.0+: FLIT mode (~94% payload efficiency).
+        gt_s * w * 0.94 / 8.0
+    };
+    Some(bw)
+}
+
+/// Extracts theoretical unidirectional PCIe bandwidth (`GB/s`) from a `pcie_link` diagnostic detail
+/// formatted as `"{node}: {cur_gt_s} GT/s ... x{cur_width} (max ...)"`.
+#[must_use]
+pub(crate) fn parse_pcie_theoretical_bw_from_detail(detail: &str) -> Option<f64> {
+    let (_, after_colon) = detail.split_once(": ")?;
+    let cur_part = after_colon.split(" (").next()?.trim();
+    let gt_s = parse_gt_s(cur_part)?;
+    let width = cur_part
+        .split_whitespace()
+        .last()?
+        .strip_prefix('x')?
+        .parse::<u32>()
+        .ok()?;
+    pcie_theoretical_bw_gb_s(gt_s, width)
 }
 
 fn read_pcie_link(dir: &Path) -> Option<PcieLinkReading> {

@@ -367,7 +367,7 @@ pub(crate) fn dispatch_oproj<S: ComputeSink + ?Sized>(
         ws_slot(ctx.ws, dst),
         ctx.batch.m() as i32,
     );
-    if gw.o_bias.addr() != 0 || ctx.cfg.head_dim == 64 {
+    if gw.o_bias.addr() != 0 || matches!(ctx.cfg.mixer.attn_bias, xedeek_core::AttnBias::All) {
         Ok(gw.o_proj.linear_bias_residual(
             ctx.catalog,
             sink,

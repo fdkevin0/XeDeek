@@ -19,11 +19,13 @@ pub const MTP_MAX_K: usize = 3;
 const MIN_DELTA_T_MS: f64 = 0.05;
 const TIMING_STALL_GATE: f64 = 2.5;
 const DRAFT_STALL_FLOOR_MS: f64 = 10.0;
-const DEFAULT_V0_MS: f64 = 7.65;
-const DEFAULT_V1_MS: f64 = 9.35;
-const DEFAULT_V_SLOPE_MS: f64 = 1.45;
-const DEFAULT_D1_MS: f64 = 0.85;
-const DEFAULT_D_SELF_MS: f64 = 0.65;
+/// Dimensionless cold-start timing ratios relative to Roofline single-token `v0_ms` prior
+/// (immediately replaced by online EMA observations from live hardware steps).
+const COLD_START_V0_FALLBACK_MS: f64 = 8.0;
+const COLD_START_V1_RATIO: f64 = 1.22;
+const COLD_START_V_SLOPE_RATIO: f64 = 0.19;
+const COLD_START_D1_RATIO: f64 = 0.11;
+const COLD_START_D_SELF_RATIO: f64 = 0.085;
 const PROB_GAMMA: f64 = 1.85;
 const LOOKAHEAD_DISCOUNT: f64 = 0.75;
 const CAL_LR: f64 = 0.04;
@@ -125,6 +127,7 @@ pub struct MtpAdaptiveKController {
     mode: AdaptiveKMode,
     max_k: usize,
     gate: SpecRuntimeGate,
+    v0_prior_ms: f64,
     v0: EmaTiming,
     v1: EmaTiming,
     v_slope: EmaTiming,
@@ -134,48 +137,49 @@ pub struct MtpAdaptiveKController {
 }
 
 impl MtpAdaptiveKController {
+    /// Constructs a controller with scale-invariant Roofline cold-start priors derived from
+    /// `active_weight_bytes / vram_bw_gb_s` (plus per-layer launch floor), converging via live EMA.
     #[must_use]
-    pub fn new(mode: AdaptiveKMode, max_k: usize) -> Self {
+    pub fn from_roofline(
+        mode: AdaptiveKMode,
+        max_k: usize,
+        active_weight_bytes: u64,
+        vram_bw_gb_s: f64,
+        num_layers: usize,
+    ) -> Self {
+        let bw = vram_bw_gb_s.max(1.0);
+        let transfer_ms = (active_weight_bytes as f64) / (bw * 1e6);
+        let launch_ms = 0.04 * (num_layers as f64);
+        let v0_prior = (transfer_ms + launch_ms).max(1.0);
+        Self::from_v0_prior(mode, max_k, v0_prior)
+    }
+
+    fn from_v0_prior(mode: AdaptiveKMode, max_k: usize, v0_prior_ms: f64) -> Self {
         let clamped_k = max_k.clamp(1, MTP_MAX_K);
+        let v0 = if v0_prior_ms.is_finite() && v0_prior_ms > 0.0 {
+            v0_prior_ms
+        } else {
+            COLD_START_V0_FALLBACK_MS
+        };
         Self {
             mode,
             max_k: clamped_k,
-            // Do not seed SpecRuntimeGate with DEFAULT_V0_MS: wait for real M=1 calibration or
-            // explicit `with_initial_timings` so slower models never falsely trip on a 7.65 ms prior.
+            // Do not seed SpecRuntimeGate with a static prior: wait for live M=1 calibration
+            // so slower or offloaded models never falsely trip on cold-start estimates.
             gate: SpecRuntimeGate::new(default_mtp_gate_config(clamped_k, None)),
-            v0: EmaTiming::new(DEFAULT_V0_MS),
-            v1: EmaTiming::new(DEFAULT_V1_MS),
-            v_slope: EmaTiming::new(DEFAULT_V_SLOPE_MS),
-            d1: EmaTiming::new(DEFAULT_D1_MS),
-            d_self: EmaTiming::new(DEFAULT_D_SELF_MS),
+            v0_prior_ms: v0,
+            v0: EmaTiming::new(v0),
+            v1: EmaTiming::new(v0 * COLD_START_V1_RATIO),
+            v_slope: EmaTiming::new(v0 * COLD_START_V_SLOPE_RATIO),
+            d1: EmaTiming::new(v0 * COLD_START_D1_RATIO),
+            d_self: EmaTiming::new(v0 * COLD_START_D_SELF_RATIO),
             cal_scale: 1.0,
         }
     }
 
-    /// Overrides initial hardware timing priors and seeds [`SpecRuntimeGate`]'s baseline ITL and
-    /// per-`K` round timing priors before live EMA calibration converges.
     #[must_use]
-    pub fn with_initial_timings(
-        mut self,
-        v0_ms: f64,
-        v1_ms: f64,
-        v_slope_ms: f64,
-        d1_ms: f64,
-        d_self_ms: f64,
-    ) -> Self {
-        self.v0.hat = v0_ms;
-        self.v1.hat = v1_ms;
-        self.v_slope.hat = v_slope_ms;
-        self.d1.hat = d1_ms;
-        self.d_self.hat = d_self_ms;
-        let mut gate = SpecRuntimeGate::new(default_mtp_gate_config(self.max_k, Some(v0_ms)));
-        for k in 1..=self.max_k {
-            let v_k = v1_ms + ((k - 1) as f64) * v_slope_ms;
-            let d_k = d1_ms + ((k - 1) as f64) * d_self_ms;
-            gate.seed_round_timing_ms(k, v_k + d_k);
-        }
-        self.gate = gate;
-        self
+    pub fn new(mode: AdaptiveKMode, max_k: usize) -> Self {
+        Self::from_v0_prior(mode, max_k, COLD_START_V0_FALLBACK_MS)
     }
 
     /// Replaces the embedded [`SpecRuntimeGate`] configuration (clamping `max_k` to `MTP_MAX_K`).
@@ -228,19 +232,22 @@ impl MtpAdaptiveKController {
 
     #[must_use]
     pub fn estimated_v_ms(&self, k: usize) -> f64 {
+        let p_v0 = self.v0_prior_ms;
+        let p_v1 = p_v0 * COLD_START_V1_RATIO;
+        let p_slope = p_v0 * COLD_START_V_SLOPE_RATIO;
         let pick = |a: EmaTiming, b: EmaTiming, da: f64, db: f64| match (a.cnt > 0, b.cnt > 0) {
             (true, _) => a.hat,
             (false, true) => (da * (b.hat / db)).max(MIN_DELTA_T_MS),
             (false, false) => da,
         };
         let (v0, v1) = (
-            pick(self.v0, self.v1, DEFAULT_V0_MS, DEFAULT_V1_MS),
-            pick(self.v1, self.v0, DEFAULT_V1_MS, DEFAULT_V0_MS),
+            pick(self.v0, self.v1, p_v0, p_v1),
+            pick(self.v1, self.v0, p_v1, p_v0),
         );
         let slope = if self.v_slope.cnt > 0 {
             self.v_slope.hat
         } else {
-            (DEFAULT_V_SLOPE_MS * (v1 / DEFAULT_V1_MS)).max(MIN_DELTA_T_MS)
+            (p_slope * (v1 / p_v1)).max(MIN_DELTA_T_MS)
         };
         match k.min(MTP_MAX_K) {
             0 => v0,
@@ -436,7 +443,19 @@ mod tests {
     #[test]
     fn bellman_stopping_separates_sunk_draft_and_lookahead() {
         let c = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3);
-        assert!((c.break_even_alpha_1() - (2.55 / 7.65)).abs() < 1e-4);
+        let expected_be = COLD_START_D1_RATIO + (COLD_START_V1_RATIO - 1.0);
+        assert!((c.break_even_alpha_1() - expected_be).abs() < 1e-4);
+
+        let r = MtpAdaptiveKController::from_roofline(
+            AdaptiveKMode::Calibrated,
+            3,
+            8_000_000_000,
+            400.0,
+            40,
+        );
+        // 8 GB / 400 GB/s = 20.0 ms + 40 * 0.04 ms = 21.6 ms.
+        assert!((r.estimated_v_ms(0) - 21.6).abs() < 1e-6);
+        assert!((r.break_even_alpha_1() - expected_be).abs() < 1e-4);
 
         let mut s = MtpDraftSession::new();
         assert_eq!(c.evaluate_step(&mut s, 0.50, 3), StopKeep);

@@ -78,8 +78,26 @@ if [ -n "$SECRET_HITS" ]; then
   report_fail "Potential secrets, proxy configs, or private keys found in tracked files" "$SECRET_HITS"
 fi
 
+# 8. Anti-regression guard: ban personal-host / model-specific hardcodes in engine & gpu sources
+HARDCODE_HITS="$(
+  {
+    git grep -n -i -E '(\ba770_7500f\b|\b7500f\b|\bwith_initial_timings\()' \
+      -- 'crates/xedeek-engine/src' 'crates/xedeek-gpu/src' || true
+    git grep -n -E '\bQWEN38_[A-Z0-9_]+' \
+      -- 'crates/xedeek-engine/src' 'crates/xedeek-gpu/src' || true
+    git grep -n -i -E '\ba770\b' \
+      -- 'crates/xedeek-engine/src' 'crates/xedeek-gpu/src' \
+         ':!crates/xedeek-gpu/src/pack/arch_spec.rs' \
+         ':!*tests*.rs' ':!*/tests/*' \
+      | grep -v -E '^[^:]+:[0-9]+:[[:space:]]*//' || true
+  } | sort -u
+)"
+if [ -n "$HARDCODE_HITS" ]; then
+  report_fail "Hardcoded host/model-specific constants or timing priors found in engine/gpu sources" "$HARDCODE_HITS"
+fi
+
 if [ "$FAILED" -ne 0 ]; then
   exit 1
 fi
 
-echo "OK [hygiene]: tracked files clean (no forbidden artifacts, personal paths, private nets/emails, regional mirrors, bad URLs, or secrets)."
+echo "OK [hygiene]: tracked files clean (no forbidden artifacts, personal paths, private nets/emails, regional mirrors, bad URLs, secrets, or engine/gpu host hardcodes)."

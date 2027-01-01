@@ -4,18 +4,10 @@ use xedeek_core::ModelConfig;
 
 use crate::policy::PolicyError;
 
-/// Cold-start calibrated 48-layer marginal-gain slot weights for Qwen3.8-Flash-Next 180B.
-pub const QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS: [f32; 48] = [
-    1.4513, 1.2655, 1.2212, 0.7611, 0.7699, 1.0088, 1.2301, 1.1593, 0.9735, 0.7965, 1.1681, 0.9558,
-    1.0708, 1.1681, 1.0177, 0.6460, 0.8230, 1.0000, 1.2301, 0.9912, 0.9292, 1.0973, 1.2389, 0.7788,
-    1.0177, 0.9027, 1.2124, 1.0354, 1.1504, 1.0088, 1.1150, 0.6903, 0.7876, 1.0265, 1.2566, 0.9204,
-    0.9735, 1.0354, 1.1150, 0.7522, 0.8230, 0.9027, 0.9646, 0.8142, 0.8938, 0.9204, 0.9823, 0.9469,
-];
-
-/// Maximum supported routed experts per MoE layer.
-pub const MAX_EXPERTS: usize = 512;
 /// Sentinel value padding unused entries in `[num_layers * top_k]` sketches.
 pub const INVALID_SKETCH_EXPERT: u16 = 0xffff;
+/// Maximum representable routed experts (`INVALID_SKETCH_EXPERT` is reserved as sentinel).
+const MAX_REPRESENTABLE_EXPERTS: u32 = INVALID_SKETCH_EXPERT as u32;
 /// Lifetime hit-count halving window in tokens (`32K`).
 pub const DISK_HALVE_TOKENS: u64 = 32_768;
 /// Number of tokens aggregated per prefill deduplication block.
@@ -78,7 +70,7 @@ pub const fn prompt_fill_swap_budget(
 pub struct ExpertResidencyConfig {
     /// Number of MoE layers (default `48`).
     pub num_layers: u32,
-    /// Number of routed experts per layer (default `128`, `<= 512`).
+    /// Number of routed experts per layer (default `128`).
     pub num_experts: u32,
     /// Default hot VRAM slot capacity per layer (default `96`).
     pub hot_capacity: u32,
@@ -351,6 +343,18 @@ fn passes_hysteresis(
     cold_freq > hot_freq && u32::from(cold_freq) >= min_req
 }
 
+fn sketch_scores_for_expert(st: &LayerState, expert_id: usize, halve_interval: u32) -> (u16, u32) {
+    let mut vf = 0u16;
+    let mut tie = 0u32;
+    for (r, &raw_id) in st.sketch_ids.iter().enumerate().take(st.sketch_count) {
+        if usize::from(raw_id) == expert_id {
+            vf = vf.max(LayerState::sketch_virtual_freq(r, halve_interval));
+            tie = tie.max((MAX_SKETCH_EXPERTS - r) as u32);
+        }
+    }
+    (vf, tie)
+}
+
 fn for_each_candidate(
     cfg: &ExpertResidencyConfig,
     st: &LayerState,
@@ -358,17 +362,8 @@ fn for_each_candidate(
     mut on_cold: impl FnMut(Candidate),
     mut on_hot: impl FnMut(Candidate),
 ) {
-    let (mut sketch_vf, mut sketch_tie) = ([0u16; MAX_EXPERTS], [0u32; MAX_EXPERTS]);
-    if mode == SwapMode::Sketch {
-        if st.sketch_count == 0 {
-            return;
-        }
-        for (r, &raw_id) in st.sketch_ids.iter().enumerate().take(st.sketch_count) {
-            let eid = raw_id as usize;
-            sketch_vf[eid] =
-                sketch_vf[eid].max(LayerState::sketch_virtual_freq(r, cfg.halve_interval));
-            sketch_tie[eid] = sketch_tie[eid].max((MAX_SKETCH_EXPERTS - r) as u32);
-        }
+    if mode == SwapMode::Sketch && st.sketch_count == 0 {
+        return;
     }
     let check_cd = matches!(
         mode,
@@ -393,7 +388,10 @@ fn for_each_candidate(
                 let vf = st.prefill_virtual_freq(e, cfg.halve_interval);
                 (vf, st.freq[e].max(vf), u32::from(st.prefill_window_hits[e]))
             }
-            SwapMode::Sketch => (sketch_vf[e], st.freq[e].max(sketch_vf[e]), sketch_tie[e]),
+            SwapMode::Sketch => {
+                let (svf, stie) = sketch_scores_for_expert(st, e, cfg.halve_interval);
+                (svf, st.freq[e].max(svf), stie)
+            }
         };
         if slot < 0 {
             if cold_gate > 0 {
@@ -482,13 +480,13 @@ impl PreparedSwap<'_> {
         self.decision
     }
 
-    /// Project the post-transfer mapping without changing the active routing table.
-    pub(crate) fn slot_row<'a>(&self, scratch: &'a mut [i16; MAX_EXPERTS]) -> &'a mut [i16] {
-        let row = &mut scratch[..self.layer.slot_table.len()];
-        row.copy_from_slice(&self.layer.slot_table);
-        row[self.decision.evict_expert as usize] = -1;
-        row[self.decision.promote_expert as usize] = self.decision.vram_slot;
-        row
+    /// Project the post-transfer mapping into `scratch` without changing the active routing table.
+    pub(crate) fn slot_row<'a>(&self, scratch: &'a mut Vec<i16>) -> &'a mut [i16] {
+        scratch.resize(self.layer.slot_table.len(), -1);
+        scratch.copy_from_slice(&self.layer.slot_table);
+        scratch[self.decision.evict_expert as usize] = -1;
+        scratch[self.decision.promote_expert as usize] = self.decision.vram_slot;
+        scratch.as_mut_slice()
     }
 
     pub(crate) fn begin(self) {
@@ -531,6 +529,7 @@ pub struct ExpertResidencyTracker {
     layers: Vec<LayerState>,
     cold_buf: Vec<Candidate>,
     hot_buf: Vec<Candidate>,
+    seen_buf: Vec<bool>,
     lifetime_total_routed: u64,
     recent_decode_routed: u64,
     recent_decode_hits: u64,
@@ -541,10 +540,12 @@ pub struct ExpertResidencyTracker {
 impl ExpertResidencyTracker {
     /// Creates a new tracker validating `cfg`.
     pub fn new(cfg: ExpertResidencyConfig) -> Result<Self, PolicyError> {
+        let max_hot_cap = i16::MAX as u32;
         if cfg.num_layers == 0
             || cfg.num_experts == 0
-            || (cfg.num_experts as usize) > MAX_EXPERTS
+            || cfg.num_experts > MAX_REPRESENTABLE_EXPERTS
             || cfg.hot_capacity > cfg.num_experts
+            || cfg.hot_capacity > max_hot_cap
             || (!cfg.per_layer_hot_capacity.is_empty()
                 && cfg.per_layer_hot_capacity.len() != cfg.num_layers as usize)
             || cfg.halve_interval == 0
@@ -559,7 +560,7 @@ impl ExpertResidencyTracker {
         if cfg
             .per_layer_hot_capacity
             .iter()
-            .any(|&cap| cap > cfg.num_experts)
+            .any(|&cap| cap > cfg.num_experts || cap > max_hot_cap)
         {
             return Err(PolicyError::InvalidArgument(
                 "per_layer_hot_capacity > num_experts",
@@ -585,6 +586,7 @@ impl ExpertResidencyTracker {
             layers,
             cold_buf: Vec::with_capacity(num_experts),
             hot_buf: Vec::with_capacity(num_experts),
+            seen_buf: vec![false; num_experts],
             lifetime_total_routed: 0,
             recent_decode_routed: 0,
             recent_decode_hits: 0,
@@ -662,14 +664,18 @@ impl ExpertResidencyTracker {
         with_prior: bool,
     ) -> Result<(), PolicyError> {
         let num_experts = self.cfg.num_experts;
-        let st = self.layer_mut(layer_idx)?;
+        let st = self
+            .layers
+            .get_mut(layer_idx as usize)
+            .ok_or(PolicyError::OutOfRange("layer index out of range"))?;
         let cap = st.hot_capacity as usize;
         if hot_order.len() < cap {
             return Err(PolicyError::InvalidArgument(
                 "hot_order shorter than hot_capacity",
             ));
         }
-        let mut seen = [false; MAX_EXPERTS];
+        let seen = &mut self.seen_buf;
+        seen.fill(false);
         for &e in &hot_order[..cap] {
             if e >= num_experts || seen[e as usize] || st.non_promotable[e as usize] {
                 return Err(PolicyError::InvalidArgument(
@@ -721,9 +727,13 @@ impl ExpertResidencyTracker {
         }
         let (num_experts, halve_interval) =
             (self.cfg.num_experts, u64::from(self.cfg.halve_interval));
-        let st = self.layer_mut(layer_idx)?;
+        let st = self
+            .layers
+            .get_mut(layer_idx as usize)
+            .ok_or(PolicyError::OutOfRange("layer index out of range"))?;
         let max_routes = accepted_routes.len().min(num_tokens.saturating_mul(top_k));
-        let mut seen = [false; MAX_EXPERTS];
+        let seen = &mut self.seen_buf;
+        seen.fill(false);
         let (mut routed, mut hits) = (0u64, 0u64);
         for &eid in &accepted_routes[..max_routes] {
             if eid < 0 || (eid as u32) >= num_experts {
@@ -1029,9 +1039,10 @@ impl ExpertResidencyTracker {
         }
         let (cap_k, num_experts) = (top_k.min(MAX_SKETCH_EXPERTS), self.cfg.num_experts as usize);
         let mut cold_sketched = 0u32;
+        let seen = &mut self.seen_buf;
         for (l, st) in self.layers.iter_mut().enumerate() {
             st.sketch_count = 0;
-            let mut seen = [false; MAX_EXPERTS];
+            seen.fill(false);
             for &raw in sketch[l * top_k..(l + 1) * top_k]
                 .iter()
                 .take_while(|&&r| r != INVALID_SKETCH_EXPERT)
@@ -1373,7 +1384,7 @@ pub fn compute_nonuniform_layer_caps(
     Ok(caps)
 }
 
-/// Plans per-layer hot expert capacities using empirical counts or the 48-layer R60 prior.
+/// Plans per-layer hot expert capacities using empirical hit counts, falling back to uniform caps.
 pub fn plan_nonuniform_hot_caps(
     cfg: &ModelConfig,
     hot_cap: usize,
@@ -1406,16 +1417,60 @@ pub fn plan_nonuniform_hot_caps(
             return Ok(emp);
         }
     }
-    if nl == 48 && total_e >= 192 && (64..=total_e).contains(&clamped) {
-        let w = &QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS;
-        return compute_nonuniform_layer_caps(w, total_slots, min_cap, max_cap);
-    }
     Ok(uniform)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record_repeated_routes(tracker: &mut ExpertResidencyTracker, routes: &[i32], rounds: usize) {
+        for _ in 0..rounds {
+            tracker
+                .record_decode_round(0, routes, 1, routes.len())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn tracker_supports_more_than_512_experts_without_fixed_stack_ceiling() {
+        let mut tracker = ExpertResidencyTracker::new(ExpertResidencyConfig {
+            num_layers: 1,
+            num_experts: 1024,
+            hot_capacity: 64,
+            min_freq_margin: 2,
+            rebalance_interval: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let initial: Vec<u32> = (0..64).collect();
+        tracker.init_heuristic_hot_order(0, &initial).unwrap();
+        assert_eq!(tracker.slot_of(0, 63).unwrap(), 63);
+        assert_eq!(tracker.slot_of(0, 999).unwrap(), -1);
+
+        record_repeated_routes(&mut tracker, &[999, 1023], 8);
+        let mut swaps = Vec::new();
+        tracker.plan_rebalance(0, &mut swaps).unwrap();
+        assert_eq!(swaps.len(), 2);
+        assert_eq!(swaps[0].promote_expert, 999);
+        assert_eq!(swaps[1].promote_expert, 1023);
+
+        let mut scratch = Vec::new();
+        let row = tracker
+            .prepare_swap(&swaps[0])
+            .unwrap()
+            .slot_row(&mut scratch);
+        assert_eq!(row.len(), 1024);
+        assert_eq!(row[999], swaps[0].vram_slot);
+        tracker.commit_swap(&swaps[0], false).unwrap();
+        assert_eq!(tracker.slot_of(0, 999).unwrap(), swaps[0].vram_slot);
+
+        let mut sketch = Vec::new();
+        tracker.extract_hot_sketch(&mut sketch, 4);
+        assert_eq!(sketch[0], 999);
+        assert_eq!(sketch[1], 1023);
+        assert_eq!(tracker.seed_hot_sketch(&sketch, 4), 1);
+    }
 
     #[test]
     fn promotions_require_the_full_hysteresis_ratio_plus_margin() {

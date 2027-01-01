@@ -19,7 +19,7 @@ use xedeek_sys::{TempFileMmap, TempFileMmapWriter};
 use crate::causal_target::{
     align64, expert_quant_cpu_moe_fmt, DevSlice, ExpertByteLens, ExpertQuant,
 };
-use crate::policy::residency::{ExpertResidencyTracker, PreparedSwap, MAX_EXPERTS};
+use crate::policy::residency::{ExpertResidencyTracker, PreparedSwap};
 use crate::EngineError;
 
 use super::kernels::{
@@ -185,7 +185,7 @@ pub(crate) fn stage_and_copy_expert_swap(
     first_copy_wait: &[&Event],
 ) -> Result<(), EngineError> {
     let dec = swap.decision();
-    let (slot, mut scratch) = (dec.vram_slot as usize, [0; MAX_EXPERTS]);
+    let (slot, mut scratch) = (dec.vram_slot as usize, Vec::new());
     let row = swap.slot_row(&mut scratch);
     let row_base = dec.layer_idx as usize * row.len();
     let mut exchange = None;
@@ -1580,7 +1580,7 @@ mod tests {
     #[test]
     fn only_a_current_decision_can_stage_a_slot_row() {
         use crate::policy::residency::{
-            ExpertResidencyConfig, ExpertResidencyTracker, SwapDecision, MAX_EXPERTS,
+            ExpertResidencyConfig, ExpertResidencyTracker, SwapDecision,
         };
 
         let mut tracker = ExpertResidencyTracker::new(ExpertResidencyConfig {
@@ -1599,7 +1599,7 @@ mod tests {
             evict_freq: 1,
             promote_freq: 9,
         };
-        let mut scratch = [0; MAX_EXPERTS];
+        let mut scratch = Vec::new();
         let row = tracker.prepare_swap(&dec).unwrap().slot_row(&mut scratch);
         assert_eq!(row, &[0, -1, -1, 1]);
         assert_eq!(tracker.slot_of(1, 2).unwrap(), 1);

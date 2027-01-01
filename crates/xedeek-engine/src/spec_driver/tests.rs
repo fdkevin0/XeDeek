@@ -1948,12 +1948,28 @@ fn prompt_lookup_hybrid_grammar_filters_candidates_and_respects_runtime_gate() {
     assert_eq!(stride, Some(1));
     assert_eq!(words.len(), 3);
 
-    let ctrl = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3)
-        .with_initial_timings(10.0, 28.0, 10.0, 2.0, 2.0);
+    let mut ctrl = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3).with_gate_config(
+        crate::policy::SpecRuntimeGateConfig {
+            max_k: 3,
+            min_k: 1,
+            baseline_itl_ms: Some(10.0),
+            ..Default::default()
+        },
+    );
+    // Live observations shrinking k=3 -> 2 -> 1 across a verify cliff disable speculation.
+    ctrl.observe_spec_round(&[0.5, 0.5, 0.5], 0, 2.0, 4.0, 2, 48.0, false);
+    ctrl.observe_spec_round(&[0.5, 0.5], 0, 2.0, 2.0, 1, 38.0, false);
+    ctrl.observe_spec_round(&[0.5], 0, 2.0, 0.0, 0, 28.0, false);
     assert!(!ctrl.allows_lookup(0));
     assert!(!ctrl.allows_lookup(4));
-    let mut active_ctrl = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3)
-        .with_initial_timings(10.0, 11.0, 1.0, 0.8, 0.6);
+    let mut active_ctrl = MtpAdaptiveKController::from_roofline(
+        AdaptiveKMode::Calibrated,
+        3,
+        3_600_000_000,
+        360.0,
+        24,
+    );
+    active_ctrl.observe_bypass_round(10.0, false);
     let before_v1 = active_ctrl.estimated_v_ms(1);
     assert!(active_ctrl.allows_lookup(5));
     active_ctrl.observe_lookup_round(5, 5, 14.0);

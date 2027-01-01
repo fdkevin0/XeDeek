@@ -535,7 +535,10 @@ pub(crate) fn compiled_ws_spec_full(
     if cfg.moe.num_experts > 0 {
         fl |= WS_MOE
             | (u8::from(
-                !cfg.has_mla() && !is_ar && cfg.head_dim != 64 && !cfg.moe.router_use_sigmoid,
+                !cfg.has_mla()
+                    && !is_ar
+                    && !super::cfg_uses_bias_router(cfg)
+                    && !cfg.moe.router_use_sigmoid,
             ) * WS_ROUTER512);
     }
     if cfg.moe.shared_inter > 0 {
@@ -604,7 +607,9 @@ pub(crate) fn compiled_ws_spec_with_flags(
     let (attn_c, need_hybrid) = (
         if mla > 0 { nh * d_v } else { q_dim },
         usize::from(
-            mla > 0 || fl & WS_ROUTER512 != 0 || (moe > 0 && ar == 0 && cfg.head_dim != 64),
+            mla > 0
+                || fl & WS_ROUTER512 != 0
+                || (moe > 0 && ar == 0 && !super::cfg_uses_bias_router(cfg)),
         ),
     );
     let has_gate = usize::from(fl & (WS_GQA256_GATE | WS_GQA128_GATE) != 0);

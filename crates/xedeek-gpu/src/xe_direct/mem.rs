@@ -10,8 +10,9 @@ use xedeek_core::MemoryClass;
 use crate::error::{L0Error, L0Result};
 
 use super::device::{
-    align_up, canonical_va_limit, XeDevice, XeDeviceInner, XeGen, XeVaWindow, DEFAULT_VA_BASE,
-    DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K, VRAM_ALIGN_2MIB, VRAM_MIN_PAGE_64K, XE_BUMP_VA_LIMIT,
+    align_up, canonical_va_limit, mocs_uc_for, mocs_wb_for, pat_table_for, XeDevice, XeDeviceInner,
+    XeGen, XeVaWindow, DEFAULT_VA_BASE, DEFAULT_WAIT_TIMEOUT_NS, PAGE_ALIGN_4K, VRAM_ALIGN_2MIB,
+    VRAM_MIN_PAGE_64K, XE_BUMP_VA_LIMIT,
 };
 use super::uapi::{
     ioctl_retry, mmap_bo, munmap_bo, DrmGemClose, DrmXeGemCreate, DrmXeGemMmapOffset,
@@ -55,26 +56,26 @@ impl XeMemoryPolicy {
     /// (`590.7 → 504.3 us`, `265.1 GB/s`, `1.310x` combined) by protecting hot L3 state.
     #[must_use]
     pub const fn for_gen(gen: XeGen, class: MemoryClass) -> Self {
-        let pat = gen.pat_table();
+        let pat = pat_table_for(gen);
         match class {
             MemoryClass::StreamingWeight => Self {
                 placement: XeBufferPlacement::Vram,
                 pat_index: pat.uc,
-                mocs_index: gen.mocs_uc(),
+                mocs_index: mocs_uc_for(gen),
                 va_align: VRAM_ALIGN_2MIB,
                 prefer_huge_pages: true,
             },
             MemoryClass::L3ResidentState | MemoryClass::L3ResidentScratch => Self {
                 placement: XeBufferPlacement::Vram,
                 pat_index: pat.wb,
-                mocs_index: gen.mocs_wb(),
+                mocs_index: mocs_wb_for(gen),
                 va_align: VRAM_ALIGN_2MIB,
                 prefer_huge_pages: true,
             },
             MemoryClass::HostShared => Self {
                 placement: XeBufferPlacement::System,
                 pat_index: pat.wb,
-                mocs_index: gen.mocs_wb(),
+                mocs_index: mocs_wb_for(gen),
                 va_align: PAGE_ALIGN_4K,
                 prefer_huge_pages: false,
             },

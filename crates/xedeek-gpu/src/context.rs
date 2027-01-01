@@ -8,6 +8,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use crate::arch_spec::{intel_gpu_arch, GpuArchSpec, DEFAULT_XE_CORES, INTEL_PCI_VENDOR_ID};
 use crate::device_select::{
     enumerate_intel_drm_devices, find_xe_render_node_for, select_level_zero_index,
     GpuDeviceSelection,
@@ -29,16 +30,16 @@ use crate::ffi::{
 };
 use crate::xe_direct::backend::{sysfs_device_id, sysfs_max_freq_mhz, XeBackend};
 use crate::xe_direct::{XeDevice, XeDeviceInfo};
-use crate::zebin_pack::{intel_gpu_arch, resolve_pack_path_for_arch, PackPayloadKind, ZebinPack};
+use crate::zebin_pack::{resolve_pack_path_for_arch, PackPayloadKind, ZebinPack};
 
 /// Human-readable GPU device properties queried from Level Zero.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
-    /// Device name reported by Level Zero (e.g. `Intel(R) Arc(TM) A770 Graphics`).
+    /// Device name reported by Level Zero (e.g. `Intel(R) Arc(TM) Graphics`).
     pub name: String,
     /// PCI vendor ID (`0x8086` for Intel).
     pub vendor_id: u32,
-    /// PCI device ID (e.g. `0x56a0` for Arc A770).
+    /// PCI device ID (e.g. `0x56a0` for DG2 ACM-G10).
     pub device_id: u32,
     /// Level Zero driver version reported by `zeDriverGetProperties` (used for JIT cache keying).
     pub driver_version: u32,
@@ -57,11 +58,27 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    /// Looks up the declarative [`GpuArchSpec`] for this device's PCI `(vendor_id, device_id)`.
+    #[must_use]
+    pub const fn arch_spec(&self) -> Option<&'static GpuArchSpec> {
+        GpuArchSpec::from_pci_id(self.vendor_id, self.device_id)
+    }
+
     /// Maps Intel PCI `(vendor_id, device_id)` to the expected `ocloc` / `.zebin_pack`
     /// AOT architecture tag (see [`intel_gpu_arch`]).
     #[must_use]
     pub const fn expected_device_arch(&self) -> Option<&'static str> {
         intel_gpu_arch(self.vendor_id, self.device_id)
+    }
+
+    /// Effective Xe-core count from [`GpuArchSpec`], falling back to `total_eus / 16` or default.
+    #[must_use]
+    pub const fn xe_cores(&self) -> u32 {
+        match self.arch_spec() {
+            Some(spec) => spec.xe_cores,
+            None if self.total_eus >= 16 => self.total_eus / 16,
+            None => DEFAULT_XE_CORES,
+        }
     }
 }
 
@@ -134,7 +151,10 @@ impl ActiveGpuBackend {
 /// (selectable with `XEDEEK_GPU_BACKEND=xe`).
 #[must_use]
 pub const fn xe_direct_supports_arch(arch: &str) -> bool {
-    matches!(arch.as_bytes(), b"acm-g10" | b"bmg-g21")
+    match GpuArchSpec::from_target_name(arch) {
+        Some(spec) => spec.xe_direct_supported,
+        None => false,
+    }
 }
 
 /// Returns `true` for hardware-validated architectures that `Auto` routes to `XeDirect`.
@@ -191,17 +211,13 @@ const fn xe_usable_vram_bytes(raw: u64) -> u64 {
 /// Map `DEVICE_QUERY` results to the backend-neutral [`DeviceInfo`].
 fn device_info_from_xe(info: &XeDeviceInfo, core_clock_mhz: u32) -> DeviceInfo {
     let total_vram_bytes = xe_usable_vram_bytes(info.total_vram_bytes());
-    let name = match info.device_id {
-        0x56a0 => "Intel(R) Arc(TM) A770 Graphics (xe.ko)".to_owned(),
-        0x56a1 => "Intel(R) Arc(TM) A750 Graphics (xe.ko)".to_owned(),
-        0x56a2 => "Intel(R) Arc(TM) A580 Graphics (xe.ko)".to_owned(),
-        0xe20b => "Intel(R) Arc(TM) B580 Graphics (xe.ko)".to_owned(),
-        0xe20c => "Intel(R) Arc(TM) B570 Graphics (xe.ko)".to_owned(),
-        other => format!("Intel(R) Xe GPU 0x{other:04x} (xe.ko)"),
+    let name = match GpuArchSpec::from_pci_id(INTEL_PCI_VENDOR_ID, u32::from(info.device_id)) {
+        Some(spec) => format!("{} (xe.ko)", spec.display_name),
+        None => format!("Intel(R) Xe GPU 0x{:04x} (xe.ko)", info.device_id),
     };
     DeviceInfo {
         name,
-        vendor_id: 0x8086,
+        vendor_id: INTEL_PCI_VENDOR_ID,
         device_id: u32::from(info.device_id),
         driver_version: 0,
         total_vram_bytes,

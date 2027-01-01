@@ -146,9 +146,39 @@ fn check_a770_replay(profile: &DeviceTopologyProfile, tokens: usize) {
     );
 }
 
+fn test_dedicated_profile() -> DeviceTopologyProfile {
+    let mut profile = DeviceTopologyProfile::from_hardware_profile(
+        None,
+        None,
+        StageCalibration::REFERENCE_BYTES,
+        8,
+        true,
+    );
+    profile.costs = StageCalibration {
+        cpu_kernel: CostCurve {
+            intercept: 32.4,
+            slope: 4.6,
+            knee: 32.0,
+            tail_slope: 4.0,
+        },
+        gpu_kernel: CostCurve {
+            intercept: 5.2,
+            slope: 0.7,
+            knee: 32.0,
+            tail_slope: 0.35,
+        },
+        h2d: CostCurve::linear(95.0),
+        mmap_stage: CostCurve::linear(70.0),
+        cpu_dma_overlap: CostCurve::linear(0.03),
+        gpu_dma_overlap: CostCurve::linear(0.02),
+        shared_bytes_per_us: 0.0,
+    };
+    profile
+}
+
 #[test]
-fn a770_replay_against_every_placement_of_eight_zipf_groups() {
-    let profile = DeviceTopologyProfile::a770_7500f();
+fn replay_against_every_placement_of_eight_zipf_groups() {
+    let profile = test_dedicated_profile();
     check_a770_replay(&profile, 1);
     check_a770_replay(&profile, 6);
     check_a770_replay(&profile, 512);
@@ -157,7 +187,7 @@ fn a770_replay_against_every_placement_of_eight_zipf_groups() {
 
 #[test]
 fn streaming_banks_pinned_strix_halo_h100_and_prefill_profiles() {
-    let mut profile = DeviceTopologyProfile::a770_7500f();
+    let mut profile = test_dedicated_profile();
     profile.costs.gpu_kernel = CostCurve {
         intercept: 1.0,
         slope: 0.0,
@@ -187,24 +217,24 @@ fn streaming_banks_pinned_strix_halo_h100_and_prefill_profiles() {
     assert_near(us, 48.0);
     assert_eq!(out.iter().filter(|&&p| p == Placement::Gpu).count(), 24);
 
-    let mut a770 = DeviceTopologyProfile::a770_7500f();
+    let mut dedicated = test_dedicated_profile();
     let mut one = [work_item(0, 1, ExpertStorage::PinnedHost)];
     let ready = BranchReadyUs {
         cpu: 1000.0,
         gpu: 20.0,
         copy: 7.0,
     };
-    let (pin_us, pin_out) = plan_ok(&a770, &one, ready);
+    let (pin_us, pin_out) = plan_ok(&dedicated, &one, ready);
     assert_near(pin_us, 107.9);
     assert_eq!(pin_out[0], Placement::Gpu);
     one[0].storage = ExpertStorage::MappedHost;
-    assert_near(plan_ok(&a770, &one, ready).0, 170.9);
-    a770.usable_device_bytes = BYTES - 1;
-    let (cpu_us, cpu_out) = plan_ok(&a770, &one, ready);
+    assert_near(plan_ok(&dedicated, &one, ready).0, 170.9);
+    dedicated.usable_device_bytes = BYTES - 1;
+    let (cpu_us, cpu_out) = plan_ok(&dedicated, &one, ready);
     assert_near(cpu_us, 1037.0);
     assert_eq!(cpu_out[0], Placement::Cpu);
 
-    let mut shared = DeviceTopologyProfile::a770_7500f();
+    let mut shared = test_dedicated_profile();
     shared.memory = TopologyMemory::Shared;
     shared.costs = StageCalibration {
         cpu_kernel: CostCurve {
@@ -231,7 +261,7 @@ fn streaming_banks_pinned_strix_halo_h100_and_prefill_profiles() {
     assert_near(shared_us, 34.0);
     assert!(shared_out.contains(&Placement::Gpu) && shared_out.contains(&Placement::Cpu));
 
-    let mut all_vram = DeviceTopologyProfile::a770_7500f();
+    let mut all_vram = test_dedicated_profile();
     (
         all_vram.usable_device_bytes,
         all_vram.staging_banks,
@@ -270,7 +300,7 @@ proptest! {
         ready_gpu in 0.0f64..500.0,
         ready_copy in 0.0f64..500.0,
     ) {
-        let profile = DeviceTopologyProfile::a770_7500f();
+        let profile = test_dedicated_profile();
         let work: Vec<ExpertWork> = routed
             .iter()
             .enumerate()

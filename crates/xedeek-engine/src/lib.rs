@@ -65,7 +65,7 @@ pub use causal_target::{
 };
 pub use embedding::{finalize_embedding, CpuEmbeddingEngine};
 pub use kv::cold_store::{
-    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats,
+    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats, DcBoxLayout,
     PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource,
 };
 pub use kv::cpu_flash::{
@@ -102,8 +102,8 @@ pub use ple::table::{
 };
 pub use policy::host_memory::{ColdExpertBackingOverride, PLE_CACHE_SETS, PLE_CACHE_WAYS};
 pub use policy::{
-    compute_auto_vram_cap_bytes, plan_nonuniform_hot_caps, CALIBRATED_MIN_VRAM_RESERVE_BYTES,
-    DEFAULT_VRAM_HEADROOM_BYTES, MIN_VRAM_DRIVER_RESERVE_BYTES, QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
+    compute_auto_vram_cap_bytes, plan_nonuniform_hot_caps, resolve_vram_bandwidth_gb_s,
+    CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_VRAM_HEADROOM_BYTES, MIN_VRAM_DRIVER_RESERVE_BYTES,
 };
 pub use prefix_cache::{PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig};
 pub use spec_driver::{

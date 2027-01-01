@@ -74,8 +74,14 @@ pub(crate) use catalog::hot_kernels;
 pub(crate) use catalog::spirv_cache;
 pub(crate) use module::launch_args;
 pub(crate) use ops_common::{dispatch_kernel, dispatch_pod};
-pub(crate) use pack::{device_select, discovery, fat_binary, hazard, unit, zebin, zebin_pack};
+pub(crate) use pack::{
+    arch_spec, device_select, discovery, fat_binary, hazard, unit, zebin, zebin_pack,
+};
 
+pub use arch_spec::{
+    intel_gpu_arch, GpuArchSpec, XeGen, BMG_G21_DEVICE_ARCH, DEFAULT_DEVICE_ARCH, DEFAULT_XE_CORES,
+    GPU_ARCH_SPECS, INTEL_PCI_VENDOR_ID, SPIRV_DEVICE_ARCH, UNCALIBRATED_BW_EFFICIENCY,
+};
 pub use attn_ops::{AttnGateType, AttnKernels, KvQuantMode, PagedKvBufs};
 pub use catalog::mock::{MockMemoryRange, RecordedLaunch, RecordingComputeSink};
 pub use catalog::{AsL0Context, ComputeSink, KernelCatalog, KernelLoadOrigin};
@@ -182,10 +188,9 @@ pub use zebin::{
     SPIRV_CAPABILITY_VECTOR_COMPUTE_INTEL, SPIRV_MAGIC, SPIRV_OP_CAPABILITY,
 };
 pub use zebin_pack::{
-    intel_gpu_arch, resolve_pack_path, resolve_pack_path_for_arch, KernelPack, PackCompression,
-    PackPayloadKind, SpirvPack, SpirvPackEntry, ZebinPack, ZebinPackEntry, ZebinPackHeader,
-    BMG_G21_DEVICE_ARCH, DEFAULT_DEVICE_ARCH, MAX_UNCOMPRESSED_PAYLOAD_LEN, SPIRV_DEVICE_ARCH,
-    ZEBIN_PACK_HEADER_LEN, ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
+    resolve_pack_path, resolve_pack_path_for_arch, KernelPack, PackCompression, PackPayloadKind,
+    SpirvPack, SpirvPackEntry, ZebinPack, ZebinPackEntry, ZebinPackHeader,
+    MAX_UNCOMPRESSED_PAYLOAD_LEN, ZEBIN_PACK_HEADER_LEN, ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
 };
 
 #[doc(hidden)]

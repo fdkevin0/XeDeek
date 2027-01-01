@@ -1257,7 +1257,9 @@ fn parse_gpt_oss_manifest(
     moe.norm_topk_prob = true;
     moe.decoder_sparse_step = 1;
     moe.swiglu_limit = tcfg.swiglu_limit.unwrap_or(7.0);
+    moe.uses_bias_router = true;
     m.swa_window_size = tcfg.sliding_window.unwrap_or(128);
+    m.supports_mutable_m1_graph = cfg.head_dim == 64;
     m.global_attn_stride = tcfg.layer_types.as_deref().map_or_else(
         || tcfg.global_attn_stride.unwrap_or(2),
         |arr| {

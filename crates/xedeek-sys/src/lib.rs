@@ -35,8 +35,9 @@ pub use hardware_profile::{
 };
 pub use mmap::{
     align_direct_range, direct_ple_slot_bytes, fs_available_bytes, host_mem_available_bytes,
-    inference_active_count, is_prewarm_complete, new_io_activity_tracker, open_unlinked_temp_file,
-    parse_meminfo_available_bytes, ApstKeepaliveConfig, DirectBlockIo, DirectBlockRead,
+    host_mem_total_bytes, inference_active_count, is_prewarm_complete, new_io_activity_tracker,
+    open_unlinked_temp_file, parse_meminfo_available_bytes, parse_meminfo_total_bytes,
+    read_host_ram_bytes_from, ApstKeepaliveConfig, DirectBlockIo, DirectBlockRead,
     DirectBlockWrite, DirectPleReader, DirectReadReq, InferenceActiveGuard, NvmeApstKeepalive,
     ReadOnlyMmap, TempFileMmap, TempFileMmapWriter, APST_DEFAULT_INTERVAL_MS, DIRECT_BLOCK_ALIGN,
     DIRECT_BLOCK_DEFAULT_QD, DIRECT_PLE_BLOCK_BYTES, DIRECT_PLE_MAX_BATCH,

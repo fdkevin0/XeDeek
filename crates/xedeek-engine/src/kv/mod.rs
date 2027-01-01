@@ -31,7 +31,7 @@ pub(crate) mod tiered;
 pub mod working_set;
 
 pub use cold_store::{
-    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats,
+    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, ColdStoreStats, DcBoxLayout,
     PlannedIoBlock, PreIoReadPlan, ResolvedBlockSource, COLD_BLOCK_HEADER_BYTES,
 };
 pub use cpu_flash::{

@@ -92,6 +92,9 @@ const fn min_verify_k_groups(quant: ExpertQuant, proj: MoeProjection) -> i32 {
 }
 
 /// Authoritative MoE execution-regime classifier shared across all 14 [`ExpertQuant`] formats.
+///
+/// Expresses the Split-K occupancy threshold via `4 * arch.xe_cores` so smaller GPUs switch to
+/// XMX DPAS once active expert groups saturate their Xe-core array.
 #[must_use]
 pub const fn classify_moe_regime(
     quant: ExpertQuant,
@@ -100,6 +103,7 @@ pub const fn classify_moe_regime(
     num_groups: i32,
     group_stride: i32,
     num_k_groups: i32,
+    xe_cores: u32,
 ) -> MoeExecutionRegime {
     if num_groups <= 0 && matches!(m_hint, Some(1)) {
         return MoeExecutionRegime::SingleToken;
@@ -108,9 +112,10 @@ pub const fn classify_moe_regime(
         Some(m) => m <= 8,
         None => true,
     };
+    let max_verify_groups = (4 * if xe_cores > 0 { xe_cores } else { 1 }) as i32;
     if small_m
         && group_stride <= 8
-        && num_groups <= 128
+        && num_groups <= max_verify_groups
         && num_k_groups >= min_verify_k_groups(quant, proj)
     {
         MoeExecutionRegime::SmallBatchVerify
@@ -787,6 +792,7 @@ impl QuantDispatch<'_> {
             p.num_groups,
             eff_stride,
             kg.0,
+            self.0.xe_cores(),
         );
         let resolved = resolve_moe_kernel(q.as_expert_quant(), proj, regime, kg.0, nt)?;
         let mut params = finalize_moe_grp_gu(
@@ -850,6 +856,7 @@ impl QuantDispatch<'_> {
             p.num_groups,
             eff_stride,
             kg.0,
+            self.0.xe_cores(),
         );
         let resolved = resolve_moe_kernel(
             q.as_expert_quant(),

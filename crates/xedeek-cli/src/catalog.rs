@@ -2,16 +2,16 @@
 //! `xedeek pull`, `xedeek run`, and `xedeek models --recommend`.
 
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use xedeek_core::ModelRegistry;
+use xedeek_gpu::INTEL_PCI_VENDOR_ID;
 use xedeek_sys::{CalibrationStore, XdgPaths};
 
 use crate::calibrate::probe_sysfs_vram_and_driver;
 
-const INTEL_VENDOR_ID: u32 = 0x8086;
+const INTEL_VENDOR_ID: u32 = INTEL_PCI_VENDOR_ID;
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Verified curated model entry grounded in `benchmarks/matrix.json`.
@@ -31,7 +31,7 @@ pub struct CuratedModel {
     pub min_vram_gib: u32,
     /// Minimum host RAM (GiB) required (including cold MoE expert offload where applicable).
     pub min_ram_gib: u32,
-    /// Verified peak VRAM footprint (GiB) on Intel Arc A770 16GB.
+    /// Reference peak VRAM footprint (GiB) measured on a 16 GiB discrete GPU.
     pub peak_vram_gib: f64,
     /// Recommended context ceiling on an 8 GiB VRAM GPU (`0` if unsupported on 8 GiB).
     pub ctx_8g: usize,
@@ -57,8 +57,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary:
-            "Hybrid Mamba-2 + ReLU2 MoE (94.0 tok/s d0 / 89.1 tok/s d16k, 114/128 experts hot, native NVFP4+FP8)",
+        summary: "Hybrid Mamba-2 + ReLU2 MoE (native NVFP4+FP8, long-context hybrid)",
     },
     CuratedModel {
         alias: "qwen4-35b",
@@ -72,8 +71,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary:
-            "Official NVIDIA ModelOpt QAD 35B MoE (45.9/48.9 tok/s Pure/MTP, 11.4s load, native NVFP4+MXFP8)",
+        summary: "Official NVIDIA ModelOpt QAD 35B MoE (native NVFP4+MXFP8 with embedded MTP)",
     },
     CuratedModel {
         alias: "nemochonk-nano",
@@ -101,7 +99,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "MLA MoE with compact KV cache (61.3 tok/s native W4A16+F16 on A770)",
+        summary: "MLA MoE with compact latent KV cache (native W4A16+F16)",
     },
     CuratedModel {
         alias: "gpt-oss-20b",
@@ -115,7 +113,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "Native MXFP4+F16 20B MoE (80.4 tok/s, 12.0 GiB VRAM)",
+        summary: "Native MXFP4+F16 20B MoE with Harmony protocol",
     },
     CuratedModel {
         alias: "qwen3.8-flash-next",
@@ -129,7 +127,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "180B MoE hybrid GPU+AVX-512/AVX2 CPU offload (native W3/W4, 6/6 qualify)",
+        summary: "180B MoE hybrid GPU+AVX-512/AVX2 CPU offload (native W3/W4)",
     },
     CuratedModel {
         alias: "qwen3-coder-30b",
@@ -143,7 +141,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary: "30B coding MoE (139.5 tok/s on A770)",
+        summary: "30B coding MoE (native W4A16_G128)",
     },
     CuratedModel {
         alias: "qwen3.5-35b",
@@ -157,7 +155,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary: "35B hybrid GDN MoE (114.1 tok/s on A770)",
+        summary: "35B hybrid GDN MoE (native W4A16_G128)",
     },
     CuratedModel {
         alias: "qwen3-30b",
@@ -171,7 +169,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "30B MoE general assistant (136.6 tok/s d0 / 111.6 tok/s d4k on A770)",
+        summary: "30B MoE general assistant (native W4A16_G128)",
     },
     CuratedModel {
         alias: "qwen3.5-27b",
@@ -185,7 +183,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "27B dense GDN (23.9 tok/s native W4A16+F16, 6/6 qualify)",
+        summary: "27B dense GDN (native W4A16+F16)",
     },
     CuratedModel {
         alias: "inkling-2-mini",
@@ -199,7 +197,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 0,
         ctx_16g: 16_384,
         ctx_high: 32_768,
-        summary: "Native NVFP4+MXFP8 checkpoint (55.0 tok/s, 14.2 GiB VRAM, 6/6 qualify)",
+        summary: "Looped-depth sparse MoE checkpoint (native NVFP4+MXFP8)",
     },
     CuratedModel {
         alias: "qwen3-8b",
@@ -213,7 +211,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 16_384,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "Compact 8B dense (73.7 tok/s, 5.7 GiB VRAM, 3996 tok/s pp512)",
+        summary: "Compact 8B dense transformer (native W4A16_G128)",
     },
     CuratedModel {
         alias: "llama-3.1-8b",
@@ -227,7 +225,7 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
         ctx_8g: 16_384,
         ctx_16g: 32_768,
         ctx_high: 65_536,
-        summary: "Compact 8B Instruct (77.3 tok/s, 5.4 GiB VRAM, 3983 tok/s pp512)",
+        summary: "Compact 8B Instruct transformer (native W4A16_G128)",
     },
 ];
 
@@ -305,15 +303,7 @@ impl HardwareCapacity {
 /// Parses `MemTotal:` from a Linux `/proc/meminfo`-formatted file and returns total RAM in bytes.
 #[must_use]
 pub fn read_host_ram_bytes_from(meminfo_path: &Path) -> Option<u64> {
-    let text = fs::read_to_string(meminfo_path).ok()?;
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("MemTotal:") else {
-            continue;
-        };
-        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-        return kib.checked_mul(1024);
-    }
-    None
+    xedeek_sys::read_host_ram_bytes_from(meminfo_path)
 }
 
 /// Probes local GPU VRAM and host RAM from sysfs, `/proc/meminfo`, and saved XeDeek state.
@@ -610,7 +600,7 @@ mod tests {
     fn reads_host_ram_from_proc_meminfo_fixture() {
         let tmp = tempdir().expect("tempdir");
         let meminfo = tmp.path().join("meminfo");
-        fs::write(
+        std::fs::write(
             &meminfo,
             "MemTotal:       67108864 kB\nMemFree:        12345678 kB\n",
         )

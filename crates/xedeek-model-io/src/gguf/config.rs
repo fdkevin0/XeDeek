@@ -589,6 +589,7 @@ fn populate_gguf_family_ffn_config(
                 .unwrap_or(4);
             moe.norm_topk_prob = true;
             moe.decoder_sparse_step = 1;
+            moe.uses_bias_router = true;
             moe.swiglu_limit = gguf
                 .kv_f32(&format!("{arch}.swiglu_clamp_exp"))
                 .or_else(|| gguf.kv_f32(&format!("{arch}.swiglu_limit")))
@@ -596,6 +597,7 @@ fn populate_gguf_family_ffn_config(
             m.swa_window_size = gguf
                 .kv_u32(&format!("{arch}.attention.sliding_window"))
                 .unwrap_or(128);
+            m.supports_mutable_m1_graph = cfg.head_dim == 64;
             m.global_attn_stride = 2;
             let has_bias = has_qkv_bias || gguf.has_tensor("blk.0.attn_output.bias");
             m.attn_bias = AttnBias::from_flags(has_bias, has_bias);

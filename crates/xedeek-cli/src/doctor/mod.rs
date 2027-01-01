@@ -16,9 +16,9 @@ use xedeek_cpu::{read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuIsa, 
 use xedeek_gpu::{
     aot_kernel_source_available, inspect_trailer, resolve_kernel_source,
     resolve_kernel_source_for_arch, resolve_pack_path_for_arch, run_gpu_doctor_probe_with_catalog,
-    ActiveGpuBackend, FatBinaryTrailer, GpuBackendSelection, GpuDoctorReport, KernelCatalog,
-    KernelLoadOrigin, KernelSource, KernelUnit, L0Context, L0Runtime, PackPayloadKind, ZebinPack,
-    EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
+    ActiveGpuBackend, FatBinaryTrailer, GpuArchSpec, GpuBackendSelection, GpuDoctorReport,
+    KernelCatalog, KernelLoadOrigin, KernelSource, KernelUnit, L0Context, L0Runtime,
+    PackPayloadKind, ZebinPack, EXPECTED_KERNEL_ABI_SHA256, EXPECTED_KERNEL_ABI_SHA256_HEX,
 };
 use xedeek_runtime::telemetry::{timestamp_iso8601_utc, DaemonStateKind};
 use xedeek_server::{DaemonConfig, DaemonStatusResponse};
@@ -33,14 +33,22 @@ use crate::calibrate::{calibrate_vram_limit, probe_sysfs_vram_and_driver};
 use crate::cli::DoctorArgs;
 use crate::client::DaemonControlClient;
 use hw_checks::{
-    collect_hardware_optimization_checks, gpu_backend_diag, predict_gpu_backend,
-    probe_intel_drm_node_in, probe_primary_drm_identity_in, IntelDrmNode, PrimaryDrmIdentity,
+    collect_hardware_optimization_checks, gpu_backend_diag, parse_pcie_theoretical_bw_from_detail,
+    predict_gpu_backend, probe_intel_drm_node_in, probe_primary_drm_identity_in, IntelDrmNode,
+    PrimaryDrmIdentity,
 };
 pub use report::{format_doctor_report, DoctorReport, DoctorSummary, KernelPackDiagnostic};
 
-pub const MIN_HEALTHY_GPU_D2D_GB_S: f64 = 150.0;
-pub const MIN_HEALTHY_PCIE_GB_S: f64 = 10.0;
-pub const MIN_HEALTHY_HOST_RAM_GB_S: f64 = 15.0;
+/// Minimum healthy GPU D2D bandwidth as a percentage of theoretical peak (`30%`).
+pub const MIN_HEALTHY_GPU_D2D_PEAK_PCT: f64 = 30.0;
+/// Minimum healthy PCIe H2D/D2H bandwidth as a percentage of active link theoretical peak (`30%`).
+pub const MIN_HEALTHY_PCIE_PEAK_PCT: f64 = 30.0;
+/// Minimum healthy host DRAM read bandwidth as a percentage of single-channel DDR peak (`30%`).
+pub const MIN_HEALTHY_HOST_RAM_PEAK_PCT: f64 = 30.0;
+/// Conservative single-channel DDR4-3200 theoretical peak (`25.6 GB/s`) for relative DRAM checks.
+pub const SINGLE_CHANNEL_DDR_PEAK_GB_S: f64 = 25.6;
+/// Conservative PCIe Gen3 x8 theoretical unidirectional peak (`~7.88 GB/s`) when sysfs link speed is absent.
+pub const FALLBACK_DISCRETE_PCIE_PEAK_GB_S: f64 = 8.0 * 8.0 * (128.0 / 130.0) / 8.0;
 
 #[cfg(test)]
 use xedeek_runtime::telemetry::format_utc_rfc3339;
@@ -768,17 +776,47 @@ fn append_bandwidth_checks(
     zebin_pack_ok: bool,
     env_checks: &mut Vec<EnvDiagnostic>,
 ) -> (BaselineHealth, BaselineHealth) {
-    let d2d_ok = gpu.d2d_copy_gb_s >= MIN_HEALTHY_GPU_D2D_GB_S;
-    let pcie_ok =
-        gpu.pcie_h2d_gb_s >= MIN_HEALTHY_PCIE_GB_S && gpu.pcie_d2h_gb_s >= MIN_HEALTHY_PCIE_GB_S;
-    let ram_ok = cpu.host_ram_peak_gb_s >= MIN_HEALTHY_HOST_RAM_GB_S;
+    let gpu_spec = GpuArchSpec::from_pci_id(gpu.vendor_id, gpu.device_id);
+    let ram_peak_ref = SINGLE_CHANNEL_DDR_PEAK_GB_S;
+    let d2d_peak_ref = match gpu_spec {
+        Some(spec) => spec.theoretical_bw_gb_s,
+        // Integrated / unlisted GPUs share host DRAM, so grade D2D relative to host RAM peak.
+        None if cpu.host_ram_peak_gb_s > 0.0 => cpu.host_ram_peak_gb_s,
+        None => ram_peak_ref,
+    };
+    let pcie_peak_ref = env_checks
+        .iter()
+        .find(|c| c.name == "pcie_link")
+        .and_then(|c| parse_pcie_theoretical_bw_from_detail(&c.detail))
+        .unwrap_or_else(|| {
+            if gpu_spec.is_some_and(|s| s.is_discrete) {
+                FALLBACK_DISCRETE_PCIE_PEAK_GB_S
+            } else {
+                d2d_peak_ref
+            }
+        });
+    let pct_of = |val: f64, peak: f64| {
+        if peak > 0.0 {
+            (val / peak) * 100.0
+        } else {
+            0.0
+        }
+    };
+    let d2d_pct = pct_of(gpu.d2d_copy_gb_s, d2d_peak_ref);
+    let h2d_pct = pct_of(gpu.pcie_h2d_gb_s, pcie_peak_ref);
+    let d2h_pct = pct_of(gpu.pcie_d2h_gb_s, pcie_peak_ref);
+    let ram_pct = pct_of(cpu.host_ram_peak_gb_s, ram_peak_ref);
+
+    let d2d_ok = d2d_pct >= MIN_HEALTHY_GPU_D2D_PEAK_PCT;
+    let pcie_ok = h2d_pct >= MIN_HEALTHY_PCIE_PEAK_PCT && d2h_pct >= MIN_HEALTHY_PCIE_PEAK_PCT;
+    let ram_ok = ram_pct >= MIN_HEALTHY_HOST_RAM_PEAK_PCT;
     for (name, ok, detail, fix) in [
         (
             "gpu_d2d_bw",
             d2d_ok,
             format!(
-                "{:.1} GB/s (min healthy {:.0} GB/s)",
-                gpu.d2d_copy_gb_s, MIN_HEALTHY_GPU_D2D_GB_S
+                "{:.1} GB/s ({:.0}% of {:.0} GB/s peak, min healthy {:.0}%)",
+                gpu.d2d_copy_gb_s, d2d_pct, d2d_peak_ref, MIN_HEALTHY_GPU_D2D_PEAK_PCT
             ),
             "check GPU power/thermal state, Resizable BAR, and competing VRAM workloads",
         ),
@@ -786,8 +824,13 @@ fn append_bandwidth_checks(
             "gpu_pcie_bw",
             pcie_ok,
             format!(
-                "H2D {:.1} GB/s, D2H {:.1} GB/s (min healthy {:.0} GB/s)",
-                gpu.pcie_h2d_gb_s, gpu.pcie_d2h_gb_s, MIN_HEALTHY_PCIE_GB_S
+                "H2D {:.1} GB/s ({:.0}%), D2H {:.1} GB/s ({:.0}%) of {:.1} GB/s peak (min healthy {:.0}%)",
+                gpu.pcie_h2d_gb_s,
+                h2d_pct,
+                gpu.pcie_d2h_gb_s,
+                d2h_pct,
+                pcie_peak_ref,
+                MIN_HEALTHY_PCIE_PEAK_PCT
             ),
             "check PCIe link speed/width (`lspci -vv`) and IOMMU/passthrough settings",
         ),
@@ -795,11 +838,13 @@ fn append_bandwidth_checks(
             "cpu_host_ram_bw",
             ram_ok,
             format!(
-                "peak {:.1} GB/s, optimal {:.1} GB/s @ {}T (min healthy {:.0} GB/s)",
+                "peak {:.1} GB/s ({:.0}% of {:.1} GB/s 1ch DDR ref), optimal {:.1} GB/s @ {}T (min healthy {:.0}%)",
                 cpu.host_ram_peak_gb_s,
+                ram_pct,
+                ram_peak_ref,
                 cpu.host_ram_optimal_gb_s,
                 cpu.optimal_moe_cpu_threads,
-                MIN_HEALTHY_HOST_RAM_GB_S
+                MIN_HEALTHY_HOST_RAM_PEAK_PCT
             ),
             "check dual-channel RAM population, XMP/EXPO profile, and LXC cpuset",
         ),
@@ -1841,5 +1886,38 @@ mod tests {
         );
         assert_eq!(prof_zebin.op_health[0].status, OpHealthStatus::Fault);
         assert_eq!(prof_zebin.op_health[1].status, OpHealthStatus::Fault);
+    }
+
+    #[test]
+    fn relative_bandwidth_floors_accept_arc_igpu_and_pcie_gen3_hosts() {
+        let mut cpu = healthy_test_cpu_report();
+        cpu.host_ram_peak_gb_s = 50.0;
+        cpu.host_ram_optimal_gb_s = 46.0;
+
+        // Integrated Arc iGPU (unlisted PCI ID 0x7d55) sharing 50 GB/s DDR5 host RAM.
+        let mut igpu = test_gpu_report_with_bw(34.0, 22.0, 20.0);
+        igpu.device_name = "Intel(R) Arc(TM) Graphics (iGPU)".into();
+        igpu.device_id = 0x7d55;
+        let mut igpu_checks = Vec::new();
+        let (igpu_base, cpu_base) = append_bandwidth_checks(&cpu, &igpu, true, &mut igpu_checks);
+        assert_eq!(
+            (igpu_base, cpu_base),
+            (BaselineHealth::Healthy, BaselineHealth::Healthy)
+        );
+        assert!(igpu_checks.iter().all(|c| c.status == EnvCheckStatus::Ok));
+
+        // Discrete GPU on PCIe Gen3 x8 link (7.88 GB/s theoretical -> 5.8 / 5.5 GB/s is healthy).
+        let gen3_gpu = test_gpu_report_with_bw(346.7, 5.8, 5.5);
+        let mut gen3_checks = vec![env_ok(
+            "pcie_link",
+            "renderD128: 8.0 GT/s PCIe x8 (max 8.0 GT/s PCIe x8)",
+        )];
+        let (gen3_base, _) = append_bandwidth_checks(&cpu, &gen3_gpu, true, &mut gen3_checks);
+        assert_eq!(gen3_base, BaselineHealth::Healthy);
+        let pcie_diag = gen3_checks
+            .iter()
+            .find(|c| c.name == "gpu_pcie_bw")
+            .expect("gpu_pcie_bw");
+        assert_eq!(pcie_diag.status, EnvCheckStatus::Ok);
     }
 }

@@ -55,13 +55,12 @@ pub use makespan::{
 pub use residency::{
     compute_greedy_waterfill_caps, compute_nonuniform_layer_caps, plan_nonuniform_hot_caps,
     ExpertResidencyConfig, ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
-    QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS,
 };
 pub use spec_gate::{SpecGatePlan, SpecGateState, SpecRuntimeGate, SpecRuntimeGateConfig};
 pub use spec_roofline::{
     estimate_active_and_total_bytes, estimate_active_and_total_bytes_for_dtype,
-    evaluate_spec_roofline, SpecRooflineInput, SpecRooflineVerdict, SpecStrategy,
-    DEFAULT_VRAM_BANDWIDTH_GB_S,
+    evaluate_spec_roofline, resolve_vram_bandwidth_gb_s, SpecRooflineInput, SpecRooflineVerdict,
+    SpecStrategy,
 };
 
 /// 1 MiB in bytes (`1024 * 1024`).

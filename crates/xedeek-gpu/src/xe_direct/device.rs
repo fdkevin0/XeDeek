@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+pub use crate::arch_spec::XeGen;
 use crate::error::{L0Error, L0Result};
-use crate::zebin_pack::intel_gpu_arch;
 
 use super::uapi::{
     ioctl_retry, DrmXeDeviceQuery, DrmXeEngine, DrmXeEngineClassInstance, DrmXeExec,
@@ -39,7 +39,7 @@ use super::uapi::{
 pub(crate) const DEFAULT_RENDER_NODE: &str = "/dev/dri/renderD128";
 /// Default finite `WAIT_USER_FENCE` timeout (`5 s`) to prevent infinite hangs.
 pub(crate) const DEFAULT_WAIT_TIMEOUT_NS: i64 = 5_000_000_000;
-/// Default strict VRAM cap (`96 MiB`) protecting co-resident `xedeek.service` on Arc A770.
+/// Default strict VRAM cap (`96 MiB`) protecting co-resident `xedeek.service` during direct tests.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
 /// 4 KiB standard page alignment for host/system and `USERPTR` GPU VAs.
 pub(crate) const PAGE_ALIGN_4K: u64 = 4096;
@@ -203,7 +203,7 @@ pub(crate) struct XePatTable {
 }
 
 impl XePatTable {
-    /// DG2 / Alchemist (Arc A770) PAT table from Linux `drivers/gpu/drm/xe/xe_pat.c`.
+    /// DG2 / Alchemist PAT table from Linux `drivers/gpu/drm/xe/xe_pat.c`.
     #[must_use]
     pub const fn dg2() -> Self {
         Self {
@@ -226,85 +226,58 @@ impl XePatTable {
     }
 }
 
-/// Command-streamer hardware generation selecting packet layouts and cache attributes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum XeGen {
-    /// Gen12.5 Xe-HPG (`DG2` / Arc Alchemist, `acm-g1x`): Mesa `gen125.xml` packets.
-    Gen125,
-    /// Xe2-HPG (`BMG` / Arc Battlemage, `bmg-g21`): Mesa `xe2.xml` packets.
-    Xe2,
+/// `DRM_IOCTL_XE_VM_BIND` PAT indices for `gen`.
+#[must_use]
+pub(crate) const fn pat_table_for(gen: XeGen) -> XePatTable {
+    match gen {
+        XeGen::Gen125 => XePatTable::dg2(),
+        XeGen::Xe2 => XePatTable::xe2(),
+    }
 }
 
-impl XeGen {
-    /// Packet generation of an AOT architecture tag, or `None` when `xe_direct` has no encoder.
-    #[must_use]
-    pub(crate) const fn from_arch(arch: &str) -> Option<Self> {
-        match arch.as_bytes() {
-            b"acm-g10" | b"acm-g11" | b"acm-g12" => Some(Self::Gen125),
-            b"bmg-g21" => Some(Self::Xe2),
-            _ => None,
-        }
+/// L3-cached MOCS index for state, stateless data and post-sync writes.
+#[must_use]
+pub(crate) const fn mocs_wb_for(gen: XeGen) -> u32 {
+    match gen {
+        XeGen::Gen125 => DG2_MOCS_WB,
+        XeGen::Xe2 => XE2_MOCS_WB,
     }
+}
 
-    /// Packet generation of an Intel PCI device ID.
-    #[must_use]
-    pub(crate) fn from_device_id(device_id: u16) -> Option<Self> {
-        intel_gpu_arch(0x8086, u32::from(device_id)).and_then(Self::from_arch)
+/// MOCS index for stateless data-port accesses (kernel loads/stores through pointers).
+///
+/// Xe2 defers to PAT so each buffer's `XeMemoryPolicy` PAT (UC for `StreamingWeight`)
+/// governs L3 caching; its WB/UC MOCS entries would override the PAT for every buffer.
+#[must_use]
+pub(crate) const fn mocs_stateless_for(gen: XeGen) -> u32 {
+    match gen {
+        XeGen::Gen125 => DG2_MOCS_WB,
+        XeGen::Xe2 => XE2_MOCS_DEFER_TO_PAT,
     }
+}
 
-    /// `DRM_IOCTL_XE_VM_BIND` PAT indices.
-    #[must_use]
-    pub(crate) const fn pat_table(self) -> XePatTable {
-        match self {
-            Self::Gen125 => XePatTable::dg2(),
-            Self::Xe2 => XePatTable::xe2(),
-        }
+/// L3-bypassing MOCS index for streamed read-once data.
+#[must_use]
+pub(crate) const fn mocs_uc_for(gen: XeGen) -> u32 {
+    match gen {
+        XeGen::Gen125 => DG2_MOCS_UC_NON_COH,
+        XeGen::Xe2 => XE2_MOCS_UC,
     }
+}
 
-    /// L3-cached MOCS index for state, stateless data and post-sync writes.
-    #[must_use]
-    pub const fn mocs_wb(self) -> u32 {
-        match self {
-            Self::Gen125 => DG2_MOCS_WB,
-            Self::Xe2 => XE2_MOCS_WB,
-        }
-    }
-
-    /// MOCS index for stateless data-port accesses (kernel loads/stores through pointers).
-    ///
-    /// Xe2 defers to PAT so each buffer's `XeMemoryPolicy` PAT (UC for `StreamingWeight`)
-    /// governs L3 caching; its WB/UC MOCS entries would override the PAT for every buffer.
-    #[must_use]
-    pub const fn mocs_stateless(self) -> u32 {
-        match self {
-            Self::Gen125 => DG2_MOCS_WB,
-            Self::Xe2 => XE2_MOCS_DEFER_TO_PAT,
-        }
-    }
-
-    /// L3-bypassing MOCS index for streamed read-once data.
-    #[must_use]
-    pub const fn mocs_uc(self) -> u32 {
-        match self {
-            Self::Gen125 => DG2_MOCS_UC_NON_COH,
-            Self::Xe2 => XE2_MOCS_UC,
-        }
-    }
-
-    /// MOCS index for `XY_BLOCK_COPY_BLT` surfaces (DG2 needs `GO:Memory` for DMA visibility).
-    #[must_use]
-    pub const fn mocs_blt(self) -> u32 {
-        match self {
-            Self::Gen125 => DG2_MOCS_UC,
-            Self::Xe2 => XE2_MOCS_UC,
-        }
+/// MOCS index for `XY_BLOCK_COPY_BLT` surfaces (DG2 needs `GO:Memory` for DMA visibility).
+#[must_use]
+pub(crate) const fn mocs_blt_for(gen: XeGen) -> u32 {
+    match gen {
+        XeGen::Gen125 => DG2_MOCS_UC,
+        XeGen::Xe2 => XE2_MOCS_UC,
     }
 }
 
 /// Hardware capabilities and topology queried via `DRM_IOCTL_XE_DEVICE_QUERY`.
 #[derive(Debug, Clone)]
 pub struct XeDeviceInfo {
-    /// PCI device ID (e.g. `0x56a0` for Intel Arc A770).
+    /// PCI device ID (e.g. `0x56a0` for DG2 ACM-G10).
     pub device_id: u16,
     /// PCI revision ID.
     pub revision: u8,
@@ -335,7 +308,7 @@ impl XeDeviceInfo {
     /// Platform PAT index table.
     #[must_use]
     pub(crate) const fn pat(&self) -> XePatTable {
-        self.gen.pat_table()
+        pat_table_for(self.gen)
     }
 
     /// Returns `true` if the device reports usable discrete VRAM.
@@ -1288,7 +1261,7 @@ mod tests {
             pad: 0,
         });
         let vals: [u64; 5] = [
-            0x000c_56a0, // rev 0x0c, Arc A770 device_id 0x56a0
+            0x000c_56a0, // rev 0x0c, DG2 ACM-G10 device_id 0x56a0
             DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM,
             65536,
             48,

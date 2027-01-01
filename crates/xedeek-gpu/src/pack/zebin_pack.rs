@@ -43,33 +43,7 @@ pub const MAX_UNCOMPRESSED_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
 /// Default Zstandard compression level used by the offline packer (`pack-zstd`).
 #[cfg(feature = "pack-zstd")]
 pub(crate) const DEFAULT_ZSTD_LEVEL: i32 = 19;
-/// Default GPU architecture tag embedded in `.zebin_pack` headers (Intel Arc Alchemist).
-pub const DEFAULT_DEVICE_ARCH: &str = "acm-g10";
-/// GPU architecture tag for Intel Arc Battlemage (`bmg-g21`, e.g. B580 / B570 / Pro B60).
-pub const BMG_G21_DEVICE_ARCH: &str = "bmg-g21";
-/// Architecture-independent SPIR-V IL target tag for Level Zero JIT fallback.
-pub const SPIRV_DEVICE_ARCH: &str = "spir64";
-
-/// Maps Intel PCI `(vendor_id, device_id)` to the expected `ocloc` / `.zebin_pack`
-/// AOT architecture tag (`"acm-g10"`, `"acm-g11"`, `"acm-g12"`, `"bmg-g21"`), or
-/// `None` for unrecognized GPUs.
-#[must_use]
-pub const fn intel_gpu_arch(vendor_id: u32, device_id: u32) -> Option<&'static str> {
-    if vendor_id != 0x8086 {
-        return None;
-    }
-    match device_id {
-        // Intel Arc Alchemist ACM-G10 (A770 / A750 / A580 / A770M / A730M / Flex 170)
-        0x5690..=0x5692 | 0x56a0..=0x56a2 | 0x56b2 | 0x56b3 | 0x56c0 => Some(DEFAULT_DEVICE_ARCH),
-        // Intel Arc Alchemist ACM-G11 (A380 / A310 / A370M / A350M / Flex 140)
-        0x5693..=0x5695 | 0x56a5..=0x56a6 | 0x56b0..=0x56b1 | 0x56c1 => Some("acm-g11"),
-        // Intel Arc Alchemist ACM-G12 (A580 / A570M / A530M / Pro A60)
-        0x5696..=0x5697 | 0x56a3..=0x56a4 | 0x56ba..=0x56bd | 0x56c2 => Some("acm-g12"),
-        // Intel Arc Battlemage BMG-G21 (B580 / B570 / Pro B60 / Pro B50)
-        0xe202..=0xe216 => Some(BMG_G21_DEVICE_ARCH),
-        _ => None,
-    }
-}
+pub use crate::arch_spec::{intel_gpu_arch, DEFAULT_DEVICE_ARCH, SPIRV_DEVICE_ARCH};
 
 pub(crate) const ARCH_FIELD_LEN: usize = 16;
 

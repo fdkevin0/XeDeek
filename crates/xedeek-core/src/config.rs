@@ -289,6 +289,8 @@ define_config_with_defaults! {
         pub sconv_taps: u32 = 0,
         /// `true` when attention layers carry learned softmax sinks (`gpt-oss`).
         pub attn_sinks: bool = false,
+        /// `true` when the attention decode path supports mutable `M == 1` command-list patching.
+        pub supports_mutable_m1_graph: bool = false,
         /// GDN key head count.
         pub gdn_num_k_heads: u32 = 0,
         /// GDN value head count.
@@ -399,6 +401,8 @@ define_config_with_defaults! {
         pub route_scale: f32 = 1.0,
         /// `true` for sigmoid router, `false` for softmax router.
         pub router_use_sigmoid: bool = false,
+        /// `true` for additive-bias MoE routing (`gpt-oss`) instead of standard `Router512` / hybrid offload.
+        pub uses_bias_router: bool = false,
         /// Number of leading dense MLP layers before Sparse MoE begins (`1` GLM, `3` DeepSeek).
         pub first_k_dense_replace: u32 = 0,
         /// `noaux_tc` MoE router expert group count (`1` GLM, `8` DeepSeek).

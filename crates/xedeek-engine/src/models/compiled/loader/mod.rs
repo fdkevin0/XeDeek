@@ -727,20 +727,26 @@ impl CompiledEngine {
         };
         let dc_box = dc_cfg
             .filter(|_| !is_ar && !is_wide && !is_dhc)
-            .map(|c| {
-                let gqa = (!is_mla).then_some((
-                    &ctx,
-                    opts.kv_quant,
-                    n_kv,
-                    if is_paged {
-                        hd
-                    } else {
-                        COMPILED_HEAD_DIM_GQA64
-                    },
-                ));
+            .map(|c| -> Result<CompiledDcBoxState, EngineError> {
+                let target = if is_mla {
+                    super::dc_box::CompiledDcBoxTarget::Mla(
+                        crate::kv::DcBoxLayout::from_model_config(cfg)?,
+                    )
+                } else {
+                    super::dc_box::CompiledDcBoxTarget::Gqa {
+                        ctx: &ctx,
+                        kv_quant: opts.kv_quant,
+                        num_kv_heads: n_kv,
+                        head_dim: if is_paged {
+                            hd
+                        } else {
+                            COMPILED_HEAD_DIM_GQA64
+                        },
+                    }
+                };
                 let nv = paged_meta.map_or(program.num_visits(), |m| m.num_kv_layers.max(1));
                 CompiledDcBoxState::new(
-                    gqa,
+                    target,
                     c,
                     (nv, max_ctx.div_ceil(KV_PAGE_TOKENS).max(1), max_slots),
                     opts.kv_cache_dir.as_deref(),

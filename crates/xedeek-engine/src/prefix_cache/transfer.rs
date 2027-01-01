@@ -19,17 +19,28 @@ use crate::EngineError;
 const STAGE_CAP_BYTES: usize = 256 * 1024 * 1024;
 const LARGE_STAGE_HEADROOM_BYTES: usize = 48 * 1024 * 1024;
 
+/// Effective pinned staging ceiling: keeps `STAGE_CAP_BYTES` (`256 MiB`) as the PCIe-saturating
+/// upper cap on large-RAM hosts while capping downward to `host_ram_bytes / 16` on small-RAM hosts.
+pub(crate) fn effective_stage_cap_bytes(host_ram_bytes: Option<u64>) -> usize {
+    let cap = match host_ram_bytes.filter(|&ram| ram > 0) {
+        Some(ram) => (STAGE_CAP_BYTES as u64).min(ram / 16),
+        None => STAGE_CAP_BYTES as u64,
+    };
+    usize::try_from(cap).unwrap_or(STAGE_CAP_BYTES).max(4096)
+}
+
 pub(crate) fn ensure_stage_buf<'a>(
     stage: &'a mut Option<PinnedHostBuffer>,
     rt: &mut L0Runtime,
     want_bytes: usize,
 ) -> Result<&'a mut PinnedHostBuffer, EngineError> {
-    let capped = want_bytes.clamp(4096, STAGE_CAP_BYTES);
+    let stage_cap = effective_stage_cap_bytes(xedeek_sys::host_mem_total_bytes());
+    let capped = want_bytes.clamp(4096, stage_cap);
     if stage.as_ref().is_none_or(|b| b.len() < capped) {
         let alloc_bytes = if let Some(prev) = stage.as_ref() {
-            (prev.len() * 2).max(capped).min(STAGE_CAP_BYTES)
+            (prev.len() * 2).max(capped).min(stage_cap)
         } else if capped >= 64 * 1024 * 1024 {
-            (capped + LARGE_STAGE_HEADROOM_BYTES).min(STAGE_CAP_BYTES)
+            (capped + LARGE_STAGE_HEADROOM_BYTES).min(stage_cap)
         } else {
             capped
         };
@@ -658,4 +669,28 @@ pub(crate) fn restore_snapshot_slot<H: PrefixCacheHost>(
         &hot_expert_sketch,
         use_paged_vram,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_cap_stays_at_256mib_on_large_ram_and_caps_downward_on_small_ram() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        assert_eq!(effective_stage_cap_bytes(Some(128 * GIB)), STAGE_CAP_BYTES);
+        assert_eq!(effective_stage_cap_bytes(Some(64 * GIB)), STAGE_CAP_BYTES);
+        assert_eq!(effective_stage_cap_bytes(Some(4 * GIB)), STAGE_CAP_BYTES);
+        assert_eq!(
+            effective_stage_cap_bytes(Some(2 * GIB)),
+            (128 * MIB) as usize
+        );
+        assert_eq!(
+            effective_stage_cap_bytes(Some(512 * MIB)),
+            (32 * MIB) as usize
+        );
+        assert_eq!(effective_stage_cap_bytes(None), STAGE_CAP_BYTES);
+    }
 }

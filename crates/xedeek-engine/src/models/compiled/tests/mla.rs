@@ -244,8 +244,9 @@ fn populate_compiled_mla_dc_box(
     tempfile::TempDir,
 ) {
     let tmp = tempfile::tempdir().unwrap();
+    let mla_layout = crate::kv::DcBoxLayout::new(MLA_KV_LORA_RANK, MLA_ROPE_DIM).unwrap();
     let mut state = CompiledDcBoxState::new(
-        None,
+        super::super::dc_box::CompiledDcBoxTarget::Mla(mla_layout),
         dc_cfg,
         (num_layers, total_pages, 1),
         Some(tmp.path()),
@@ -258,7 +259,7 @@ fn populate_compiled_mla_dc_box(
     let q_pe: Vec<f32> = (0..4 * MLA_ROPE_DIM)
         .map(|i| if (i % 2) == 0 { 0.4 } else { -0.4 })
         .collect();
-    let [c_b, sc_b, pe_b] = crate::DcBoxPageGeometry::mla_plane_bytes();
+    let [c_b, sc_b, pe_b] = mla_layout.mla_plane_bytes();
     let needle_planes = [vec![0x5Au8; c_b], vec![0xA5u8; sc_b], vec![0x3Cu8; pe_b]];
     for l in 0..num_layers {
         for p in 0..total_pages {
@@ -501,7 +502,16 @@ fn compiled_mla_zero_host_kv_validation_and_direct_nvme_spill() {
         top_k_ub: 2,
         top_k_mid: 1,
     };
-    assert!(CompiledDcBoxState::new(None, dc_cfg, (2, 16, 1), None, true).is_err());
+    assert!(CompiledDcBoxState::new(
+        super::super::dc_box::CompiledDcBoxTarget::Mla(
+            crate::kv::DcBoxLayout::new(MLA_KV_LORA_RANK, MLA_ROPE_DIM).unwrap()
+        ),
+        dc_cfg,
+        (2, 16, 1),
+        None,
+        true
+    )
+    .is_err());
 
     let (mut state, q_nope, q_pe, needle_planes, _tmp2) =
         populate_compiled_mla_dc_box(dc_cfg, 2, 16, 6, true);

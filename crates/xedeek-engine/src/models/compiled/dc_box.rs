@@ -8,7 +8,7 @@ use xedeek_cpu::dc_box::DcBoxScores;
 use xedeek_gpu::{DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::kv::cold_store::{
-    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, PreIoReadPlan,
+    ColdBlockKey, ColdBlockRequest, ColdBlockStore, ColdPageGeometry, DcBoxLayout, PreIoReadPlan,
 };
 use crate::kv::dc_box::{
     compact_sparse_page_table, select_pages_dual_channel, DcBoxConfig, DcBoxIndex,
@@ -90,9 +90,21 @@ pub struct CompiledDcBoxState {
     freeze_depth: u32,
 }
 
+/// Target KV geometry for [`CompiledDcBoxState::new`].
+#[derive(Clone, Copy)]
+pub(crate) enum CompiledDcBoxTarget<'a> {
+    Gqa {
+        ctx: &'a L0Context,
+        kv_quant: KvQuantMode,
+        num_kv_heads: usize,
+        head_dim: usize,
+    },
+    Mla(DcBoxLayout),
+}
+
 impl CompiledDcBoxState {
     pub(crate) fn new(
-        gqa: Option<(&L0Context, KvQuantMode, usize, usize)>,
+        target: CompiledDcBoxTarget<'_>,
         cfg: DcBoxConfig,
         (nv, mp, ms): (usize, usize, usize),
         spill_root: Option<&Path>,
@@ -103,24 +115,30 @@ impl CompiledDcBoxState {
             let _ = validate_zero_host_spill_dir(spill_root)?;
         }
         let ms = ms.max(1);
-        let (index, geom, sparse_pts) = if let Some((ctx, kv_q, n_kv, hd)) = gqa {
-            let b = mp.max(1) * 4;
-            let pts: Vec<_> = (0..nv * ms)
-                .map(|_| {
-                    Ok::<_, EngineError>((
-                        DeviceBuffer::alloc_aligned(ctx, b)?,
-                        PinnedHostBuffer::alloc_aligned(ctx, b)?,
-                    ))
-                })
-                .collect::<Result<_, _>>()?;
-            let g = args!(ColdPageGeometry::Gqa; kv_quant: kv_q, num_kv_heads: n_kv, head_dim: hd);
-            (DcBoxIndex::new_gqa(nv, n_kv, hd, mp)?, g, pts)
-        } else {
-            (
-                DcBoxIndex::new_mla(nv, mp)?,
-                ColdPageGeometry::MlaAbsorbed,
+        let (index, geom, sparse_pts) = match target {
+            CompiledDcBoxTarget::Gqa {
+                ctx,
+                kv_quant,
+                num_kv_heads: n_kv,
+                head_dim: hd,
+            } => {
+                let b = mp.max(1) * 4;
+                let pts: Vec<_> = (0..nv * ms)
+                    .map(|_| {
+                        Ok::<_, EngineError>((
+                            DeviceBuffer::alloc_aligned(ctx, b)?,
+                            PinnedHostBuffer::alloc_aligned(ctx, b)?,
+                        ))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let g = args!(ColdPageGeometry::Gqa; kv_quant: kv_quant, num_kv_heads: n_kv, head_dim: hd);
+                (DcBoxIndex::new_gqa(nv, n_kv, hd, mp)?, g, pts)
+            }
+            CompiledDcBoxTarget::Mla(layout) => (
+                DcBoxIndex::new_mla(nv, mp, layout)?,
+                ColdPageGeometry::MlaAbsorbed(layout),
                 Vec::new(),
-            )
+            ),
         };
         let cold_archive = spill_root
             .map(|r| ColdBlockStore::new_temp(r, geom, mp))

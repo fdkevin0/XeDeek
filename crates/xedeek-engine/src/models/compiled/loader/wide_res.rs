@@ -1114,7 +1114,21 @@ pub(super) fn load_wide_res_parts(
     let mtp_draft_k = lc.opts.mtp_draft_k.clamp(1, NEMOCHONK_MTP_MAX_K);
     let mtp = mtp_w.map(|w| -> Result<_, EngineError> {
         let cold = mtp_cold.ok_or_else(|| EngineError::Runtime("missing MTP cold".into()))?;
-        let ctrl = MtpAdaptiveKController::new(lc.opts.mtp_adaptive_k, mtp_draft_k).with_initial_timings(39.0, 55.0, 14.0, 4.9, 4.5);
+        let (active_bytes, _) = crate::policy::estimate_active_and_total_bytes_for_dtype(
+            lc.cfg,
+            Some(TensorDType::Mxfp4G32),
+        );
+        let vram_bw = crate::policy::resolve_vram_bandwidth_gb_s(
+            None,
+            lc.ctx.device_info().arch_spec(),
+        );
+        let ctrl = MtpAdaptiveKController::from_roofline(
+            lc.opts.mtp_adaptive_k,
+            mtp_draft_k,
+            active_bytes,
+            vram_bw,
+            lc.cfg.num_hidden_layers as usize,
+        );
         Ok(Box::new(args!(EmbeddedMtpState; w: w, cold: cold, seq_pos: 0, ctrl: ctrl, draft_k: mtp_draft_k, use_prompt_lookup: lc.opts.use_prompt_lookup)))
     }).transpose()?;
     let moe_cfg = MoeExecConfig {

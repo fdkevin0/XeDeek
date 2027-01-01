@@ -15,7 +15,10 @@ use std::sync::atomic::{fence, AtomicU64, Ordering};
 use crate::error::{L0Error, L0Result};
 use crate::pack::zebin::{ZeImplicitArgKind, ZeKernelInfo};
 
-use super::device::{align_up, XeDevice, XeGen, DEFAULT_WAIT_TIMEOUT_NS};
+use super::device::{
+    align_up, mocs_blt_for, mocs_stateless_for, mocs_uc_for, mocs_wb_for, XeDevice, XeGen,
+    DEFAULT_WAIT_TIMEOUT_NS,
+};
 use super::heap::{InstructionHeap, LoadedKernel};
 use super::mem::{XeBuffer, XeBufferPlacement};
 use super::packets_gen::{
@@ -635,13 +638,13 @@ impl LinearBlt {
             XeGen::Gen125 => XyBlockCopyBlt {
                 color_depth: self.color_depth,
                 destination_pitch: pitch,
-                destination_mocs: mocs_field(gen.mocs_blt()),
+                destination_mocs: mocs_field(mocs_blt_for(gen)),
                 destination_x2: w as i32,
                 destination_y2: h as i32,
                 destination_base_address: self.dst.0,
                 destination_target_memory: self.dst.1,
                 source_pitch: pitch,
-                source_mocs: mocs_field(gen.mocs_blt()),
+                source_mocs: mocs_field(mocs_blt_for(gen)),
                 source_base_address: self.src.0,
                 source_target_memory: self.src.1,
                 destination_surface_height: h - 1,
@@ -657,13 +660,13 @@ impl LinearBlt {
             XeGen::Xe2 => xe2::XyBlockCopyBlt {
                 color_depth: self.color_depth,
                 destination_pitch: pitch,
-                destination_mocs_index: gen.mocs_blt(),
+                destination_mocs_index: mocs_blt_for(gen),
                 destination_x2: w as i32,
                 destination_y2: h as i32,
                 destination_base_address: self.dst.0,
                 destination_target_memory: self.dst.1,
                 source_pitch: pitch,
-                source_mocs_index: gen.mocs_blt(),
+                source_mocs_index: mocs_blt_for(gen),
                 source_base_address: self.src.0,
                 source_target_memory: self.src.1,
                 destination_surface_height: h - 1,
@@ -777,9 +780,9 @@ pub(crate) fn encode_ccs_batch_preamble(
     encode_pipeline_select(gen, mode.has_dpas, out);
     encode_state_compute_mode(gen, mode.large_grf, out);
 
-    let mocs_wb = mocs_field(gen.mocs_wb());
+    let mocs_wb = mocs_field(mocs_wb_for(gen));
     let ioh_mocs = if ioh_uncached {
-        mocs_field(gen.mocs_uc())
+        mocs_field(mocs_uc_for(gen))
     } else {
         mocs_wb
     };
@@ -791,7 +794,7 @@ pub(crate) fn encode_ccs_batch_preamble(
         general_state_base_address: indirect_base_va,
         general_state_buffer_size_modify_enable: true,
         general_state_buffer_size: 0x000f_ffff,
-        stateless_data_port_access_mocs: mocs_field(gen.mocs_stateless()),
+        stateless_data_port_access_mocs: mocs_field(mocs_stateless_for(gen)),
         l1_cache_control: StateBaseAddress::L1CC_WB,
         surface_state_mocs: mocs_wb,
         dynamic_state_mocs: mocs_wb,
@@ -1044,7 +1047,7 @@ pub(crate) fn encode_compute_walker_with_post_sync(
         barrier_count: env.barrier_count,
         tg_dispatch_size,
         preferred_slm: encode_preferred_slm_size(gen, env.slm_size, payload.threads_per_wg),
-        mocs_wb: mocs_field(gen.mocs_wb()),
+        mocs_wb: mocs_field(mocs_wb_for(gen)),
         inline_data: payload.inline_data,
     }
     .emit(gen, out);

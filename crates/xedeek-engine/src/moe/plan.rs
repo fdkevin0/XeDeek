@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use crate::causal_target::MAX_VERIFY_M;
 use crate::policy::{
-    BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertResidencyTracker, ExpertStorage,
-    ExpertWork, HeterogeneousMakespanPlanner, Placement, SwapDecision,
+    BranchReadyUs, DeviceTopologyProfile, ExpertResidencyTracker, ExpertStorage, ExpertWork,
+    HeterogeneousMakespanPlanner, Placement, SwapDecision,
 };
 use crate::EngineError;
 
@@ -860,16 +860,12 @@ fn select_gpu_cold_flags(
         })
         .collect();
     let mut placements = vec![Placement::Cpu; works.len()];
-    let mut prof = DeviceTopologyProfile::a770_7500f_prefill(cfg.expert_bytes, bank_exp);
-    prof.costs.cpu_kernel = CostCurve {
-        intercept: 35.0,
-        slope: 9.0,
-        knee: 16.0,
-        tail_slope: 11.0,
-    };
-    prof.costs.mmap_stage = CostCurve::linear(110.0);
-    prof.costs.h2d = CostCurve::linear(125.0);
-    prof.costs.cpu_dma_overlap = CostCurve::linear(0.15);
+    let prof = DeviceTopologyProfile::prefill_from_hardware_profile(
+        None,
+        None,
+        cfg.expert_bytes,
+        bank_exp,
+    );
     let ready = BranchReadyUs {
         cpu: 0.0,
         gpu: cfg.ready_gpu_us.unwrap_or(0.0).max(0.0),

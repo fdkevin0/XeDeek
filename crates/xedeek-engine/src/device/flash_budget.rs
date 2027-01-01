@@ -720,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_35b_a3b_w3gu_w4dn_fits_full_resident_with_embedded_mtp_on_calibrated_a770() {
+    fn qwen4_35b_a3b_w3gu_w4dn_fits_full_resident_with_embedded_mtp_on_calibrated_16g_dgpu() {
         let mut cfg = ModelConfig::qwen4_35b_a3b();
         cfg.normalize_active_vocab();
         let (mtp, cap, xe) = (426 * VRAM_MIB, (15_744 - 426) * VRAM_MIB, 15_864 * VRAM_MIB);
@@ -763,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn vram_budget_1m_context_uses_bounded_host_kv_and_fits_16g_a770() {
+    fn vram_budget_1m_context_uses_bounded_host_kv_and_fits_16g_dgpu() {
         let cap = 15_360 * VRAM_MIB;
         let b180 = VramBudgetParams::mixed_w3_gu_w4_dn(cap);
         assert_1m_bounded(&ModelConfig::qwen38_flash_next(), &b180, cap, 420, 64);

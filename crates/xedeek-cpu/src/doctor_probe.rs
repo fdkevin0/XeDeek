@@ -7,12 +7,13 @@ use std::env;
 use std::fs;
 use std::hint::black_box;
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use xedeek_sys::{
-    detect_cpu_topology, open_unlinked_temp_file, read_cpu_sysfs, CpuTopology, ReadOnlyMmap,
-    SpinPool,
+    detect_cpu_topology, host_mem_total_bytes, open_unlinked_temp_file, read_cpu_sysfs,
+    CpuTopology, ReadOnlyMmap, SpinPool,
 };
 
 use crate::kernel_skeleton::{run_dn, run_gu, DownAccum, TileRange, TileWeights};
@@ -22,8 +23,8 @@ pub use xedeek_core::{
     evaluate_f32_differential, next_range_f32, percentile_stats, splitmix64, OpCorrectnessResult,
 };
 
-/// Cold-L3 rotation pool target (`256 MiB`) to force true host DRAM reads.
-pub const COLD_L3_TARGET_BYTES: usize = 256 * 1024 * 1024;
+/// Minimum Cold-L3 rotation pool target (`256 MiB`) to force true host DRAM reads.
+pub const MIN_COLD_L3_TARGET_BYTES: usize = 256 * 1024 * 1024;
 /// Temporary mmap file size for PLE random-row lookup benchmark (`64 MiB`).
 pub const PLE_MMAP_BYTES: usize = 64 * 1024 * 1024;
 /// Small PLE row width in bytes (`256` FP16 values = `512 B`).
@@ -390,6 +391,85 @@ pub fn read_cpu_model() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Parses a Linux sysfs cache size string (e.g. `"32768K"`, `"256M"`, `"1G"`, or raw bytes).
+#[must_use]
+pub fn parse_sysfs_cache_size_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (digits, mult) = match trimmed.as_bytes().last().copied() {
+        Some(b'K' | b'k') => (&trimmed[..trimmed.len() - 1], 1024u64),
+        Some(b'M' | b'm') => (&trimmed[..trimmed.len() - 1], 1024u64 * 1024),
+        Some(b'G' | b'g') => (&trimmed[..trimmed.len() - 1], 1024u64 * 1024 * 1024),
+        _ => (trimmed, 1u64),
+    };
+    digits.trim().parse::<u64>().ok()?.checked_mul(mult)
+}
+
+/// Detects aggregate L3 / last-level cache capacity across unique cache domains under `sys_cpu_dir`
+/// (`/sys/devices/system/cpu/cpu*/cache/index3/{size,shared_cpu_list}`), deduplicating by `shared_cpu_list`.
+#[must_use]
+pub fn detect_total_llc_bytes_in(sys_cpu_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(sys_cpu_dir) else {
+        return 0;
+    };
+    let mut cpu_dirs: Vec<(usize, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id = name.strip_prefix("cpu")?.parse::<usize>().ok()?;
+            Some((id, e.path()))
+        })
+        .collect();
+    cpu_dirs.sort_unstable_by_key(|(id, _)| *id);
+
+    let mut seen_domains = BTreeSet::new();
+    let mut total_bytes = 0u64;
+    for (_, cpu_dir) in cpu_dirs {
+        let idx3 = cpu_dir.join("cache/index3");
+        let Some(size_bytes) = fs::read_to_string(idx3.join("size"))
+            .ok()
+            .and_then(|s| parse_sysfs_cache_size_bytes(&s))
+            .filter(|&b| b > 0)
+        else {
+            continue;
+        };
+        let domain_key = fs::read_to_string(idx3.join("shared_cpu_list"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+        if seen_domains.insert(domain_key) {
+            total_bytes = total_bytes.saturating_add(size_bytes);
+        }
+    }
+    total_bytes
+}
+
+/// Detects aggregate L3 / last-level cache capacity on the local Linux host.
+#[must_use]
+pub fn detect_total_llc_bytes() -> u64 {
+    detect_total_llc_bytes_in(Path::new("/sys/devices/system/cpu"))
+}
+
+/// Computes the Cold-L3 rotation buffer size: `max(256 MiB, 3 * total_llc_bytes).min(host_ram_bytes / 8)`.
+#[must_use]
+pub fn compute_cold_l3_target_bytes(total_llc_bytes: u64, host_ram_bytes: Option<u64>) -> usize {
+    let desired = (MIN_COLD_L3_TARGET_BYTES as u64).max(total_llc_bytes.saturating_mul(3));
+    let capped = match host_ram_bytes.filter(|&ram| ram > 0) {
+        Some(ram) => desired.min(ram / 8),
+        None => desired,
+    };
+    usize::try_from(capped).unwrap_or(usize::MAX).max(8)
+}
+
+/// Resolves the Cold-L3 probe buffer size for the local Linux host from sysfs LLC + `/proc/meminfo`.
+#[must_use]
+pub fn resolve_cold_l3_target_bytes() -> usize {
+    compute_cold_l3_target_bytes(detect_total_llc_bytes(), host_mem_total_bytes())
+}
+
 /// Detects the number of L3/CCD domains and per-domain L3 size from Linux sysfs.
 #[must_use]
 pub fn detect_l3_info(cpu_order: &[usize]) -> (usize, String) {
@@ -560,7 +640,7 @@ impl ColdL3MoeFixture {
         let num_slots = if min_slots == 1 {
             1
         } else {
-            COLD_L3_TARGET_BYTES
+            resolve_cold_l3_target_bytes()
                 .div_ceil(slot_bytes.max(1))
                 .max(min_slots)
         };
@@ -812,7 +892,8 @@ pub fn run_host_ram_sweep(
     selected_threads: usize,
     iters: usize,
 ) -> (Vec<ThreadScaleSample>, f64) {
-    let mut buf = vec![0u64; COLD_L3_TARGET_BYTES / 8];
+    let target_bytes = resolve_cold_l3_target_bytes();
+    let mut buf = vec![0u64; (target_bytes / 8).max(1)];
     {
         let mut init_pool = SpinPool::with_topology(topo.physical_cores.max(1), topo);
         init_pool.run_chunks_mut(&mut buf, 512, |_tid, _nt, offset, chunk| {
@@ -1259,6 +1340,93 @@ mod tests {
                 256,
                 64,
             ),
+        );
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "xedeek_cpu_llc_{}_{}_{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("mkdir temp llc dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_fake_l3_cpu(root: &Path, cpu_id: usize, size: &str, shared_cpu_list: &str) {
+        let dir = root.join(format!("cpu{cpu_id}/cache/index3"));
+        fs::create_dir_all(&dir).expect("mkdir index3");
+        fs::write(dir.join("size"), format!("{size}\n")).expect("write size");
+        fs::write(dir.join("shared_cpu_list"), format!("{shared_cpu_list}\n"))
+            .expect("write shared_cpu_list");
+    }
+
+    fn write_fake_l3_domain(root: &Path, cpus: &[usize], size: &str, shared_cpu_list: &str) {
+        for &cpu_id in cpus {
+            write_fake_l3_cpu(root, cpu_id, size, shared_cpu_list);
+        }
+    }
+
+    #[test]
+    fn dynamic_llc_probe_handles_32mib_256mib_multi_domain_and_small_ram_cap() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        assert_eq!(parse_sysfs_cache_size_bytes("32768K\n"), Some(32 * MIB));
+        assert_eq!(parse_sysfs_cache_size_bytes("256M"), Some(256 * MIB));
+        assert_eq!(parse_sysfs_cache_size_bytes("1G"), Some(GIB));
+        assert_eq!(parse_sysfs_cache_size_bytes("invalid"), None);
+
+        // 32 MiB LLC on 64 GiB RAM -> floored at 256 MiB.
+        assert_eq!(
+            compute_cold_l3_target_bytes(32 * MIB, Some(64 * GIB)),
+            (256 * MIB) as usize
+        );
+        // 256 MiB LLC on 64 GiB RAM -> 3x LLC = 768 MiB.
+        assert_eq!(
+            compute_cold_l3_target_bytes(256 * MIB, Some(64 * GIB)),
+            (768 * MIB) as usize
+        );
+        // Small-RAM capping: 256 MiB LLC on 4 GiB RAM -> capped at host_ram / 8 = 512 MiB.
+        assert_eq!(
+            compute_cold_l3_target_bytes(256 * MIB, Some(4 * GIB)),
+            (512 * MIB) as usize
+        );
+        // Small-RAM capping below 256 MiB floor: 32 MiB LLC on 1 GiB RAM -> 128 MiB.
+        assert_eq!(
+            compute_cold_l3_target_bytes(32 * MIB, Some(GIB)),
+            (128 * MIB) as usize
+        );
+
+        // Multi-domain deduplication: 4 unique 64 MiB L3 domains shared across 4 CPUs each = 256 MiB total.
+        let tmp = TempDirGuard::new("multi_domain");
+        write_fake_l3_domain(tmp.path(), &[0, 1, 2, 3], "65536K", "0-3");
+        write_fake_l3_domain(tmp.path(), &[4, 5, 6, 7], "65536K", "4-7");
+        write_fake_l3_domain(tmp.path(), &[8, 9, 10, 11], "65536K", "8-11");
+        write_fake_l3_domain(tmp.path(), &[12, 13, 14, 15], "65536K", "12-15");
+        let total_llc = detect_total_llc_bytes_in(tmp.path());
+        assert_eq!(total_llc, 256 * MIB);
+        assert_eq!(
+            compute_cold_l3_target_bytes(total_llc, Some(64 * GIB)),
+            (768 * MIB) as usize
         );
     }
 

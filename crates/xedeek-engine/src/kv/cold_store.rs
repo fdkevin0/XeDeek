@@ -9,9 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use xedeek_core::fnv1a_64;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
-use xedeek_cpu::dc_box::{DC_BOX_MLA_KV_LORA_DIM, DC_BOX_MLA_K_PE_DIM};
+use xedeek_core::{fnv1a_64, ModelConfig};
 use xedeek_sys::{
     new_io_activity_tracker, ApstKeepaliveConfig, DirectBlockIo, DirectBlockRead, DirectBlockWrite,
     NvmeApstKeepalive, DIRECT_BLOCK_ALIGN, DIRECT_BLOCK_DEFAULT_QD,
@@ -25,8 +24,71 @@ const APST_PROBE_FILENAME: &str = ".xedeek_apst_probe";
 
 /// Header bytes prepended to each `4096 B`-aligned cold KV page file.
 pub const COLD_BLOCK_HEADER_BYTES: usize = 32;
-/// Absorbed MLA `Q8_0_G32` scale groups per token (`512 / 32 = 16`).
-pub const MLA_KV_SCALE_GROUPS: usize = DC_BOX_MLA_KV_LORA_DIM / 32;
+
+/// Runtime absorbed-MLA key layout derived from [`ModelConfig`] (`kv_lora_rank`, `qk_rope_head_dim`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DcBoxLayout {
+    /// Absorbed `c_KV` latent dimension (positive multiple of `32`).
+    pub kv_lora_dim: usize,
+    /// Absorbed RoPE `k_pe` dimension (positive multiple of `32`).
+    pub k_pe_dim: usize,
+}
+
+impl DcBoxLayout {
+    /// Validates alignment (`dim > 0 && dim % 32 == 0`) and constructs a [`DcBoxLayout`].
+    pub fn new(kv_lora_dim: usize, k_pe_dim: usize) -> Result<Self, KvError> {
+        let layout = Self {
+            kv_lora_dim,
+            k_pe_dim,
+        };
+        layout.validate()?;
+        Ok(layout)
+    }
+
+    /// Derives an absorbed-MLA [`DcBoxLayout`] from `cfg.mixer.{kv_lora_rank, qk_rope_head_dim}`.
+    pub fn from_model_config(cfg: &ModelConfig) -> Result<Self, KvError> {
+        Self::new(
+            cfg.mixer.kv_lora_rank as usize,
+            cfg.mixer.qk_rope_head_dim as usize,
+        )
+    }
+
+    /// Validates that both MLA key dimensions are positive multiples of `32`.
+    pub fn validate(self) -> Result<(), KvError> {
+        if self.kv_lora_dim == 0
+            || !self.kv_lora_dim.is_multiple_of(32)
+            || self.k_pe_dim == 0
+            || !self.k_pe_dim.is_multiple_of(32)
+        {
+            return Err(KvError::InvalidPlan(
+                "DcBoxLayout requires positive kv_lora_dim and k_pe_dim aligned to 32",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Absorbed MLA `Q8_0_G32` scale groups per token (`kv_lora_dim / 32`).
+    #[must_use]
+    pub const fn kv_scale_groups(self) -> usize {
+        self.kv_lora_dim / 32
+    }
+
+    /// Combined absorbed MLA key dimension (`kv_lora_dim + k_pe_dim`).
+    #[must_use]
+    pub const fn total_dim(self) -> usize {
+        self.kv_lora_dim + self.k_pe_dim
+    }
+
+    /// Exact per-plane byte sizes `[c_kv_i8, c_kv_sc, k_pe_f16]` for a 64-token absorbed MLA page.
+    #[must_use]
+    pub const fn mla_plane_bytes(self) -> [usize; 3] {
+        [
+            KV_PAGE_TOKENS * self.kv_lora_dim,
+            KV_PAGE_TOKENS * self.kv_scale_groups() * 2,
+            KV_PAGE_TOKENS * self.k_pe_dim * 2,
+        ]
+    }
+}
 
 /// Logical cold-page identifier across layers, head groups, and page indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -206,8 +268,8 @@ pub enum ColdPageGeometry {
         /// Head dimension (`64`, `128`, or `256`).
         head_dim: usize,
     },
-    /// Absorbed MLA (`c_KV[512]` `Q8_0_G32` + `k_pe[64]` FP16, 1 shared KV head per layer).
-    MlaAbsorbed,
+    /// Absorbed MLA (`c_KV[kv_lora_dim]` `Q8_0_G32` + `k_pe[k_pe_dim]` FP16, 1 shared KV head per layer).
+    MlaAbsorbed(DcBoxLayout),
     /// Custom 4-plane paged KV block with explicit per-plane byte sizes `[p0, p1, p2, p3]`.
     RawQuad {
         /// Byte size of each of the 4 planes in a single 64-token page.
@@ -236,7 +298,10 @@ impl ColdPageGeometry {
                 }
                 self.payload_bytes()
             }
-            Self::MlaAbsorbed => self.payload_bytes(),
+            Self::MlaAbsorbed(layout) => {
+                layout.validate()?;
+                self.payload_bytes()
+            }
             Self::RawQuad { plane_bytes } => {
                 if plane_bytes.contains(&0) {
                     return Err(KvError::InvalidPlan(
@@ -280,12 +345,11 @@ impl ColdPageGeometry {
 
     /// Exact per-plane byte sizes `[c_kv_i8, c_kv_sc, k_pe_f16]` for absorbed MLA pages.
     #[must_use]
-    pub const fn mla_plane_bytes() -> [usize; 3] {
-        [
-            KV_PAGE_TOKENS * DC_BOX_MLA_KV_LORA_DIM,
-            KV_PAGE_TOKENS * MLA_KV_SCALE_GROUPS * 2,
-            KV_PAGE_TOKENS * DC_BOX_MLA_K_PE_DIM * 2,
-        ]
+    pub const fn mla_plane_bytes(&self) -> Option<[usize; 3]> {
+        match *self {
+            Self::MlaAbsorbed(layout) => Some(layout.mla_plane_bytes()),
+            _ => None,
+        }
     }
 
     /// Total raw payload bytes per 64-token page before header and 4 KiB sector alignment.
@@ -293,9 +357,10 @@ impl ColdPageGeometry {
     pub const fn payload_bytes(&self) -> usize {
         if let Some([a, b, c, d]) = self.quad_plane_bytes() {
             a + b + c + d
-        } else {
-            let [a, b, c] = Self::mla_plane_bytes();
+        } else if let Some([a, b, c]) = self.mla_plane_bytes() {
             a + b + c
+        } else {
+            0
         }
     }
 
@@ -313,10 +378,10 @@ impl ColdPageGeometry {
                     | (((num_kv_heads as u32) & 0x0FFF) << 12)
                     | ((head_dim as u32) & 0x0FFF)
             }
-            Self::MlaAbsorbed => {
+            Self::MlaAbsorbed(layout) => {
                 (2u32 << 28)
-                    | ((DC_BOX_MLA_KV_LORA_DIM as u32) << 12)
-                    | (DC_BOX_MLA_K_PE_DIM as u32)
+                    | (((layout.kv_lora_dim as u32) & 0x0FFF) << 12)
+                    | ((layout.k_pe_dim as u32) & 0x0FFF)
             }
             Self::RawQuad { plane_bytes: p } => {
                 let mix = (p[0] as u32)
@@ -541,12 +606,10 @@ impl ColdBlockStore {
 
     /// Packs and writes one absorbed MLA page `[c_kv_i8, c_kv_sc, k_pe_f16]` via `DirectBlockIo`.
     pub fn write_mla_page(&mut self, key: ColdBlockKey, planes: [&[u8]; 3]) -> Result<(), KvError> {
-        if self.geometry != ColdPageGeometry::MlaAbsorbed {
-            return Err(KvError::InvalidPlan(
-                "requires MlaAbsorbed ColdPageGeometry",
-            ));
-        }
-        check_plane_lengths(&planes, &ColdPageGeometry::mla_plane_bytes())?;
+        let expected = self.geometry.mla_plane_bytes().ok_or(KvError::InvalidPlan(
+            "requires MlaAbsorbed ColdPageGeometry",
+        ))?;
+        check_plane_lengths(&planes, &expected)?;
         self.write_encoded_blocks(&[(self.block_path(key), self.encode_slices(key, &planes))])
     }
 
@@ -654,13 +717,10 @@ impl ColdBlockStore {
 
     /// Zero-copy splits a recovered absorbed MLA payload into `[c_kv_i8, c_kv_sc, k_pe_f16]`.
     pub fn unpack_mla_planes<'a>(&self, payload: &'a [u8]) -> Result<[&'a [u8]; 3], KvError> {
-        if self.geometry != ColdPageGeometry::MlaAbsorbed {
-            return Err(KvError::InvalidPlan(
-                "requires MlaAbsorbed ColdPageGeometry",
-            ));
-        }
+        let [b0, b1, _] = self.geometry.mla_plane_bytes().ok_or(KvError::InvalidPlan(
+            "requires MlaAbsorbed ColdPageGeometry",
+        ))?;
         self.check_payload_len(payload)?;
-        let [b0, b1, _] = ColdPageGeometry::mla_plane_bytes();
         let (p0, r0) = payload.split_at(b0);
         let (p1, p2) = r0.split_at(b1);
         Ok([p0, p1, p2])
