@@ -577,8 +577,42 @@ impl CausalTarget for CompiledEngine {
         measure_steps: usize,
         measured_d2d_bw_gb_s: f64,
     ) -> Result<Option<crate::telemetry::op_profiler::OpProfileReport>, EngineError> {
-        if batch_m > 1 && (self.is_dhc() || self.is_wide_res()) {
-            return Ok(None);
+        if batch_m > 1 && self.is_dhc() {
+            let mut vws = super::ops::mtp_verify::VerifyWorkspace::new();
+            vws.ensure_allocated(self)?;
+            let rep = crate::causal_target::profile_causal_target_ops_with(
+                self,
+                &mut vws,
+                prompt_ids,
+                batch_m,
+                warmup_steps,
+                measure_steps,
+                measured_d2d_bw_gb_s,
+                |t| &mut t.runtime,
+                Self::compute_op_bytes_per_tok,
+                |t, ws, b, p, v, i| {
+                    t.verify_batch_core(ws, b, p, crate::lm_head::BatchLmOut::TopK64(v, i))
+                },
+                Self::verify_commit,
+            )?;
+            self.runtime.compute()?.synchronize()?;
+            return Ok(Some(rep));
+        }
+        if batch_m > 1 && self.is_wide_res() {
+            return crate::causal_target::profile_causal_target_ops_with(
+                self,
+                &mut (),
+                prompt_ids,
+                batch_m,
+                warmup_steps,
+                measure_steps,
+                measured_d2d_bw_gb_s,
+                |t| &mut t.runtime,
+                Self::compute_op_bytes_per_tok,
+                |t, (), b, p, v, i| t.forward_wide_verify_topk64(b, p, v, i),
+                |_t, (), _m| Ok(()),
+            )
+            .map(Some);
         }
         crate::causal_target::profile_causal_target_ops(
             self,

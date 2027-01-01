@@ -1295,8 +1295,9 @@ pub trait CausalTarget: Send + 'static {
     clippy::too_many_arguments,
     reason = "profiling driver parameters shared across M=1 decode and M=2..=8 verify"
 )]
-pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
+pub(crate) fn profile_causal_target_ops_with<T: CausalTarget, C>(
     target: &mut T,
+    ctx: &mut C,
     prompt_ids: &[i32],
     batch_m: usize,
     warmup_steps: usize,
@@ -1304,6 +1305,15 @@ pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
     measured_d2d_bw_gb_s: f64,
     runtime_of: impl Fn(&mut T) -> &mut L0Runtime + Copy,
     compute_bytes: impl FnOnce(&T, usize) -> [u64; NUM_OP_CLASSES],
+    mut run_verify: impl FnMut(
+        &mut T,
+        &mut C,
+        &[i32],
+        usize,
+        &mut [f32],
+        &mut [i32],
+    ) -> Result<(), EngineError>,
+    mut commit_verify: impl FnMut(&mut T, &mut C, usize) -> Result<(), EngineError>,
 ) -> Result<OpProfileReport, EngineError> {
     if prompt_ids.is_empty() {
         return Err(EngineError::InvalidInput(
@@ -1342,20 +1352,50 @@ pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
                 *slot = prompt_ids[(*pos + j + 1) % prompt_ids.len()];
             }
             let t0 = std::time::Instant::now();
-            t.verify_batch_topk64(
+            run_verify(
+                t,
+                ctx,
                 &batch_toks[..batch_m],
                 *pos,
-                &[],
-                false,
                 &mut topk_vals,
                 &mut topk_ids,
             )?;
             record_sample(runtime_of(t), t0, out)?;
-            t.commit_verify(batch_m)?;
+            commit_verify(t, ctx, batch_m)?;
             let next = topk_ids[(batch_m - 1) * crate::lm_head::LM_VERIFY_TOPK];
             (*tok, *pos) = (next, *pos + batch_m);
             Ok(())
         },
+    )
+}
+
+/// Default [`CausalTarget`] per-op GPU timestamp profiling driver using `decode_one` / `verify_batch_topk64`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "profiling driver parameters shared across M=1 decode and M=2..=8 verify"
+)]
+pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
+    target: &mut T,
+    prompt_ids: &[i32],
+    batch_m: usize,
+    warmup_steps: usize,
+    measure_steps: usize,
+    measured_d2d_bw_gb_s: f64,
+    runtime_of: impl Fn(&mut T) -> &mut L0Runtime + Copy,
+    compute_bytes: impl FnOnce(&T, usize) -> [u64; NUM_OP_CLASSES],
+) -> Result<OpProfileReport, EngineError> {
+    profile_causal_target_ops_with(
+        target,
+        &mut (),
+        prompt_ids,
+        batch_m,
+        warmup_steps,
+        measure_steps,
+        measured_d2d_bw_gb_s,
+        runtime_of,
+        compute_bytes,
+        |t, (), b, p, v, i| t.verify_batch_topk64(b, p, &[], false, v, i).map(|_| ()),
+        |t, (), m| t.commit_verify(m),
     )
 }
 
