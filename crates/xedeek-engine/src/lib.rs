@@ -27,6 +27,8 @@ pub(crate) mod arena_upload;
 pub mod builder;
 pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
+#[path = "device/constrained_sampler.rs"]
+pub(crate) mod constrained_sampler;
 pub(crate) mod drafters;
 pub mod embedding;
 #[path = "device/gdn.rs"]
