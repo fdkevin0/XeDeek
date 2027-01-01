@@ -15,7 +15,20 @@ pub mod gguf;
 #[cfg(feature = "hub")]
 pub mod hf;
 pub mod hf_cache;
+#[path = "load/facade.rs"]
 pub mod load;
+#[path = "load/extras.rs"]
+mod load_extras;
+#[path = "load/linear.rs"]
+mod load_linear;
+#[path = "load/moe.rs"]
+mod load_moe;
+#[path = "load/probe.rs"]
+mod load_probe;
+#[path = "load/tensor.rs"]
+mod load_tensor;
+#[path = "load/types.rs"]
+mod load_types;
 #[path = "quant/mone.rs"]
 pub mod mone;
 #[path = "quant/mxfp4.rs"]
