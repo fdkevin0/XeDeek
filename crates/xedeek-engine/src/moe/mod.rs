@@ -16,12 +16,12 @@ mod waves;
 pub(crate) use cold::{populate_slot_table, HotExpertSlices};
 pub(crate) use executor::{MoeExecutor, RouteProbe};
 pub(crate) use kernels::{
-    dispatch_grouped_moe_pair, dispatch_resident_packed_moe, GroupedMoeDispatch, GroupedMoeIo,
-    HcDownInjectPlan, HotExpertBiases, MoeActivation, PackedLayerStep, PackedMoeIo,
-    Router512Dispatch, SharedExpertWeights,
+    dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_resident_packed_moe,
+    GroupedMoeDispatch, GroupedMoeIo, HcDownInjectPlan, HotExpertBiases, M1MoeDispatch,
+    MoeActivation, PackedLayerStep, PackedMoeIo, Router512Dispatch, SharedExpertWeights,
 };
 #[cfg(test)]
-pub(crate) use kernels::{dispatch_moe_dn_m1, dispatch_moe_gu_m1, M1MoeDispatch};
+pub(crate) use kernels::{dispatch_moe_dn_m1, dispatch_moe_gu_m1};
 pub(crate) use loader::{
     alloc_hot_experts, dispatch_resident_moe_step, init_default_residency,
     load_routed_experts_pass, upload_expert_planes, ExpertSeedPolicy, LayerColdBank,

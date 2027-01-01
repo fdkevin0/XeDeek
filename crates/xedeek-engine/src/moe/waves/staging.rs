@@ -436,13 +436,17 @@ pub(in crate::moe) fn stage_wave_bytes(
             None => ge.expert_id,
         };
         let raws = host.view_raw_bytes(bank_idx, lens)?;
-        let gg: &[u8] = if eb[2] > 0 {
+        let gg: &[u8] = if eb[2] > 0 && !lgs.0.is_empty() {
             cast_slice(&lgs.0[gu_stride * bank_idx..gu_stride * (bank_idx + 1)])
         } else {
             &[]
         };
         let dg_b = lgs.1.get(bank_idx).copied().unwrap_or(0.0).to_le_bytes();
-        let dg = if eb[4] > 0 { &dg_b[..] } else { &[] };
+        let dg = if eb[4] > 0 && !lgs.1.is_empty() {
+            &dg_b[..]
+        } else {
+            &[]
+        };
         for (p, src) in [raws[0], raws[1], gg, raws[2], dg, raws[3]]
             .into_iter()
             .enumerate()

@@ -9,8 +9,8 @@ mod staging;
 mod tests;
 
 pub(crate) use lbl::lbl_phase_b;
+pub(super) use runner::run_chunk_cold_waves;
 pub(crate) use runner::run_cold_waves;
-pub(super) use runner::run_split_cold_waves;
 #[cfg(test)]
 pub(super) use staging::stage_wave_bytes;
 pub(crate) use staging::{max_lbl_window_tokens, ColdWaveEnv, ColdWaveMode, LblHostWorkspace};

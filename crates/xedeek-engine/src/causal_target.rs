@@ -1825,6 +1825,7 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
         ExpertQuant::W3A16G64 => Some(MoeWeightFormat::W3A16G64),
         ExpertQuant::W4A16G128 => Some(MoeWeightFormat::W4A16G128),
         ExpertQuant::W4A16G32Asym => Some(MoeWeightFormat::W4A16G32Asym),
+        ExpertQuant::Mxfp8G32 => Some(MoeWeightFormat::Mxfp8G32),
         ExpertQuant::Iq4Xs => Some(MoeWeightFormat::Iq4Xs),
         ExpertQuant::Q3K => Some(MoeWeightFormat::Q3K),
         ExpertQuant::Iq3Xxs => Some(MoeWeightFormat::Iq3Xxs),

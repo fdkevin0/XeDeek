@@ -6,8 +6,11 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::ceil_div;
-use crate::pack::pod_abi::DenseQuantLinearParams;
-use crate::quant_common::check_linear_dims;
+use crate::pack::pod_abi::{
+    DenseQuantLinearParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
+    MoeM1DownAccumParams, MoeM1GateUpParams,
+};
+use crate::quant_common::{check_linear_dims, delegate_quant_moe, MoeDownReduceArgs};
 use crate::{define_args, define_kernel_facade, dispatch_pod};
 
 /// Runtime epilogue flag selecting FP32 logit output (`lm_head`) in [`DenseQuantLinearParams::flags`].
@@ -108,6 +111,19 @@ define_kernel_facade!(
 );
 
 impl DenseQuantKernels<'_> {
+    delegate_quant_moe! {
+        /// Launch active-expert `MXFP8_G32` fused Gate + Up + (Softcapped) SwiGLU (`M = 1`).
+        m1_gu moe_mxfp8_gate_up_swiglu (Mxfp8G32);
+        /// Launch active-expert `MXFP8_G32` down-projection with weighted SLM reduction (`M = 1`).
+        m1_dn moe_mxfp8_down_accum (Mxfp8G32, false);
+        /// Launch grouped multi-token `MXFP8_G32` fused Gate + Up + (Softcapped) SwiGLU.
+        grp_gu moe_mxfp8_gate_up_swiglu_grouped (Mxfp8G32, false);
+        /// Launch grouped multi-token `MXFP8_G32` down-projection Stage 1.
+        grp_dn_s1 moe_mxfp8_down_grouped_stage1 (Mxfp8G32);
+        /// Launch complete 2-stage grouped multi-token `MXFP8_G32` down-projection + FP32 reduction.
+        grp_dn_accum moe_mxfp8_down_grouped_accum (Mxfp8G32);
+    }
+
     #[inline]
     const fn select_sk(fmt: DenseQuantFormat, num_k_groups: i32, n: i32) -> (i32, bool) {
         let hi = fmt.sk_hi();

@@ -499,7 +499,6 @@ impl CompiledEngine {
             &mut self.moe.total_layer_tokens,
             None,
             None,
-            None,
         );
         dispatch_fused_op(op, &mut dctx, &mut backend)
     }

@@ -405,10 +405,10 @@ impl MoeStepConfig {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn prefill_device_hot() -> Self {
+    pub(crate) const fn prefill_device_hot(wave_cfg: Option<WavePlanConfig>) -> Self {
         Self {
             hot_mode: HotPlanMode::DeviceBuilt,
-            cold_mode: ColdPlanMode::MultiTokenCsr(None),
+            cold_mode: ColdPlanMode::MultiTokenCsr(wave_cfg),
             strict_bounds: false,
         }
     }

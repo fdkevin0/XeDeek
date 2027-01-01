@@ -6,15 +6,20 @@ use xedeek_gpu::{DeviceBuffer, MoeKernels, ROUTE_SPIN_BUDGET_US};
 
 use crate::causal_target::MAX_VERIFY_M;
 use crate::moe::cold::ColdEvalWork;
-use crate::moe::kernels::{dispatch_m1_moe_pair, HotExpertBiases};
+use crate::moe::kernels::{dispatch_m1_moe_pair, HotExpertBiases, PackedMoeIo};
 use crate::moe::loader::{
-    dev_addr, dispatch_resident_moe_step, route_slices, try_build_prefill_hot_on_dev, MoeExecMode,
-    MoeGpuCtx, ResidentMoeBufs, RoutedStep, SwapExecMode,
+    dev_addr, dispatch_resident_moe_step, route_slices, try_build_prefill_hot_on_dev,
+    LayerColdBank, MoeExecConfig, MoeExecMode, MoeGpuCtx, ResidentMoeBufs, RoutedStep,
+    SwapExecMode,
 };
 use crate::moe::meta::{build_batch_hot_meta_dev, record_prefill_rows, MoeMetaTarget, MoePass};
 use crate::moe::packs::MAX_ROUTED_EXPERTS_CAP;
 use crate::moe::plan::{
-    plan_moe_step, MoeRoutes, MoeStepConfig, ResidencySnapshot, EPLB_DEFAULT_MAX_SWAPS,
+    plan_moe_step, MoeRoutes, MoeStepConfig, ResidencySnapshot, WavePlanConfig,
+    EPLB_DEFAULT_MAX_SWAPS,
+};
+use crate::moe::waves::{
+    read_prefill_gpu_min_toks_env, run_chunk_cold_waves, split_prefill_uses_waves,
 };
 use crate::EngineError;
 
@@ -48,8 +53,13 @@ impl MoeExecutor {
                 )?),
                 biases: HotExpertBiases::default(),
             };
-            if dispatch_resident_moe_step(gpu.catalog, gpu.runtime.compute()?, &self.cfg, s, bufs)?
-            {
+            let (gu_quant, dn_quant) = self.layer_quants(s.moe_idx);
+            let lcfg = MoeExecConfig {
+                gu_quant,
+                dn_quant,
+                ..self.cfg
+            };
+            if dispatch_resident_moe_step(gpu.catalog, gpu.runtime.compute()?, &lcfg, s, bufs)? {
                 return Ok(());
             }
         }
@@ -94,7 +104,10 @@ impl MoeExecutor {
                 list,
                 sc.d_router_ids.addr(),
                 sc.d_router_wts.addr(),
-                Some(sc.d_router_keff.addr()),
+                self.h_keff
+                    .is_some()
+                    .then(|| sc.d_router_keff.opt_addr())
+                    .flatten(),
                 sr,
                 sc.d_hot_slots.addr(),
                 sc.d_hot_wts.addr(),
@@ -107,7 +120,7 @@ impl MoeExecutor {
                 s.d_norm.addr(),
                 sc.d_moe_mid.addr(),
                 s.d_res.addr(),
-                Some(s.d_res.addr()),
+                s.accumulate_out.then_some(s.d_res.addr()),
             );
             let act = (sc.d_hot_slots.addr(), sc.d_hot_wts.addr(), tk as i32);
             let mut d = self
@@ -143,14 +156,21 @@ impl MoeExecutor {
             MoeStepConfig::device_cpu_only(false),
         )?;
         if !plan.cold_cpu.is_empty() {
+            let (dst, acc) = if lcap > 0 || s.accumulate_out {
+                (sc.d_y_cpu, Some(s.d_res))
+            } else {
+                (s.d_res, None)
+            };
             self.eval_cold(
                 Some(s.moe_idx),
                 None,
                 ColdEvalWork::M1(&plan.cold_cpu),
-                sc.d_y_cpu,
-                Some(s.d_res),
+                dst,
+                acc,
                 gpu,
             )?;
+        } else if lcap == 0 && !s.accumulate_out {
+            gpu.zero(s.d_res, self.cfg.hidden * 2)?;
         }
         if !plan.bcs_swaps.is_empty() {
             self.submit_swaps(
@@ -181,7 +201,10 @@ impl MoeExecutor {
             let r = (
                 s.sc.d_router_ids.addr(),
                 s.sc.d_router_wts.addr(),
-                Some(s.sc.d_router_keff.addr()),
+                self.h_keff
+                    .is_some()
+                    .then(|| s.sc.d_router_keff.opt_addr())
+                    .flatten(),
             );
             let meta = build_batch_hot_meta_dev(gpu.catalog, list, r, sr, dm, (s.m, tk))?;
             self.launch_grouped_hot(
@@ -224,6 +247,11 @@ impl MoeExecutor {
             MoeStepConfig::device_cpu_only(false),
         )?;
         if !plan.cold_cpu.is_empty() {
+            let (dst, acc) = if lcap > 0 || s.accumulate_out {
+                (s.sc.d_y_cpu, Some(s.d_res))
+            } else {
+                (s.d_res, None)
+            };
             self.eval_cold(
                 Some(s.moe_idx),
                 None,
@@ -231,10 +259,12 @@ impl MoeExecutor {
                     m: s.m,
                     items: &plan.cold_cpu,
                 },
-                s.sc.d_y_cpu,
-                Some(s.d_res),
+                dst,
+                acc,
                 gpu,
             )?;
+        } else if lcap == 0 && !s.accumulate_out {
+            gpu.zero(s.d_res, s.m * self.cfg.hidden * 2)?;
         }
         Ok(())
     }
@@ -291,11 +321,12 @@ impl MoeExecutor {
         if hybrid {
             record_prefill_rows(&mut self.residency, s.moe_idx, s.m, tk, ids, keff)?;
         }
+        let wave_cfg = self.prefill_wave_cfg(s.moe_idx, s.m, hybrid);
         let sr = &self.h_slot_table[s.moe_idx * num_e..(s.moe_idx + 1) * num_e];
         let step_cfg = if gpu_hot {
-            MoeStepConfig::prefill_device_hot()
+            MoeStepConfig::prefill_device_hot(wave_cfg)
         } else {
-            MoeStepConfig::prefill(None)
+            MoeStepConfig::prefill(wave_cfg)
         };
         let plan = plan_moe_step(
             MoeRoutes::new(s.m, tk, ids, wts, keff),
@@ -304,29 +335,125 @@ impl MoeExecutor {
             0,
             step_cfg,
         )?;
+        let mut has_hot = gpu_hot;
         if !gpu_hot {
             let ng = plan
                 .hot_gpu
                 .encode_prefill_meta(self.h_meta_stage.as_bytes_mut(), s.m);
             if ng > 0 {
-                let io = s.grouped_io();
-                self.upload_prefill_meta_and_launch(s.moe_idx, gpu, s.hot, io, (ng, s.m))?;
+                self.upload_prefill_meta_and_launch(
+                    s.moe_idx,
+                    gpu,
+                    s.hot,
+                    s.grouped_io(),
+                    (ng, s.m),
+                )?;
+                has_hot = true;
             }
         }
+        self.finish_prefill_cold(s, gpu, &plan, has_hot || s.accumulate_out)
+    }
+
+    fn finish_prefill_cold(
+        &mut self,
+        s: &RoutedStep<'_>,
+        gpu: &mut MoeGpuCtx<'_>,
+        plan: &crate::moe::plan::MoeStepPlan,
+        prior_init: bool,
+    ) -> Result<(), EngineError> {
+        if !plan.pcie_waves.is_empty() {
+            return self.exec_prefill_cold_waves(
+                s,
+                gpu,
+                &plan.pcie_waves,
+                &plan.cold_cpu,
+                prior_init,
+            );
+        }
         if !plan.cold_cpu.is_empty() {
+            let (dst, acc) = if prior_init {
+                (s.sc.d_y_cpu, Some(s.d_res))
+            } else {
+                (s.d_res, None)
+            };
             let work = ColdEvalWork::Prefill {
                 m: s.m,
                 items: &plan.cold_cpu,
             };
-            self.eval_cold(
-                Some(s.moe_idx),
-                None,
-                work,
-                s.sc.d_y_cpu,
-                Some(s.d_res),
-                gpu,
-            )?;
+            self.eval_cold(Some(s.moe_idx), None, work, dst, acc, gpu)?;
+        } else if !prior_init {
+            gpu.zero(s.d_res, s.m * self.cfg.hidden * 2)?;
         }
+        Ok(())
+    }
+
+    fn prefill_wave_cfg(&self, moe_idx: usize, m: usize, hybrid: bool) -> Option<WavePlanConfig> {
+        let sw = self.split_wave.as_ref()?;
+        let has_owned = self
+            .cold_layers
+            .get(moe_idx)
+            .and_then(LayerColdBank::owned)
+            .is_some();
+        let can_wave = self.d_prefill_moe_meta.is_some() && has_owned;
+        split_prefill_uses_waves(m, hybrid, can_wave).then(|| {
+            let layer_lens = self.layer_lens(moe_idx);
+            WavePlanConfig::chunk(
+                layer_lens.total_bytes(),
+                sw.pcie_miss_cap(),
+                sw.can_stream(layer_lens),
+                read_prefill_gpu_min_toks_env(),
+                (m * self.cfg.top_k, sw.wave_meta_cfg().0, m),
+            )
+        })
+    }
+
+    fn exec_prefill_cold_waves(
+        &mut self,
+        s: &RoutedStep<'_>,
+        gpu: &mut MoeGpuCtx<'_>,
+        waves: &crate::moe::plan::PcieWaveSchedule,
+        cold_cpu: &[crate::moe::plan::ColdCpuWorkItem],
+        prior_init: bool,
+    ) -> Result<(), EngineError> {
+        let (layer_lens, layer_spec) =
+            (self.layer_lens(s.moe_idx), self.layer_cold_spec(s.moe_idx));
+        let owned = self
+            .cold_layers
+            .get(s.moe_idx)
+            .and_then(LayerColdBank::owned);
+        let sw = self
+            .split_wave
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("missing split_wave".into()))?;
+        let d_meta = self
+            .d_prefill_moe_meta
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("missing prefill_meta".into()))?;
+        let io = PackedMoeIo {
+            norm: s.d_norm,
+            moe_mid: s.sc.d_moe_mid,
+            moe_pair_out: s.sc.d_moe_pair_out,
+            moe_out: s.d_res,
+            y_cpu: s.sc.d_y_cpu,
+            ..PackedMoeIo::default()
+        };
+        let _ = run_chunk_cold_waves(
+            gpu,
+            sw,
+            &self.cpu_engine,
+            owned,
+            waves,
+            cold_cpu,
+            (io, d_meta, &self.h_x_norm, &mut self.h_y_cpu),
+            (
+                self.cfg.num_experts,
+                self.cfg.top_k,
+                s.m,
+                layer_lens,
+                layer_spec,
+            ),
+            prior_init,
+        )?;
         Ok(())
     }
 

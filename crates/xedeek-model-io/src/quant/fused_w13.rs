@@ -1,6 +1,8 @@
 //! Quantized (`MXFP8`, `NVFP4`, `BF16`) weight loaders and fused `w13`/`w2` MoE expert repacking.
 
-use xedeek_core::quant::mxfp8::{pack_mxfp8_g32_from_raw, Mxfp8G32Spec};
+use xedeek_core::quant::mxfp8::{
+    pack_mxfp8_g32_from_raw, pack_mxfp8_g32_interleaved_w13_from_raw, Mxfp8G32Spec,
+};
 use xedeek_core::quant::nvfp4::{
     interleave_nvfp4_gate_up, repack_row_major_nvfp4_g16, Nvfp4G16Spec,
 };
@@ -177,10 +179,10 @@ fn load_mxfp8_experts(
         gu_rows * (hidden / Mxfp8G32Spec::GROUP_SIZE),
     );
     let gu_parts = par_collect_experts(num_experts, |e| {
-        Ok(pack_mxfp8_g32_from_raw(
+        Ok(pack_mxfp8_g32_interleaved_w13_from_raw(
             chunk(&w13_raw, e, w13_e),
             chunk(&w13_sc, e, s13_e),
-            gu_rows,
+            moe_inter,
             hidden,
         )?)
     })?;

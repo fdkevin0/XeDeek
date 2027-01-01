@@ -2,19 +2,20 @@
 
 use xedeek_core::ModelConfig;
 use xedeek_gpu::{
-    ComputeSink, DeviceArena, ImmediateList, InklingAttnPrepStoreQ8Params,
-    InklingControllerV2Params, InklingDepthNormParams, InklingF16SoftcapArgmaxArgs,
-    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
-    InklingSconvResBatchedArgs, KernelCatalog, LoopKernels, MoeDownSconvResParams,
-    MoeM1GateUpParams, Nvfp4Kernels, SwaAttnDecodeParams, SwaAttnVerifyParams,
-    INKLING_CROSS_PASS_RANK,
+    ComputeSink, DeviceArena, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
+    InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams,
+    InklingOProjSconvResParams, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs,
+    KernelCatalog, L0Runtime, LoopKernels, MoeDownSconvResParams, MoeM1GateUpParams, Nvfp4Kernels,
+    SwaAttnDecodeParams, SwaAttnVerifyParams, INKLING_CROSS_PASS_RANK,
 };
 
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::moe::{
     build_batch_hot_meta_dev, build_prefill_hot_meta_dev, dispatch_grouped_moe_pair,
-    resident_prefill_max_groups, GroupedMoeDispatch, GroupedMoeIo, MoeActivation, MoeMetaTarget,
+    dispatch_m1_moe_pair, resident_prefill_max_groups, GroupedMoeDispatch, GroupedMoeIo,
+    HotExpertBiases, M1MoeDispatch, MoeActivation, MoeExecutor, MoeGpuCtx, MoeMetaTarget,
+    RoutedStep,
 };
 use crate::telemetry::op_profiler::{
     OP_TAG_ATTN_GQA, OP_TAG_LM_HEAD_ARGMAX, OP_TAG_LOOP_ATTN_RES, OP_TAG_MOE_ROUTER_PACK,
@@ -22,11 +23,10 @@ use crate::telemetry::op_profiler::{
 };
 use crate::EngineError;
 
-use super::super::attnres_mxfp8::AttnResMxfp8State;
 use super::super::{
-    args, pod, AttnResExecCtx, AttnResNormKind, CompiledDispatchCtx, CompiledLmMode,
-    CompiledWsSlices, ExecBatch, INKLING_MAX_MOE_GROUPS, INKLING_UNPADDED_VOCAB, MISC_ARGMAX_I,
-    MISC_ARGMAX_V, MISC_BATCH_META, MISC_KEFF,
+    args, compiled_moe_scratch, pod, AttnResExecCtx, AttnResNormKind, CompiledDispatchCtx,
+    CompiledLmMode, CompiledWsSlices, ExecBatch, INKLING_MAX_MOE_GROUPS, INKLING_UNPADDED_VOCAB,
+    MISC_ARGMAX_I, MISC_ARGMAX_V, MISC_BATCH_META, MISC_KEFF,
 };
 use super::{ctx_linear, ctx_rmsnorm};
 
@@ -398,25 +398,46 @@ fn dispatch_inkling_router<S: ComputeSink + ?Sized>(
     Ok(sink.append_barrier()?)
 }
 
-pub(crate) fn dispatch_moe_sconv_block_mxfp8(
+pub(crate) fn dispatch_moe_sconv_block_live(
     ctx: &mut CompiledDispatchCtx<'_>,
-    list: &mut ImmediateList,
-    mxfp8: &mut AttnResMxfp8State,
+    rt: &mut L0Runtime,
+    mx: &mut MoeExecutor,
     l: u16,
     v: u16,
 ) -> Result<(), EngineError> {
-    let (m, post, gate_cap, up_cap, sconv_w) = {
+    if mx.layer_hot_cap(l as usize) >= ctx.cfg.moe.num_experts as usize {
+        return dispatch_moe_sconv_block(ctx, rt.compute()?, l, v);
+    }
+    let (m, post, sconv_w, hot) = {
         let ar = ar_ctx(ctx)?;
         (
             ctx.batch.m(),
             h_slot(ctx, H_POST_ATTN),
-            ctx.cfg.moe.swiglu_gate_cap,
-            ctx.cfg.moe.swiglu_up_cap,
             ar.layers[l as usize].sconv[5].addr(),
+            ctx.layers[l as usize].moe(l)?.experts,
         )
     };
-    dispatch_inkling_router(ctx, list, l)?;
-    mxfp8.exec_layer(ctx, list, l as usize, m, (gate_cap, up_cap))?;
+    dispatch_inkling_router(ctx, rt.compute()?, l)?;
+    let sc = compiled_moe_scratch(ctx.ws);
+    let step = RoutedStep {
+        moe_idx: l as usize,
+        m,
+        hot: &hot,
+        sc: &sc,
+        d_norm: ctx.ws.d_norm,
+        d_res: ctx.ws.d_mlp_out,
+        accumulate_out: false,
+        pass: ctx.moe_pass,
+    };
+    let mut gpu = args!(MoeGpuCtx;
+        weight_arena: ctx.weight_arena,
+        ws_arena: ctx.ws_arena,
+        runtime: rt,
+        catalog: ctx.catalog
+    );
+    mx.exec_routed(&step, &mut gpu)?;
+    let list = rt.compute()?;
+    list.append_barrier()?;
     let io = (ctx.ws.d_mlp_out, Some(post), ctx.ws.d_residual);
     sconv_batch(ctx, list, (v, 1, sconv_w), io)
 }
@@ -447,6 +468,31 @@ pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
         pos_start,
     } = ctx.batch
     {
+        if moe_w.quants.0 == ExpertQuant::Mxfp8G32 {
+            let disp = M1MoeDispatch {
+                quants: moe_w.quants,
+                activation: MoeActivation::SwiGlu {
+                    gate_cap: cfg.moe.swiglu_gate_cap,
+                    up_cap: cfg.moe.swiglu_up_cap,
+                },
+                weights: moe_w.experts.addrs(),
+                biases: HotExpertBiases::default(),
+                x: ctx.ws.d_norm.addr(),
+                mid: ctx.ws.d_moe_mid.addr(),
+                y: ctx.ws.d_mlp_out.addr(),
+                active_ids: ctx.ws.d_router_ids.addr(),
+                active_wts: ctx.ws.d_router_wts.addr(),
+                num_active: tk as i32,
+                hidden: h as i32,
+                inter: inter as i32,
+                residual_add: None,
+                w4_split_k: 0,
+            };
+            dispatch_m1_moe_pair(ctx.catalog, sink, &disp, None)?;
+            sink.append_barrier()?;
+            let io = (ctx.ws.d_mlp_out, Some(post), ctx.ws.d_residual);
+            return sconv_batch(ctx, sink, (v, 1, alw.sconv[5].addr()), io);
+        }
         let ring = ar.ring_planes[v as usize].resolve(ctx.state_arena, slot)?[1].addr();
         let gu = pod!(MoeM1GateUpParams;
             x = ctx.ws.d_norm.addr(), experts_qw = moe_w.experts.gu_qw.addr(), experts_sc = moe_w.experts.gu_sc.addr(),

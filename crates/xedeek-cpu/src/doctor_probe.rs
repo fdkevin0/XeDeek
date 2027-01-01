@@ -348,6 +348,7 @@ impl CpuDoctorReport {
             MoeWeightFormat::Q8G128
             | MoeWeightFormat::Mxfp4G32
             | MoeWeightFormat::Nvfp4G16
+            | MoeWeightFormat::Mxfp8G32
             | MoeWeightFormat::Fp8E4M3
             | MoeWeightFormat::Iq4Xs
             | MoeWeightFormat::Q3K

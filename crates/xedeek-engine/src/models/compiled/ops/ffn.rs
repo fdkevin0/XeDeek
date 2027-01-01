@@ -164,7 +164,7 @@ pub(crate) fn dispatch_moe<S: ComputeSink + ?Sized>(
         }
     }
     let sc = compiled_moe_scratch(ctx.ws);
-    let step = args!(RoutedStep; moe_idx: moe_idx as usize, m: m, hot: &mw.experts, sc: &sc, d_norm: d_norm, d_res: d_res, pass: ctx.moe_pass);
+    let step = args!(RoutedStep; moe_idx: moe_idx as usize, m: m, hot: &mw.experts, sc: &sc, d_norm: d_norm, d_res: d_res, accumulate_out: true, pass: ctx.moe_pass);
     backend.exec_routed_moe(ctx, &step, &mw, act)
 }
 

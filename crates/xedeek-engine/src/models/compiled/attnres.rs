@@ -12,15 +12,14 @@ use xedeek_model_io::{
     PackedLinear, SafetensorsLoader,
 };
 
-use crate::arena_upload::{run_two_pass, WeightPass};
+use crate::arena_upload::{probe_pass, run_two_pass, WeightPass};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
-use crate::moe::{
-    load_routed_experts_pass, ExpertSeedPolicy, HotExpertSlices, RoutedExpertPassSpec,
-};
+use crate::moe::{load_routed_experts_pass, ExpertSeedPolicy, LayerColdBank, RoutedExpertPassSpec};
+use crate::policy::hot_order::PersistedHotOrder;
+use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
-use super::attnres_mxfp8::AttnResMxfp8Layer;
 use super::{
     args, AttnResGlobals, AttnResLayerWeights, CompiledAttnWindow, CompiledLayerWeights,
     INKLING_UNPADDED_VOCAB,
@@ -62,8 +61,34 @@ pub(crate) struct LoadedAttnRes {
     pub(crate) globals: AttnResGlobals,
     pub(crate) layers: Vec<CompiledLayerWeights>,
     pub(crate) ar_layers: Vec<AttnResLayerWeights>,
-    pub(crate) mxfp8_layers: Vec<Option<AttnResMxfp8Layer>>,
+    pub(crate) cold_layers: Vec<LayerColdBank>,
+    pub(crate) h_slot_table: Vec<i16>,
     pub(crate) max_qrgs: usize,
+}
+
+/// Probes each `AttnRes` layer's routed expert quantization format (`MXFP8_G32`, `NVFP4_G16`, or `W4A16_G128`).
+pub(crate) fn probe_attnres_layer_quants(
+    ld: &SafetensorsLoader,
+    llm: &str,
+    num_layers: usize,
+) -> Vec<(ExpertQuant, ExpertQuant)> {
+    (0..num_layers)
+        .map(|l| {
+            let eb = format!("{llm}.layers.{l}.mlp.experts");
+            let q = if loader_has_fused_mxfp8_experts(ld, &eb) {
+                ExpertQuant::Mxfp8G32
+            } else if ld.has(&format!("{eb}.w13_weight_scale_2"))
+                || (ld.has(&format!("{eb}.w13_weight_amax"))
+                    && ld.has(&format!("{eb}.w13_weight_outer_scale_denominator")))
+                || loader_has_nvfp4(ld, &format!("{eb}.0.gate_proj"))
+            {
+                ExpertQuant::Nvfp4G16
+            } else {
+                ExpertQuant::W4A16G128
+            };
+            (q, q)
+        })
+        .collect()
 }
 
 struct ArLoad<'a> {
@@ -142,20 +167,21 @@ impl ArLoad<'_> {
         Ok(out)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "loads one AttnRes layer with per-layer quant, hot cap, and residency seeding"
+    )]
     fn layer(
         &self,
         p: &mut WeightPass<'_>,
         l: usize,
         win: CompiledAttnWindow,
+        quants: (ExpertQuant, ExpertQuant),
+        hot_cap: usize,
+        residency: Option<(&mut ExpertResidencyTracker, Option<&PersistedHotOrder>)>,
+        out_slots: Option<&mut Vec<i16>>,
         max_qrgs: &mut usize,
-    ) -> Result<
-        (
-            CompiledLayerWeights,
-            AttnResLayerWeights,
-            Option<AttnResMxfp8Layer>,
-        ),
-        EngineError,
-    > {
+    ) -> Result<(CompiledLayerWeights, AttnResLayerWeights, LayerColdBank), EngineError> {
         let (lp, is_g, z) = (
             format!("{}.layers.{l}", self.llm),
             matches!(win, CompiledAttnWindow::Full),
@@ -222,59 +248,127 @@ impl ArLoad<'_> {
             let sconv = [self.sc4(p, &lp, "attn_sconv.weight", h)?, kw, vw, kp, vp, self.sc4(p, &lp, "mlp_sconv.weight", h)?];
             let o_proj = self.linear(p, &lp, "attn.wo_ud", h, self.cfg.q_dim() as usize)?;
             let (mlp_n, rw, rb) = (p.f32("mlp_norm.weight", h)?, p.f16("mlp.gate.weight", ne * h)?, p.f32("mlp.gate.bias", ne)?);
-            let eb = format!("{lp}.mlp.experts");
-            let is_mxfp8 = loader_has_fused_mxfp8_experts(self.ld, &eb);
-            let (eq, ex, mxfp8_layer) = if is_mxfp8 {
-                let bank = if p.is_upload() {
-                    let (gu, dn) = load_fused_w13_experts_layer(self.ld, self.lpfx, l, ne, inter, h)?;
-                    Some(AttnResMxfp8Layer::from_banks(gu, dn, h, inter)?)
-                } else {
-                    None
-                };
-                (ExpertQuant::W4A16G128, HotExpertSlices::default(), bank)
+            let (rw_bits, rb_f32) = if p.is_upload() && residency.is_some() && hot_cap < ne {
+                let rw_f32 = self.ld.load_f32(&format!("{lp}.mlp.gate.weight"))?.1;
+                let rb_v = self.ld.load_f32(&format!("{lp}.mlp.gate.bias"))?.1;
+                (f32_slice_to_f16_bits(&rw_f32), rb_v)
             } else {
-                let nv = self.ld.has(&format!("{eb}.w13_weight_scale_2"))
-                    || (self.ld.has(&format!("{eb}.w13_weight_amax")) && self.ld.has(&format!("{eb}.w13_weight_outer_scale_denominator")))
-                    || loader_has_nvfp4(self.ld, &format!("{eb}.0.gate_proj"));
-                let eq = if nv { ExpertQuant::Nvfp4G16 } else { ExpertQuant::W4A16G128 };
-                let spec = RoutedExpertPassSpec::new(ne, h, ne, (eq, eq), ExpertByteLens::compute(eq, eq, h, inter));
-                let ex = load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || Ok(load_fused_w13_experts_layer(self.ld, self.lpfx, l, ne, inter, h)?))?.0;
-                (eq, ex, None)
+                (Vec::new(), Vec::new())
             };
+            let seed = match residency {
+                Some((res, persisted)) => ExpertSeedPolicy::Residency {
+                    residency: res,
+                    moe_layer_idx: l,
+                    router_w_f16: cast_slice(&rw_bits),
+                    router_bias: (!rb_f32.is_empty()).then_some(&rb_f32),
+                    persisted,
+                    identity_if_full: true,
+                },
+                None => ExpertSeedPolicy::Identity,
+            };
+            let spec = RoutedExpertPassSpec::new(
+                ne,
+                h,
+                hot_cap,
+                quants,
+                ExpertByteLens::compute(quants.0, quants.1, h, inter),
+            );
+            let (ex, cold) = load_routed_experts_pass(p, &spec, seed, out_slots, || {
+                Ok(load_fused_w13_experts_layer(self.ld, self.lpfx, l, ne, inter, h)?)
+            })?;
             Ok((
-                CompiledLayerWeights::gqa_moe(qkv, o_proj, (rw, rb), &(eq, ex), win),
+                CompiledLayerWeights::gqa_moe(qkv, o_proj, (rw, rb), &(quants.0, ex), win),
                 args!(AttnResLayerWeights; in_norms: in_norms, sconv: sconv, wk: wk, wv: wv, rel: rel, rel_dims: [rc as i32, d_rel], norms_q: [mlp_n, arq, mq], ctrl: ctrl),
-                mxfp8_layer,
+                cold.unwrap_or_default(),
             ))
         })
     }
 }
 
-pub(crate) fn load_attnres_weights(
-    ctx: &L0Context,
-    list: &mut ImmediateList,
-    source: &CheckpointSource,
+fn resolve_attnres_lm_head_spec(
     ld: &SafetensorsLoader,
     cfg: &ModelConfig,
-    (llm, lpfx, embed_key): (&str, &str, String),
-    windows: &[CompiledAttnWindow],
-) -> Result<LoadedAttnRes, EngineError> {
+    llm: &str,
+    embed_key: &str,
+) -> Result<(String, String, bool, WeightQuant), EngineError> {
     let lm_k = [
         format!("{llm}.unembed.weight"),
         "lm_head.weight".into(),
-        embed_key,
+        embed_key.to_owned(),
     ]
     .into_iter()
     .find(|k| ld.has(k))
     .ok_or_else(|| EngineError::Runtime("AttnRes missing unembed/lm_head".into()))?;
     let lm_pfx = lm_k.strip_suffix(".weight").unwrap_or(&lm_k).to_owned();
     let lm_nv = loader_has_nvfp4(ld, &lm_pfx) && cfg.active_lm_head_vocab == cfg.vocab_size;
-    let (h, av) = (cfg.hidden_size as usize, cfg.active_lm_head_vocab as usize);
     let lm_q = if lm_nv {
         WeightQuant::Nvfp4G16
     } else {
         WeightQuant::Q8G128
     };
+    Ok((lm_k, lm_pfx, lm_nv, lm_q))
+}
+
+/// Measures non-MXFP8 fixed `AttnRes` weight arena bytes and `max_qrgs` without reading tensor payloads.
+pub(crate) fn measure_attnres_fixed_weights(
+    source: &CheckpointSource,
+    ld: &SafetensorsLoader,
+    cfg: &ModelConfig,
+    (llm, lpfx, embed_key): (&str, &str, &str),
+    windows: &[CompiledAttnWindow],
+    layer_quants: &[(ExpertQuant, ExpertQuant)],
+) -> Result<(usize, usize), EngineError> {
+    let (lm_k, lm_pfx, lm_nv, lm_q) = resolve_attnres_lm_head_spec(ld, cfg, llm, embed_key)?;
+    let (h, av, ne) = (
+        cfg.hidden_size as usize,
+        cfg.active_lm_head_vocab as usize,
+        cfg.moe.num_experts as usize,
+    );
+    let loader = args!(ArLoad; ld: ld, cfg: cfg, llm: llm, lpfx: lpfx);
+    let mut max_qrgs = 0usize;
+    let fixed_bytes = probe_pass(Some(source), (0, 0), |p| {
+        p.with_prefix(llm, |p| {
+            let _ = p.f32("embed_norm.weight", h)?;
+            let _ = p.f32("attn_res.output_query", h)?;
+            let _ = loader.f32a(p, "middle_cycle_cross_pass_queries")?;
+            let _ = loader.f32a(p, "middle_cycle_cross_pass_kv_queries")?;
+            let _ = p.f32("norm.weight", h)?;
+            let _ = p.custom_packed(lm_q, av, h, || load_lm_head(ld, &lm_k, &lm_pfx, lm_nv, av))?;
+            Ok(())
+        })?;
+        for (l, &win) in windows.iter().enumerate() {
+            let q = layer_quants[l];
+            let cap = if q.0 == ExpertQuant::Mxfp8G32 { 0 } else { ne };
+            let _ = loader.layer(p, l, win, q, cap, None, None, &mut max_qrgs)?;
+        }
+        Ok(())
+    })?;
+    Ok((fixed_bytes, max_qrgs))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "two-pass AttnRes weight loader with per-layer mixed precision and residency seeding"
+)]
+pub(crate) fn load_attnres_weights(
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    source: &CheckpointSource,
+    ld: &SafetensorsLoader,
+    cfg: &ModelConfig,
+    (llm, lpfx, embed_key): (&str, &str, &str),
+    windows: &[CompiledAttnWindow],
+    layer_quants: &[(ExpertQuant, ExpertQuant)],
+    hot_caps: &[usize],
+    residency: &mut ExpertResidencyTracker,
+    persisted: Option<&PersistedHotOrder>,
+) -> Result<LoadedAttnRes, EngineError> {
+    let (lm_k, lm_pfx, lm_nv, lm_q) = resolve_attnres_lm_head_spec(ld, cfg, llm, embed_key)?;
+    let (h, av, ne) = (
+        cfg.hidden_size as usize,
+        cfg.active_lm_head_vocab as usize,
+        cfg.moe.num_experts as usize,
+    );
     let loader = args!(ArLoad; ld: ld, cfg: cfg, llm: llm, lpfx: lpfx);
     let mut max_qrgs = 0usize;
     let tp = run_two_pass(
@@ -297,23 +391,39 @@ pub(crate) fn load_attnres_weights(
                     p.custom_packed(lm_q, av, h, || load_lm_head(ld, &lm_k, &lm_pfx, lm_nv, av))?;
                 Ok(args!(AttnResGlobals; w: w, lm_head: lm_head))
             })?;
-            let (mut ls, mut ex, mut mx) = (
+            let (mut ls, mut ex, mut cold_layers, mut h_slot_table) = (
                 Vec::with_capacity(windows.len()),
                 Vec::with_capacity(windows.len()),
                 Vec::with_capacity(windows.len()),
+                Vec::with_capacity(windows.len() * ne),
             );
             for (l, &win) in windows.iter().enumerate() {
-                let (lw, ar, mxfp8_l) = loader.layer(p, l, win, &mut max_qrgs)?;
+                let (lw, ar, cold) = loader.layer(
+                    p,
+                    l,
+                    win,
+                    layer_quants[l],
+                    hot_caps[l],
+                    Some((residency, persisted)),
+                    Some(&mut h_slot_table),
+                    &mut max_qrgs,
+                )?;
                 ls.push(lw);
                 ex.push(ar);
-                mx.push(mxfp8_l);
+                cold_layers.push(cold);
             }
-            Ok((globals, ls, ex, mx))
+            Ok((globals, ls, ex, cold_layers, h_slot_table))
         },
     )?;
-    Ok(
-        args!(LoadedAttnRes; arena: tp.arena, globals: tp.value.0, layers: tp.value.1, ar_layers: tp.value.2, mxfp8_layers: tp.value.3, max_qrgs: max_qrgs),
-    )
+    Ok(args!(LoadedAttnRes;
+        arena: tp.arena,
+        globals: tp.value.0,
+        layers: tp.value.1,
+        ar_layers: tp.value.2,
+        cold_layers: tp.value.3,
+        h_slot_table: tp.value.4,
+        max_qrgs: max_qrgs
+    ))
 }
 
 fn pack_bf16_q8(raw: &[u8], rows: usize, cols: usize) -> Result<PackedLinear, EngineError> {

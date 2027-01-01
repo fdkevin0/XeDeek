@@ -163,6 +163,59 @@ pub fn pack_mxfp8_g32_from_raw(
     Ok((qw, sc))
 }
 
+/// Zero-float byte-level repack of row-interleaved fused `w13` `MXFP8_G32` weights
+/// (`[2 * inter, hidden]` where row `2 * r` is gate and row `2 * r + 1` is up) into canonical
+/// `TILE_N = 16` tile-interleaved MoE layout (`[gate_tile_0, up_tile_0, gate_tile_1, up_tile_1, ...]`).
+pub fn pack_mxfp8_g32_interleaved_w13_from_raw(
+    raw_fp8: &[u8],
+    raw_ue8m0: &[u8],
+    inter: usize,
+    hidden: usize,
+) -> Result<(Vec<u32>, Vec<u8>), CoreError> {
+    validate_mxfp8_shape(inter, hidden)?;
+    let num_groups = hidden / Mxfp8G32Spec::GROUP_SIZE;
+    let two_inter = inter * 2;
+    check_len_eq("raw_mxfp8_w13_weights", raw_fp8.len(), two_inter * hidden)?;
+    check_len_eq(
+        "raw_mxfp8_w13_scales",
+        raw_ue8m0.len(),
+        two_inter * num_groups,
+    )?;
+
+    let qw_tile_stride = num_groups * Mxfp8G32Spec::U32_PER_TILE_GROUP;
+    let sc_tile_stride = num_groups * Mxfp8G32Spec::SCALE_U8_PER_TILE_GROUP;
+    let mut qw = vec![0u32; Mxfp8G32Spec::qweight_u32_count(two_inter, hidden)];
+    let mut sc = vec![0u8; Mxfp8G32Spec::scale_u8_count(two_inter, hidden)];
+    let num_tiles = inter / Mxfp8G32Spec::TILE_N;
+
+    for nt in 0..num_tiles {
+        let (g_qw, rest_qw) =
+            qw[2 * nt * qw_tile_stride..(2 * nt + 2) * qw_tile_stride].split_at_mut(qw_tile_stride);
+        let (g_sc, rest_sc) =
+            sc[2 * nt * sc_tile_stride..(2 * nt + 2) * sc_tile_stride].split_at_mut(sc_tile_stride);
+        for lane in 0..Mxfp8G32Spec::TILE_N {
+            let r = nt * Mxfp8G32Spec::TILE_N + lane;
+            let gr = 2 * r;
+            let ur = gr + 1;
+            pack_mxfp8_g32_row_into_tile(
+                &raw_fp8[gr * hidden..(gr + 1) * hidden],
+                &raw_ue8m0[gr * num_groups..(gr + 1) * num_groups],
+                g_qw,
+                g_sc,
+                lane,
+            );
+            pack_mxfp8_g32_row_into_tile(
+                &raw_fp8[ur * hidden..(ur + 1) * hidden],
+                &raw_ue8m0[ur * num_groups..(ur + 1) * num_groups],
+                rest_qw,
+                rest_sc,
+                lane,
+            );
+        }
+    }
+    Ok((qw, sc))
+}
+
 /// Packed `(qweight, scales)` pair for one `MXFP8_G32` linear projection.
 pub type PackedMxfp8Buffers = (Vec<u32>, Vec<u8>);
 
@@ -553,5 +606,34 @@ mod tests {
         assert_eq!(&g_deq[..16 * qk], &full[16 * qk..32 * qk]);
         assert_eq!(&q_deq[16 * qk..], &full[32 * qk..48 * qk]);
         assert_eq!(&g_deq[16 * qk..], &full[48 * qk..]);
+    }
+
+    #[test]
+    fn mxfp8_g32_interleaved_w13_matches_separate_gate_up_tiles() {
+        let (inter, k) = (32usize, 64usize);
+        let (raw_w, raw_s) = make_raw_mxfp8(2 * inter, k);
+        let (qw, sc) = pack_mxfp8_g32_interleaved_w13_from_raw(&raw_w, &raw_s, inter, k)
+            .expect("pack interleaved w13");
+        let unpacked = dequantize_unpack_mxfp8_g32(&qw, &sc, 2 * inter, k).expect("unpack w13");
+        let full = dequantize_unpack_mxfp8_g32(
+            &pack_mxfp8_g32_from_raw(&raw_w, &raw_s, 2 * inter, k)
+                .expect("pack flat")
+                .0,
+            &pack_mxfp8_g32_from_raw(&raw_w, &raw_s, 2 * inter, k)
+                .expect("pack flat")
+                .1,
+            2 * inter,
+            k,
+        )
+        .expect("unpack flat");
+        // Tile 0 (rows 0..16) = gate rows 0,2,..,30; Tile 1 (rows 16..32) = up rows 1,3,..,31.
+        let expected_tile0_gate: Vec<f32> = (0..16)
+            .flat_map(|r| full[(2 * r) * k..(2 * r + 1) * k].iter().copied())
+            .collect();
+        let expected_tile1_up: Vec<f32> = (0..16)
+            .flat_map(|r| full[(2 * r + 1) * k..(2 * r + 2) * k].iter().copied())
+            .collect();
+        assert_eq!(&unpacked[..16 * k], expected_tile0_gate.as_slice());
+        assert_eq!(&unpacked[16 * k..32 * k], expected_tile1_up.as_slice());
     }
 }

@@ -681,6 +681,8 @@ pub(crate) struct RoutedStep<'a> {
     pub(crate) sc: &'a MoeDeviceScratch,
     pub(crate) d_norm: DevSlice,
     pub(crate) d_res: DevSlice,
+    /// When `true`, accumulates MoE output onto `d_res`; when `false`, writes fresh output into `d_res`.
+    pub(crate) accumulate_out: bool,
     pub(crate) pass: MoePass,
 }
 
@@ -691,7 +693,11 @@ impl RoutedStep<'_> {
             mid: self.sc.d_moe_mid.addr(),
             pair_out: self.sc.d_moe_pair_out.addr(),
             y: self.d_res.addr(),
-            residual_add: Some(self.d_res.addr()),
+            residual_add: if self.accumulate_out {
+                Some(self.d_res.addr())
+            } else {
+                None
+            },
         }
     }
 }
@@ -885,7 +891,7 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
             s.d_norm.addr(),
             s.sc.d_moe_mid.addr(),
             s.d_res.addr(),
-            Some(s.d_res.addr()),
+            s.accumulate_out.then_some(s.d_res.addr()),
         );
         let act = (
             s.sc.d_router_ids.addr(),
@@ -1003,7 +1009,7 @@ pub(crate) fn try_build_prefill_hot_on_dev(
     let r = (
         s.sc.d_router_ids.addr(),
         s.sc.d_router_wts.addr(),
-        Some(s.sc.d_router_keff.addr()),
+        s.sc.d_router_keff.opt_addr(),
     );
     let Some(meta) = try_build_resident_prefill_meta_dev(
         gpu.catalog,

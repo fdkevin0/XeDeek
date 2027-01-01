@@ -72,7 +72,10 @@ pub struct ResolvedMoeKernel {
 const fn min_verify_k_groups(quant: ExpertQuant, proj: MoeProjection) -> i32 {
     match quant {
         ExpertQuant::W4A16G128 | ExpertQuant::W3A16G64 => 1,
-        ExpertQuant::W4A16G32Asym | ExpertQuant::Nvfp4G16 | ExpertQuant::Mxfp4G32 => match proj {
+        ExpertQuant::W4A16G32Asym
+        | ExpertQuant::Nvfp4G16
+        | ExpertQuant::Mxfp4G32
+        | ExpertQuant::Mxfp8G32 => match proj {
             MoeProjection::GateUpSwiGlu | MoeProjection::UpRelu2 => 8,
             MoeProjection::DownStage1 => 4,
         },
@@ -137,7 +140,8 @@ const fn lowbit_fam(quant: ExpertQuant) -> Option<usize> {
         | ExpertQuant::W3A16G64
         | ExpertQuant::W4A16G32Asym
         | ExpertQuant::Nvfp4G16
-        | ExpertQuant::Mxfp4G32 => None,
+        | ExpertQuant::Mxfp4G32
+        | ExpertQuant::Mxfp8G32 => None,
     }
 }
 
@@ -177,6 +181,8 @@ fn resolve_moe_single_token(
         (Q::Mxfp4G32, P::GateUpSwiGlu) => H::MoeMxfp4GateUpSwiglu { sk4 },
         (Q::Mxfp4G32, P::UpRelu2) => H::MoeMxfp4UpRelu2 { sk4 },
         (Q::Mxfp4G32, P::DownStage1) => H::MoeMxfp4DownAccum { sk4 },
+        (Q::Mxfp8G32, P::GateUpSwiGlu) => H::MoeMxfp8GateUpSwiglu { sk8 },
+        (Q::Mxfp8G32, P::DownStage1) => H::MoeMxfp8DownAccum { sk2 },
         (
             Q::Iq4Xs
             | Q::Q3K
@@ -210,6 +216,7 @@ fn resolve_moe_single_token(
         (
             Q::W4A16G128
             | Q::W3A16G64
+            | Q::Mxfp8G32
             | Q::Iq4Xs
             | Q::Q3K
             | Q::Iq3Xxs
@@ -300,6 +307,11 @@ fn resolve_moe_small_batch_verify(
             P::UpRelu2 => mk_moe(H::MoeMxfp4UpRelu2GroupedVerify, 16, w2, 0),
             P::DownStage1 => mk_moe(H::MoeMxfp4DownGroupedVerifyStage1, 16, w4, 0),
         },
+        Q::Mxfp8G32 => match proj {
+            P::GateUpSwiGlu => mk_moe(H::MoeMxfp8GateUpSwigluGroupedVerify, 16, w2, 0),
+            P::DownStage1 => mk_moe(H::MoeMxfp8DownGroupedVerifyStage1, 16, w4, 0),
+            P::UpRelu2 => return None,
+        },
         Q::Iq4Xs
         | Q::Q3K
         | Q::Iq3Xxs
@@ -343,6 +355,8 @@ fn resolve_moe_prefill_xmx(
         (Q::Mxfp4G32, P::GateUpSwiGlu) => mk_moe(H::MoeMxfp4GateUpSwigluGrouped, 16, w16, 0),
         (Q::Mxfp4G32, P::UpRelu2) => mk_moe(H::MoeMxfp4UpRelu2Grouped, 16, w16, 0),
         (Q::Mxfp4G32, P::DownStage1) => mk_moe(H::MoeMxfp4DownGroupedStage1, 16, w16, 0),
+        (Q::Mxfp8G32, P::GateUpSwiGlu) => mk_moe(H::MoeMxfp8GateUpSwigluGrouped, 16, w16, 0),
+        (Q::Mxfp8G32, P::DownStage1) => mk_moe(H::MoeMxfp8DownGroupedStage1, 16, w16, 0),
         (
             Q::Iq4Xs
             | Q::Q3K
@@ -384,6 +398,7 @@ fn resolve_moe_prefill_xmx(
         (
             Q::W4A16G128
             | Q::W3A16G64
+            | Q::Mxfp8G32
             | Q::Iq4Xs
             | Q::Q3K
             | Q::Iq3Xxs
@@ -429,6 +444,7 @@ pub(crate) enum QuantKind {
     W4a16G32Asym,
     Nvfp4G16,
     Mxfp4G32,
+    Mxfp8G32,
 }
 
 /// Operation selector for [`kernel_for`] (M=1 active-expert and Stage-2 reduce kernels).
@@ -451,6 +467,7 @@ pub(crate) const fn kernel_for(quant: QuantKind, op: QuantOp) -> Option<HotKerne
             Q::W4a16G32Asym => H::MoeW4a16G32AsymGateUpSwiglu { sk8: sk_hi },
             Q::Nvfp4G16 => H::MoeNvfp4GateUpSwiglu { sk8: sk_hi },
             Q::Mxfp4G32 => H::MoeMxfp4GateUpSwiglu { sk4: sk_hi },
+            Q::Mxfp8G32 => H::MoeMxfp8GateUpSwiglu { sk8: sk_hi },
         },
         O::MoeM1Up(sk_hi) => match quant {
             Q::Mxfp4G32 => H::MoeMxfp4UpRelu2 { sk4: sk_hi },
@@ -464,6 +481,7 @@ pub(crate) const fn kernel_for(quant: QuantKind, op: QuantOp) -> Option<HotKerne
             Q::W4a16G32Asym => H::MoeW4a16G32AsymDownAccum { sk2: sk_hi },
             Q::Nvfp4G16 => H::MoeNvfp4DownAccum { sk2: sk_hi },
             Q::Mxfp4G32 => H::MoeMxfp4DownAccum { sk4: sk_hi },
+            Q::Mxfp8G32 => H::MoeMxfp8DownAccum { sk2: sk_hi },
         },
         O::MoeRedS2(vec64) => match quant {
             Q::W4a16G128 | Q::W3a16G64 => H::MoeW4a16DownReduceStage2 { vec64 },
@@ -492,6 +510,7 @@ impl QuantKind {
             Self::W4a16G32Asym => ExpertQuant::W4A16G32Asym,
             Self::Nvfp4G16 => ExpertQuant::Nvfp4G16,
             Self::Mxfp4G32 => ExpertQuant::Mxfp4G32,
+            Self::Mxfp8G32 => ExpertQuant::Mxfp8G32,
         }
     }
 
@@ -500,7 +519,7 @@ impl QuantKind {
         match self {
             Self::W4a16G128 => 128,
             Self::W3a16G64 | Self::Nvfp4G16 | Self::Mxfp4G32 => 64,
-            Self::W4a16G32Asym => 32,
+            Self::W4a16G32Asym | Self::Mxfp8G32 => 32,
         }
     }
 
@@ -524,6 +543,7 @@ impl QuantKind {
             }
             Self::Nvfp4G16 => (o * i / 8, o * (i / 16)),
             Self::Mxfp4G32 => (o * i / 8, o * (i / 32)),
+            Self::Mxfp8G32 => (o * i / 4, o * (i / 32)),
         }
     }
 
@@ -682,6 +702,7 @@ fn moe_m1_gu_sk(q: QuantKind, kg: i32, active: i32, split_k: i32, up: bool) -> (
                 16 / sk
             }
         }
+        QuantKind::Mxfp8G32 => 16 / sk,
         _ => wg_tiles_slm(sk),
     };
     (sk, sk == 8, wg)

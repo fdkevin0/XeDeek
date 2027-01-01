@@ -756,6 +756,23 @@ ESIMD_INLINE void dense_dpas_prefill_128x128_mxfp8(sycl::nd_item<1> item,
       });
 }
 
+ESIMD_INLINE void slm_stage_a_8x32_batch4(const sycl::half* x_p, int row_id, int k_dim, int kg0,
+                                          int stage_g, int lid) {
+  const int a_row_rel = lid >> 1;
+  const int half_idx = lid & 1;
+#pragma unroll
+  for (int g = 0; g < 4; ++g) {
+    if (g < stage_g) {
+      const sycl::half* rp =
+          x_p + static_cast<size_t>(row_id) * k_dim + static_cast<size_t>(kg0 + g) * 32u;
+      auto a16 = esimd::block_load<sycl::half, 16>(rp + half_idx * 16, kActProps);
+      esimd::slm_block_store<sycl::half, 16>(
+          static_cast<uint32_t>(g) * 512u + static_cast<uint32_t>((half_idx * 8 + a_row_rel) * 32),
+          a16);
+    }
+  }
+}
+
 template <typename Policy>
 ESIMD_INLINE void dense_gate_up_dpas_body(sycl::nd_item<2> item,
                                           const ::xedeek::DenseQuantLinearParams& p) {
@@ -786,20 +803,7 @@ ESIMD_INLINE void dense_gate_up_dpas_body(sycl::nd_item<2> item,
     const int rem = p.num_k_groups - kg0;
     const int stage_g = (rem < kGroupsPerStage) ? rem : kGroupsPerStage;
     if constexpr (kGroupsPerStage == 4) {
-      const int a_row_rel = lid >> 1;
-      const int half_idx = lid & 1;
-#pragma unroll
-      for (int g = 0; g < 4; ++g) {
-        if (g < stage_g) {
-          const sycl::half* rp =
-              x_p + static_cast<size_t>(a_row_clamped) * p.k + static_cast<size_t>(kg0 + g) * 32u;
-          auto a16 = esimd::block_load<sycl::half, 16>(rp + half_idx * 16, kActProps);
-          esimd::slm_block_store<sycl::half, 16>(
-              static_cast<uint32_t>(g) * 512u +
-                  static_cast<uint32_t>((half_idx * 8 + a_row_rel) * 32),
-              a16);
-        }
-      }
+      slm_stage_a_8x32_batch4(x_p, a_row_clamped, p.k, kg0, stage_g, lid);
     } else {
       slm_stage_a_8xk<Policy::kGroupSize>(x_p, a_row_clamped, p.k, kg0, lid);
     }
@@ -911,6 +915,204 @@ ESIMD_INLINE void dense_gate_up_silu_body(sycl::nd_item<2> item,
         static_cast<sycl::half*>(p.y) + static_cast<size_t>(row_m) * p.n + nt * kTileN,
         esimd::simd<sycl::half, kTileN>(y), kStoreProps);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Native MXFP8_G32 MoE Trait & Grouped Verify / XMX Bodies (reuses MxFp8G32Policy)
+// ---------------------------------------------------------------------------
+
+struct MxFp8MoeTrait {
+  using ScaleT = uint8_t;
+  static constexpr int kTileN = Mxfp8G32Spec::kTileN;
+  static constexpr int kGroup = Mxfp8G32Spec::kGroupSize;
+  static constexpr size_t kU32PerBlk = Mxfp8G32Spec::kU32PerTileGroup;
+  static constexpr size_t kScalesPerBlk = Mxfp8G32Spec::kScaleU8PerTileGroup;
+  static constexpr bool kHasBias = false;
+  static constexpr bool kHasGlobalScales = false;
+  static constexpr bool kUseStoreProps = true;
+
+  ESIMD_INLINE static esimd::simd<float, 16> kgroup_dot16(const sycl::half* x, const uint32_t* w,
+                                                          const uint8_t* s) {
+    return MxFp8G32Policy::kgroup_dot16(x, w, s);
+  }
+
+  ESIMD_INLINE static void kgroup_dot16_pair(const sycl::half* x, const uint32_t* gw,
+                                             const uint32_t* uw, const uint8_t* gs,
+                                             const uint8_t* us, esimd::simd<float, 16>& g_acc,
+                                             esimd::simd<float, 16>& u_acc) {
+    g_acc += MxFp8G32Policy::kgroup_dot16(x, gw, gs);
+    u_acc += MxFp8G32Policy::kgroup_dot16(x, uw, us);
+  }
+
+  ESIMD_INLINE static esimd::simd<sycl::half, 16> eval_act(esimd::simd<float, 16> g,
+                                                           esimd::simd<float, 16> u, float p0,
+                                                           float p1) {
+    return moe_detail::eval_swiglu16(g, u, p0, p1);
+  }
+};
+
+struct Mxfp8GroupedPlanes {
+  const uint32_t* qw;
+  const uint8_t* sc;
+  size_t w_ts;
+  size_t s_ts;
+};
+
+ESIMD_INLINE Mxfp8GroupedPlanes load_mxfp8_slot_planes(const uint32_t* experts_qw,
+                                                       size_t expert_qw_stride,
+                                                       const uint8_t* experts_sc,
+                                                       size_t expert_sc_stride, int32_t slot,
+                                                       int num_k_groups) {
+  return {
+      moe_detail::expert_plane(experts_qw, slot, expert_qw_stride),
+      moe_detail::expert_plane(experts_sc, slot, expert_sc_stride),
+      static_cast<size_t>(num_k_groups) * MxFp8G32Policy::kU32PerBlk,
+      static_cast<size_t>(num_k_groups) * MxFp8G32Policy::kScalesPerBlk,
+  };
+}
+
+ESIMD_INLINE void store_mxfp8_pair_tile(sycl::half* out_mat, int32_t pair_id, int out_dim, int nt,
+                                        esimd::simd<sycl::half, 16> vals) {
+  esimd::block_store<sycl::half, 16>(
+      out_mat + static_cast<size_t>(pair_id) * out_dim + static_cast<size_t>(nt) * 16u, vals,
+      kStoreProps);
+}
+
+template <bool kIsGateUp>
+ESIMD_INLINE void moe_mxfp8_grouped_xmx_body(
+    sycl::nd_item<1> item, int wgs_per_group, const int32_t* group_slots,
+    const int32_t* group_tok_cnt, const int32_t* group_in_ids, const int32_t* group_pair_ids,
+    const float* group_tok_wts, int num_tiles, int num_k_groups, int group_stride, int out_dim,
+    int k_dim, const sycl::half* x_p, const uint32_t* experts_qw, size_t expert_qw_stride,
+    const uint8_t* experts_sc, size_t expert_sc_stride, sycl::half* out_mat, float gate_cap,
+    float up_cap) {
+  constexpr int kGroupsPerStage = 4;
+  esimd::slm_init<static_cast<uint32_t>(kGroupsPerStage) * MxFp8G32Policy::kPrefillSlmBytes>();
+
+  int g = 0, cnt = 0, lid = 0, nt = 0, safe_nt = 0;
+  int32_t slot = -1;
+  bool valid_nt = false;
+  if (!moe_detail::grouped_xmx_header<16>(item, wgs_per_group, group_slots, group_tok_cnt,
+                                          num_tiles, g, slot, cnt, lid, nt, valid_nt, safe_nt)) {
+    return;
+  }
+
+  const auto pl = load_mxfp8_slot_planes(experts_qw, expert_qw_stride, experts_sc, expert_sc_stride,
+                                         slot, num_k_groups);
+  const size_t base_tile = static_cast<size_t>(kIsGateUp ? (2 * safe_nt) : safe_nt);
+  const size_t g_off = static_cast<size_t>(g) * group_stride;
+  const int32_t* g_in = group_in_ids + g_off;
+  const int32_t* g_pairs = group_pair_ids + g_off;
+  const float* g_wts = kIsGateUp ? nullptr : (group_tok_wts + g_off);
+
+  for (int tok_base = 0; tok_base < cnt; tok_base += 8) {
+    const int valid_m = ((cnt - tok_base) < 8) ? (cnt - tok_base) : 8;
+    const int32_t a_row = g_in[((lid >> 1) < valid_m) ? (tok_base + (lid >> 1)) : tok_base];
+    esimd::simd<float, 64> c0_0 = 0.0f, c0_1 = 0.0f, c1_0 = 0.0f, c1_1 = 0.0f;
+
+#pragma nounroll
+    for (int kg0 = 0; kg0 < num_k_groups; kg0 += kGroupsPerStage) {
+      const int rem = num_k_groups - kg0;
+      const int stage_g = (rem < kGroupsPerStage) ? rem : kGroupsPerStage;
+      slm_stage_a_8x32_batch4(x_p, a_row, k_dim, kg0, stage_g, lid);
+      esimd::barrier();
+      if (valid_nt) {
+        for (int sg = 0; sg < stage_g; ++sg) {
+          const uint32_t slm_off = static_cast<uint32_t>(sg) * MxFp8G32Policy::kPrefillSlmBytes;
+          auto load_a = [slm_off](int step) XEDEEK_ESIMD_LAMBDA {
+            return esimd::slm_block_load<sycl::half, 128>(slm_off +
+                                                          static_cast<uint32_t>(step) * 256u);
+          };
+          const size_t w_kg = static_cast<size_t>(kg0 + sg) * MxFp8G32Policy::kU32PerBlk;
+          const size_t s_kg = static_cast<size_t>(kg0 + sg) * MxFp8G32Policy::kScalesPerBlk;
+          MxFp8G32Policy::dpas_kgroup_accum<8>(pl.qw + base_tile * pl.w_ts + w_kg,
+                                               pl.sc + base_tile * pl.s_ts + s_kg, load_a, c0_0,
+                                               c0_1);
+          if constexpr (kIsGateUp) {
+            MxFp8G32Policy::dpas_kgroup_accum<8>(pl.qw + (base_tile + 1u) * pl.w_ts + w_kg,
+                                                 pl.sc + (base_tile + 1u) * pl.s_ts + s_kg, load_a,
+                                                 c1_0, c1_1);
+          }
+        }
+      }
+      esimd::barrier();
+    }
+    if (valid_nt) {
+      for (int r = 0; r < valid_m; ++r) {
+        const auto row0 = moe_detail::join_dpas_row16(c0_0, c0_1, r);
+        const esimd::simd<sycl::half, 16> out_v =
+            kIsGateUp ? moe_detail::eval_swiglu16(row0, moe_detail::join_dpas_row16(c1_0, c1_1, r),
+                                                  gate_cap, up_cap)
+                      : esimd::simd<sycl::half, 16>(row0 * g_wts[tok_base + r]);
+        store_mxfp8_pair_tile(out_mat, g_pairs[tok_base + r], out_dim, nt, out_v);
+      }
+    }
+  }
+}
+
+template <bool kIsGateUp, int SPLIT_K>
+ESIMD_INLINE void moe_mxfp8_grouped_verify_body(
+    sycl::nd_item<1> item, int wgs_per_group, const int32_t* group_slots,
+    const int32_t* group_tok_cnt, const int32_t* group_in_ids, const int32_t* group_pair_ids,
+    const float* group_tok_wts, int num_tiles, int num_k_groups, int group_stride, int out_dim,
+    int k_dim, const sycl::half* x_p, const uint32_t* experts_qw, size_t expert_qw_stride,
+    const uint8_t* experts_sc, size_t expert_sc_stride, sycl::half* out_mat, float gate_cap,
+    float up_cap) {
+  auto init_lut = [](int) XEDEEK_ESIMD_LAMBDA {};
+
+  auto accum_single_gu = [&](int32_t slot, int nt, const sycl::half* x0, int kg_begin, int kg_end,
+                             esimd::simd<float, 16>& g_acc,
+                             esimd::simd<float, 16>& u_acc) XEDEEK_ESIMD_LAMBDA {
+    const auto pl = load_mxfp8_slot_planes(experts_qw, expert_qw_stride, experts_sc,
+                                           expert_sc_stride, slot, num_k_groups);
+    const size_t base_tile = static_cast<size_t>(2 * nt);
+    for (int kg = kg_begin; kg < kg_end; ++kg) {
+      const sycl::half* x_kg = x0 + static_cast<size_t>(kg) * 32u;
+      const size_t w_kg = static_cast<size_t>(kg) * MxFp8G32Policy::kU32PerBlk;
+      const size_t s_kg = static_cast<size_t>(kg) * MxFp8G32Policy::kScalesPerBlk;
+      MxFp8MoeTrait::kgroup_dot16_pair(x_kg, pl.qw + base_tile * pl.w_ts + w_kg,
+                                       pl.qw + (base_tile + 1u) * pl.w_ts + w_kg,
+                                       pl.sc + base_tile * pl.s_ts + s_kg,
+                                       pl.sc + (base_tile + 1u) * pl.s_ts + s_kg, g_acc, u_acc);
+    }
+  };
+
+  auto accum_branch = [&](auto bn_c, int32_t slot, int nt, int branch,
+                          const sycl::half* const* x_ptrs, int kg_begin, int kg_end,
+                          esimd::simd<float, 16>* acc) XEDEEK_ESIMD_LAMBDA {
+    constexpr int kBn = bn_c.value;
+    const auto pl = load_mxfp8_slot_planes(experts_qw, expert_qw_stride, experts_sc,
+                                           expert_sc_stride, slot, num_k_groups);
+    const size_t tile_idx = kIsGateUp ? (static_cast<size_t>(2 * nt) + static_cast<size_t>(branch))
+                                      : static_cast<size_t>(nt);
+    const uint32_t* tw = pl.qw + tile_idx * pl.w_ts;
+    const uint8_t* ts = pl.sc + tile_idx * pl.s_ts;
+    for (int kg = kg_begin; kg < kg_end; ++kg) {
+      const size_t k_off = static_cast<size_t>(kg) * 32u;
+      const sycl::half* xp[kBn];
+#pragma unroll
+      for (int r = 0; r < kBn; ++r) xp[r] = x_ptrs[r] + k_off;
+      MxFp8G32Policy::kgroup_dot16_multi<kBn>(xp, tw + kg * MxFp8G32Policy::kU32PerBlk,
+                                              ts + kg * MxFp8G32Policy::kScalesPerBlk, acc);
+    }
+  };
+
+  auto emit_gu = [&](int32_t, int nt, int32_t pair_id, esimd::simd<float, 16> g_sum,
+                     esimd::simd<float, 16> u_sum) XEDEEK_ESIMD_LAMBDA {
+    store_mxfp8_pair_tile(out_mat, pair_id, out_dim, nt,
+                          moe_detail::eval_swiglu16(g_sum, u_sum, gate_cap, up_cap));
+  };
+
+  auto emit_dn = [&](int32_t, int nt, int g, int tok_idx, int32_t pair_id,
+                     esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA {
+    const float w = group_tok_wts[static_cast<size_t>(g) * group_stride + tok_idx];
+    store_mxfp8_pair_tile(out_mat, pair_id, out_dim, nt, esimd::simd<sycl::half, 16>(sum * w));
+  };
+
+  moe_detail::moe_grouped_verify_skeleton<SPLIT_K, kIsGateUp, 0u>(
+      item, wgs_per_group, group_slots, group_tok_cnt, group_in_ids, group_pair_ids, group_stride,
+      num_tiles, num_k_groups, k_dim, x_p, init_lut, accum_single_gu, accum_branch, emit_gu,
+      emit_dn);
 }
 
 }  // namespace xedeek::kernels::dense_quant

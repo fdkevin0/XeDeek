@@ -769,12 +769,7 @@ impl CompiledEngine {
                 .as_ref()
                 .map_or(0, DenseNvfp4SeqBuf::vram_bytes)
             + kv_b
-            + parts.lm_head.as_ref().map_or(0, LmHeadDevice::vram_bytes)
-            + parts
-                .attn_res
-                .as_ref()
-                .and_then(|ar| ar.mxfp8_moe.as_ref())
-                .map_or(0, super::attnres_mxfp8::AttnResMxfp8State::vram_bytes);
+            + parts.lm_head.as_ref().map_or(0, LmHeadDevice::vram_bytes);
         let moe_layer_indices = parts
             .layers
             .iter()

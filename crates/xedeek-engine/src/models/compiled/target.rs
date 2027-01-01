@@ -473,23 +473,20 @@ impl CausalTarget for CompiledEngine {
                 (hc as i32, mv, mq, self.cfg.moe.num_experts as i32)
             },
         );
-        if let Some(ar) = self.attn_res.as_ref() {
-            let (nv, w4, mx) = self.layers.iter().enumerate().fold(
-                (false, false, false),
-                |(nv, w4, mx), (idx, l)| {
-                    if ar.mxfp8_moe.as_ref().is_some_and(|m| m.has_layer(idx)) {
-                        return (nv, w4, true);
-                    }
+        if self.attn_res.is_some() {
+            let (nv, w4, mx) = self
+                .layers
+                .iter()
+                .fold((false, false, false), |(nv, w4, mx), l| {
                     match l.channel_mixer {
                         ChannelMixerWeights::Moe(ref m) => (
                             nv || m.quants.0 == ExpertQuant::Nvfp4G16,
                             w4 || m.quants.0 == ExpertQuant::W4A16G128,
-                            mx,
+                            mx || m.quants.0 == ExpertQuant::Mxfp8G32,
                         ),
                         _ => (nv, w4, mx),
                     }
-                },
-            );
+                });
             moe_quant = match (nv, mx, w4) {
                 (true, true, _) => "mixed_nvfp4_mxfp8",
                 (false, true, false) => "mxfp8_g32",

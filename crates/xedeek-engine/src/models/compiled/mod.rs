@@ -4,7 +4,6 @@
 //! looped `AttnRes` (`Inkling`), and WideResidual GDP/DSA + Latent MXFP4 MoE (`NemoChonk`).
 
 pub(crate) mod attnres;
-pub(crate) mod attnres_mxfp8;
 mod budget;
 mod dc_box;
 pub(crate) mod exec;
@@ -665,7 +664,6 @@ pub(crate) struct AttnResRuntime {
     pub(crate) moe_min_k: usize,
     pub(crate) moe_k_eff_calls: u64,
     pub(crate) l1_slots: Vec<StateArenaL1Slot>,
-    pub(crate) mxfp8_moe: Option<attnres_mxfp8::AttnResMxfp8State>,
 }
 
 impl AttnResRuntime {

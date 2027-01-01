@@ -437,6 +437,8 @@ pub enum ExpertQuant {
     Nvfp4G16,
     /// 4-bit E2M1 group-32 + UE8M0 scales (`MXFP4_G32`).
     Mxfp4G32,
+    /// 8-bit FP8 E4M3FN group-32 + UE8M0 scales (`MXFP8_G32`).
+    Mxfp8G32,
     /// 4-bit non-linear GGUF `IQ4_XS` (`4.250 bpw`).
     Iq4Xs,
     /// 3-bit GGUF `Q3_K` (`3.4375 bpw`).
@@ -466,10 +468,10 @@ impl ExpertQuant {
     }
 }
 
-impl_quant_spec_delegates!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, Nvfp4G16, Mxfp4G32, Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K, Q2_0, Iq2Xxs, Iq2Xs, or Iq2S", {
+impl_quant_spec_delegates!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, Nvfp4G16, Mxfp4G32, Mxfp8G32, Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K, Q2_0, Iq2Xxs, Iq2Xs, or Iq2S", {
     W3A16G64 => (W3A16G64, W3A16_G64), W4A16G128 => (W4A16G128, W4A16_G128),
     W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
-    Mxfp4G32 => (Mxfp4G32, MXFP4_G32),
+    Mxfp4G32 => (Mxfp4G32, MXFP4_G32), Mxfp8G32 => (Mxfp8G32, MXFP8_G32),
     Iq4Xs => (Iq4Xs, IQ4_XS), Q3K => (Q3K, Q3_K), Iq3Xxs => (Iq3Xxs, IQ3_XXS), Iq3S => (Iq3S, IQ3_S),
     Q2K => (Q2K, Q2_K), Q2_0 => (Q2_0, Q2_0),
     Iq2Xxs => (Iq2Xxs, IQ2_XXS), Iq2Xs => (Iq2Xs, IQ2_XS), Iq2S => (Iq2S, IQ2_S),
@@ -490,6 +492,8 @@ pub enum MoeWeightFormat {
     Mxfp4G32,
     /// 4-bit E2M1 + per-16 `FP8_E4M3FN` scales + FP32 global scale tiled layout (`NVFP4_G16`).
     Nvfp4G16,
+    /// 8-bit FP8 E4M3FN + per-32 `UE8M0` scales tiled layout (`MXFP8_G32`).
+    Mxfp8G32,
     /// 8-bit FP8 E4M3FN + per-channel / per-tensor FP32 scales tiled layout (`FP8_E4M3`).
     Fp8E4M3,
     /// 4-bit non-linear GGUF `IQ4_XS` (`4.250 bpw`).
@@ -538,11 +542,11 @@ impl MoeWeightFormat {
     }
 }
 
-impl_quant_spec_delegates!(MoeWeightFormat, "quantized weight", "W4A16G128, W4A16G32Asym, W3A16G64, Q8_0, Mxfp4G32, Nvfp4G16, Fp8E4M3, Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K, Q2_0, Iq2Xxs, Iq2Xs, or Iq2S", {
+impl_quant_spec_delegates!(MoeWeightFormat, "quantized weight", "W4A16G128, W4A16G32Asym, W3A16G64, Q8_0, Mxfp4G32, Nvfp4G16, Mxfp8G32, Fp8E4M3, Iq4Xs, Q3K, Iq3Xxs, Iq3S, Q2K, Q2_0, Iq2Xxs, Iq2Xs, or Iq2S", {
     W4A16G128 => (W4A16G128, W4A16_G128), W4A16G32Asym => (W4A16G32Asym, W4A16_G32_ASYM),
     W3A16G64 => (W3A16G64, W3A16_G64), Q8G128 => (Q8_0, Q8_G128),
     Mxfp4G32 => (Mxfp4G32, MXFP4_G32), Nvfp4G16 => (Nvfp4G16, NVFP4_G16),
-    Fp8E4M3 => (Fp8E4M3, FP8_E4M3),
+    Mxfp8G32 => (Mxfp8G32, MXFP8_G32), Fp8E4M3 => (Fp8E4M3, FP8_E4M3),
     Iq4Xs => (Iq4Xs, IQ4_XS), Q3K => (Q3K, Q3_K), Iq3Xxs => (Iq3Xxs, IQ3_XXS), Iq3S => (Iq3S, IQ3_S),
     Q2K => (Q2K, Q2_K), Q2_0 => (Q2_0, Q2_0),
     Iq2Xxs => (Iq2Xxs, IQ2_XXS), Iq2Xs => (Iq2Xs, IQ2_XS), Iq2S => (Iq2S, IQ2_S),

@@ -612,6 +612,7 @@ pub(crate) fn compiled_ws_spec_with_flags(
                 || (moe > 0 && ar == 0 && !super::cfg_uses_bias_router(cfg)),
         ),
     );
+    let need_hybrid_scratch = usize::from(need_hybrid > 0 || (ar > 0 && moe > 0));
     let has_gate = usize::from(fl & (WS_GQA256_GATE | WS_GQA128_GATE) != 0);
     let gqa128_pad = has(WS_GQA128_GATE) * max_m * 4 * q_dim * 2;
     pod!(CompiledWsSpec;
@@ -626,9 +627,9 @@ pub(crate) fn compiled_ws_spec_with_flags(
         d_mamba_y_f32 = max_m * m2_inner * 4, d_mamba_out = max_m * m2_inner * 2,
         d_router_ids = pairs * 4,
         d_router_wts = pairs * 4, d_router_keff = need_hybrid * max_m * 4,
-        d_hot_slots = need_hybrid * tk.max(16) * 4, d_hot_wts = need_hybrid * tk.max(16) * 4,
-        d_hot_cnt = need_hybrid * 16, d_moe_mid = (pairs * moe_i).max(max_m * inter) * 2,
-        d_pair_out = pairs * h * 2, d_y_cpu = need_hybrid * mh2,
+        d_hot_slots = need_hybrid_scratch * tk.max(16) * 4, d_hot_wts = need_hybrid_scratch * tk.max(16) * 4,
+        d_hot_cnt = need_hybrid_scratch * 16, d_moe_mid = (pairs * moe_i).max(max_m * inter) * 2,
+        d_pair_out = pairs * h * 2, d_y_cpu = need_hybrid_scratch * mh2,
         d_moe_meta = moe * moe_meta_bytes(compiled_max_groups(cfg, max_m), max_m),
         d_mla_q_a = mla * max_m * q_l * 2, d_mla_q_a_norm = mla * max_m * q_l * 2,
         d_mla_q_b = mla * max_m * nh * d_qk * 2, d_mla_kv_a = mla * max_m * (kv_l + MLA_ROPE_DIM) * 2,

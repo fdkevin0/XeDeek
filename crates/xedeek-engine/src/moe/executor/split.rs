@@ -6,7 +6,7 @@ use xedeek_gpu::{DeviceArena, ImmediateList, ROUTE_SPIN_BUDGET_US};
 
 use crate::causal_target::DevSlice;
 use crate::moe::cold::ColdEvalWork;
-use crate::moe::kernels::{dispatch_m1_moe_pair, GroupedMoeIo, HotExpertBiases};
+use crate::moe::kernels::{dispatch_m1_moe_pair, GroupedMoeIo, HotExpertBiases, PackedMoeIo};
 use crate::moe::loader::{
     route_slices, LayerColdBank, MoeExecMode, MoeGpuCtx, SplitMoeScratch, SplitRoutedStep,
     SwapExecMode,
@@ -18,7 +18,7 @@ use crate::moe::plan::{
     MoeStepConfig, MoeStepPlan, WavePlanConfig,
 };
 use crate::moe::waves::{
-    read_prefill_gpu_min_toks_env, run_split_cold_waves, split_prefill_uses_waves,
+    read_prefill_gpu_min_toks_env, run_chunk_cold_waves, split_prefill_uses_waves,
 };
 use crate::EngineError;
 
@@ -289,14 +289,22 @@ impl MoeExecutor {
                 .d_prefill_moe_meta
                 .as_mut()
                 .ok_or_else(|| EngineError::Runtime("missing prefill_meta".into()))?;
-            let out = run_split_cold_waves(
+            let io = PackedMoeIo {
+                norm: sc.d_x,
+                moe_mid: sc.d_moe_mid,
+                moe_pair_out: sc.d_moe_pair_out,
+                moe_out: sc.d_out,
+                y_cpu: sc.d_y_cpu,
+                ..PackedMoeIo::default()
+            };
+            let out = run_chunk_cold_waves(
                 gpu,
                 sw,
                 &self.cpu_engine,
                 owned,
                 &plan.pcie_waves,
                 &plan.cold_cpu,
-                (sc, d_meta, &self.h_x_norm, &mut self.h_y_cpu),
+                (io, d_meta, &self.h_x_norm, &mut self.h_y_cpu),
                 (
                     self.cfg.num_experts,
                     tk,

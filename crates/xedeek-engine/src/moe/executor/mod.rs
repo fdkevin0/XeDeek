@@ -69,7 +69,7 @@ pub(crate) struct MoeExecutor {
     h_meta_stage: PinnedHostBuffer,
     h_promo_stage: PinnedHostBuffer,
     h_slot_table: Vec<i16>,
-    _ev_pool: EventPool,
+    ev_pool: EventPool,
     ev_route: Event,
     ev_hot_moe: Event,
     ev_promo: Event,
@@ -139,10 +139,6 @@ impl MoeExecutor {
         Ok((sw, d_pref))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "shared MoeExecutor initializer for Separate and Packed modes"
-    )]
     fn init(
         (ctx, list): (&L0Context, &mut ImmediateList),
         (cfg, layer_hot_caps, residency): (MoeExecConfig, Vec<u32>, ExpertResidencyTracker),
@@ -161,14 +157,7 @@ impl MoeExecutor {
             && cfg.hot_cap < cfg.num_experts
             && cfg.top_k <= MAX_ROUTED_EXPERTS_CAP
             && exp_b > 0;
-        let ev_pool = EventPool::new(
-            ctx,
-            if packed.is_some() || need_split_waves {
-                10
-            } else {
-                4
-            },
-        )?;
+        let ev_pool = EventPool::new(ctx, 10)?;
         let (msz, rb) = (SIZEOF_PREFILL_MOE_META, cfg.max_chunk_m * cfg.top_k * 4);
         let (mut d_batch_meta, mut d_pref_meta, mut extra_vram) = (None, None, 0u64);
         let (mut h_keff, mut pk, mut split_wave, mut hot_order_path) = (None, None, None, None);
@@ -251,7 +240,7 @@ impl MoeExecutor {
             ev_route: ev_pool.create_event()?,
             ev_hot_moe: ev_pool.create_event()?,
             ev_promo: ev_pool.create_event()?,
-            _ev_pool: ev_pool,
+            ev_pool,
             verify_routes,
             hot_order_path,
             last_hot_order_save_routed,
@@ -348,10 +337,63 @@ impl MoeExecutor {
         self
     }
 
-    /// Attaches per-layer hot VRAM slot capacities (e.g. non-uniform MoNE retained counts).
+    /// Attaches per-layer hot VRAM slot capacities (e.g. non-uniform MoNE retained counts or
+    /// mixed-precision `AttnRes` layers).
     pub(crate) fn with_layer_hot_caps(mut self, caps: Vec<u32>) -> Self {
         self.layer_hot_caps = caps;
         self
+    }
+
+    /// Ensures `h_promo_stage` covers the per-plane max `expert_lens` across mixed-precision
+    /// layers and optionally attaches 2-bank PCIe cold-wave staging for `Standard` prefill chunks.
+    pub(crate) fn enable_standard_pcie_waves(
+        &mut self,
+        ctx: &L0Context,
+        wave_cap: usize,
+    ) -> Result<(), EngineError> {
+        let need_promo = (self.expert_lens.total_bytes() + 12 + self.cfg.num_experts * 2).max(256);
+        if self.h_promo_stage.len() < need_promo {
+            self.h_promo_stage = PinnedHostBuffer::alloc_aligned(ctx, need_promo)?;
+        }
+        if self.split_wave.is_some()
+            || self.cfg.max_chunk_m < SPLIT_WAVE_MIN_M
+            || self.all_layers_resident()
+            || wave_cap < 2
+        {
+            return Ok(());
+        }
+        let hybrid_nvfp4 = (0..self.cfg.num_moe_layers)
+            .filter(|&l| self.layer_hot_cap(l) < self.cfg.num_experts)
+            .fold((false, false), |(g, d), l| {
+                let (gq, dq) = self.layer_quants(l);
+                (
+                    g || gq == ExpertQuant::Nvfp4G16,
+                    d || dq == ExpertQuant::Nvfp4G16,
+                )
+            });
+        let q_pair = (
+            if hybrid_nvfp4.0 {
+                ExpertQuant::Nvfp4G16
+            } else {
+                ExpertQuant::Mxfp8G32
+            },
+            if hybrid_nvfp4.1 {
+                ExpertQuant::Nvfp4G16
+            } else {
+                ExpertQuant::Mxfp8G32
+            },
+        );
+        let sw = SplitWaveStaging::alloc(
+            ctx,
+            &self.ev_pool,
+            self.expert_lens,
+            (q_pair.0, q_pair.1, self.cfg.nvfp4_gu_gs_bytes()),
+            wave_cap,
+            self.cfg.max_chunk_m,
+        )?;
+        self.vram_bytes += sw.vram_bytes();
+        self.split_wave = Some(sw);
+        Ok(())
     }
 
     #[inline]
@@ -370,14 +412,14 @@ impl MoeExecutor {
         self.expert_lens
     }
     #[inline]
-    fn layer_lens(&self, layer: usize) -> ExpertByteLens {
+    pub(crate) fn layer_lens(&self, layer: usize) -> ExpertByteLens {
         self.layer_lens
             .get(layer)
             .copied()
             .unwrap_or(self.expert_lens)
     }
     #[inline]
-    fn layer_cold_spec(&self, layer: usize) -> ColdMoeSpec {
+    pub(super) fn layer_cold_spec(&self, layer: usize) -> ColdMoeSpec {
         let (gu_quant, dn_quant) = self.layer_quants(layer);
         ColdMoeSpec {
             gu_quant,

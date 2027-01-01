@@ -285,7 +285,6 @@ impl CompiledEngine {
         } else {
             None
         };
-        let mut ar_mxfp8 = self.attn_res.as_mut().and_then(|ar| ar.mxfp8_moe.take());
         let (addrs, ops) = (self.static_addrs(), self.program.ops_for_m(batch.m()));
         let res = {
             let mut dctx = dispatch_ctx!(
@@ -308,14 +307,10 @@ impl CompiledEngine {
                 &mut self.moe.total_layer_tokens,
                 probe_cap,
                 wide_tkv.as_deref_mut(),
-                ar_mxfp8.as_mut(),
             );
             ops.iter()
                 .try_for_each(|&op| dispatch_fused_op(op, &mut dctx, &mut backend))
         };
-        if let (Some(ar), Some(mxfp8)) = (self.attn_res.as_mut(), ar_mxfp8) {
-            ar.mxfp8_moe = Some(mxfp8);
-        }
         if let Some(tkv) = wide_tkv {
             self.kv_store = CompiledKvStore::Tiered(tkv);
         }
@@ -712,17 +707,24 @@ impl CompiledEngine {
             self.cache.last_slot_argmax[slot] = None;
             return Ok((0, None));
         }
+        if pass == MoePass::Prefill
+            && self.attn_res.is_some()
+            && self
+                .moe
+                .exec
+                .as_ref()
+                .is_some_and(|mx| !mx.all_layers_resident())
+        {
+            self.apply_prompt_hot_fill(false, pos_start + m)?;
+        }
         let out = if self.attn_res.is_some() {
             let out = self.read_attnres_output(want_logits)?;
             if let Some(ar) = self.attn_res.as_mut() {
+                let l1 = &mut ar.l1_slots[slot].0;
                 if m == 1 {
-                    ar.l1_slots[slot]
-                        .0
-                        .record_decode(pos_start, tokens[0], out.0);
+                    l1.record_decode(pos_start, tokens[0], out.0);
                 } else {
-                    ar.l1_slots[slot]
-                        .0
-                        .record_prefill(pos_start, tokens, Some(out.0));
+                    l1.record_prefill(pos_start, tokens, Some(out.0));
                 }
             }
             out

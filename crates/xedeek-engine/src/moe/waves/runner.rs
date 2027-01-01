@@ -9,7 +9,7 @@ use crate::moe::cold::{ColdMoeSpec, HostLayerColdExperts, MoneLayerCold, Prepare
 use crate::moe::kernels::{
     dispatch_grouped_moe_pair, GroupedMoeDispatch, GroupedMoeIo, HotExpertAddrs, PackedMoeIo,
 };
-use crate::moe::loader::{MoeGpuCtx, OwnedLayerExperts, SplitMoeScratch};
+use crate::moe::loader::{MoeGpuCtx, OwnedLayerExperts};
 use crate::moe::meta::GroupedHotMeta;
 use crate::moe::packs::{
     MoeMetaMut, LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, PREFILL_META_GROUP_STRIDE,
@@ -503,39 +503,32 @@ pub(crate) fn run_cold_waves(
     Ok((true, has_cpu))
 }
 
-type SplitWaveBufs<'a> = (
-    &'a SplitMoeScratch,
+type ChunkWaveBufs<'a> = (
+    PackedMoeIo,
     &'a mut DeviceBuffer,
     &'a PinnedHostBuffer,
     &'a mut PinnedHostBuffer,
 );
 
-/// Executes pre-planned SplitPhase (`NemoChonk`) cold waves + CPU sparse tail.
+/// Executes pre-planned 2-bank PCIe cold waves + CPU sparse tail for `SplitPhase` and `Standard`
+/// prefill chunks, returning the slice holding the combined output (`io.moe_out` or `io.y_cpu`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches pre-planned SplitPhase cold waves over disjoint MoeExecutor fields"
+    reason = "dispatches pre-planned chunk cold waves over disjoint MoeExecutor fields"
 )]
-pub(in crate::moe) fn run_split_cold_waves(
+pub(in crate::moe) fn run_chunk_cold_waves(
     gpu: &mut MoeGpuCtx<'_>,
     sw: &mut SplitWaveStaging,
     cpu_engine: &CpuMoeEngine,
     owned: Option<&OwnedLayerExperts>,
     schedule: &PcieWaveSchedule,
     cpu_tail: &[ColdCpuWorkItem],
-    (scratch, d_meta, h_x_norm, h_y_cpu): SplitWaveBufs<'_>,
+    (io, d_meta, h_x_norm, h_y_cpu): ChunkWaveBufs<'_>,
     (num_experts, top_k, m, lens, spec): (usize, usize, usize, ExpertByteLens, ColdMoeSpec),
-    has_hot: bool,
+    prior_init: bool,
 ) -> Result<DevSlice, EngineError> {
     let mcfg = sw.wave_meta_cfg();
     let (pk, dsts) = sw.staging_and_dsts();
-    let io = PackedMoeIo {
-        norm: scratch.d_x,
-        moe_mid: scratch.d_moe_mid,
-        moe_pair_out: scratch.d_moe_pair_out,
-        moe_out: scratch.d_out,
-        y_cpu: scratch.d_y_cpu,
-        ..PackedMoeIo::default()
-    };
     let mut env = ColdWaveEnv {
         gpu,
         pk,
@@ -548,7 +541,7 @@ pub(in crate::moe) fn run_split_cold_waves(
     };
     let mode = ColdWaveMode::Chunk {
         m,
-        prior_init: has_hot,
+        prior_init,
         mcfg,
         d_meta,
         h_x_norm,
@@ -556,27 +549,28 @@ pub(in crate::moe) fn run_split_cold_waves(
     };
     let (gpu_cold, has_cpu) =
         run_cold_waves(&mut env, cpu_engine, owned, schedule, cpu_tail, mode)?;
-    let gpu_wrote = has_hot || gpu_cold;
+    let gpu_wrote = prior_init || gpu_cold;
     if has_cpu {
-        gpu.h2d(scratch.d_y_cpu, h_y_cpu, 0, m * spec.hidden * 2)?;
+        let dst = if gpu_wrote { io.y_cpu } else { io.moe_out };
+        gpu.h2d(dst, h_y_cpu, 0, m * spec.hidden * 2)?;
         if gpu_wrote {
             let (list, n) = (gpu.runtime.compute()?, m * spec.hidden);
             let mut scope = gpu.ws_arena.disjoint_scope();
             MiscKernels::new(gpu.catalog).residual_add_f16_inplace(
                 list,
-                scratch.d_out.borrow_mut::<u16>(&mut scope, n)?,
-                scratch.d_y_cpu.borrow_ref::<u16>(&mut scope, n)?,
+                io.moe_out.borrow_mut::<u16>(&mut scope, n)?,
+                io.y_cpu.borrow_ref::<u16>(&mut scope, n)?,
                 m as i32,
                 spec.hidden as i32,
                 None,
                 &[],
             )?;
-            return Ok(scratch.d_out);
+            return Ok(io.moe_out);
         }
-        return Ok(scratch.d_y_cpu);
+        return Ok(io.moe_out);
     }
     if !gpu_wrote {
-        gpu.zero(scratch.d_out, m * spec.hidden * 2)?;
+        gpu.zero(io.moe_out, m * spec.hidden * 2)?;
     }
-    Ok(scratch.d_out)
+    Ok(io.moe_out)
 }

@@ -30,7 +30,6 @@ use crate::moe::{
 use crate::telemetry::op_profiler::{OP_TAG_ATTN_GQA, OP_TAG_NORM_RESIDUAL};
 use crate::EngineError;
 
-use super::attnres_mxfp8::AttnResMxfp8State;
 use super::{
     args, ws_slot, CompiledDispatchCtx, CompiledLmMode, CompiledMoeAct, FusedOp, MoeLayerWeights,
     NemoChonkBlockProbe, TieredKvDevice, WsSlot,
@@ -93,7 +92,6 @@ pub(crate) enum CompiledBackend<'a, S: ComputeSink + ?Sized = ImmediateList> {
         &'a mut u64,
         Option<WideProbeCapture<'a>>,
         Option<&'a mut TieredKvDevice>,
-        Option<&'a mut AttnResMxfp8State>,
     ),
     Sink(&'a mut S, Option<MockMoeHook<'a, S>>),
 }
@@ -361,8 +359,9 @@ fn dispatch_moe_sconv_backend<S: ComputeSink + ?Sized>(
     v: u16,
 ) -> Result<(), EngineError> {
     match backend {
-        CompiledBackend::Live(rt, _, _, _, _, _, Some(mxfp8)) if mxfp8.has_layer(l as usize) => {
-            attnres::dispatch_moe_sconv_block_mxfp8(ctx, rt.compute()?, mxfp8, l, v)
+        CompiledBackend::Live(rt, Some(mx), _, total_lt, ..) => {
+            **total_lt += ctx.batch.m() as u64;
+            attnres::dispatch_moe_sconv_block_live(ctx, rt, mx, l, v)
         }
         CompiledBackend::Live(rt, ..) => {
             attnres::dispatch_moe_sconv_block(ctx, rt.compute()?, l, v)
@@ -446,7 +445,7 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
         }
         FusedOp::DsaAttention(l, di, s, d) => {
             return match backend {
-                CompiledBackend::Live(rt, _, _, _, _, Some(tkv), _) => {
+                CompiledBackend::Live(rt, _, _, _, _, Some(tkv)) => {
                     dsa::dispatch_dsa_attention_live(ctx, rt, tkv, (l, di, s, d))
                 }
                 CompiledBackend::Live(rt, ..) => {

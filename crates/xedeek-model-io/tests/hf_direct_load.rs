@@ -731,15 +731,25 @@ fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
     let l20 = "model.llm.layers.20.mlp.experts";
     let l21 = "model.llm.layers.21.mlp.experts";
     let l22 = "model.llm.layers.22.mlp.experts";
+    let w13_raw = vec![0x38u8; 2 * 256 * 128];
+    // Mark odd (up) rows with 125 (0.25) and even (gate) rows with 124 (0.125) to verify tile-interleaved packing.
+    let w13_sc: Vec<u8> = (0..(2 * 256 * 4))
+        .map(|i| 124u8 + (((i / 4) & 1) as u8))
+        .collect();
     let dir = write_hf_dir(
         None,
         &[
-            fp8_1(format!("{l20}.w13_weight"), &[2, 256, 128]),
+            st(
+                format!("{l20}.w13_weight"),
+                "F8_E4M3",
+                &[2, 256, 128],
+                w13_raw,
+            ),
             st(
                 format!("{l20}.w13_weight_scale"),
                 "U8",
                 &[2, 256, 4],
-                vec![124u8; 2 * 256 * 4],
+                w13_sc,
             ),
             fp8_1(format!("{l20}.w2_weight"), &[2, 128, 128]),
             st(
@@ -757,12 +767,13 @@ fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
     let (sh13, vals13) = load_quantized_f32(&loader, &format!("{l20}.w13_weight")).unwrap();
     assert_eq!(sh13, vec![2, 256, 128]);
     assert!((vals13[0] - 0.125).abs() < 1e-6);
+    assert!((vals13[128] - 0.25).abs() < 1e-6);
 
     assert!(loader_has_fused_mxfp8_experts(&loader, l20));
     assert!(!loader_has_fused_mxfp8_experts(&loader, l21));
     assert!(!loader_has_fused_mxfp8_experts(&loader, l22));
 
-    // Native lossless MXFP8_G32 fused MoE experts must load without W4 downgrade.
+    // Native lossless MXFP8_G32 fused MoE experts must load in tile-interleaved [gate_tile, up_tile] order.
     let (gu_bank, dn_bank) =
         load_fused_w13_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).unwrap();
     assert_eq!(
@@ -776,7 +787,9 @@ fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
         dequantize_unpack_mxfp8_g32(&gq[..gq.len() / 2], &gs[..gs.len() / 2], 256, 128).unwrap();
     let d0 =
         dequantize_unpack_mxfp8_g32(&dq[..dq.len() / 2], &ds[..ds.len() / 2], 128, 128).unwrap();
-    assert!((g0[0] - 0.125).abs() < 1e-6 && (g0[256 * 128 - 1] - 0.125).abs() < 1e-6);
+    // Tile 0 (rows 0..16) is gate (0.125), Tile 1 (rows 16..32) is up (0.25).
+    assert!((g0[0] - 0.125).abs() < 1e-6 && (g0[16 * 128] - 0.25).abs() < 1e-6);
+    assert!((g0[256 * 128 - 1] - 0.25).abs() < 1e-6);
     assert!((d0[0] - 0.0625).abs() < 1e-6 && (d0[128 * 128 - 1] - 0.0625).abs() < 1e-6);
 
     // Missing scale and unquantized BF16 fused weights must still be rejected cleanly.

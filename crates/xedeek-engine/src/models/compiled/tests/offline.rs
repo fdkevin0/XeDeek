@@ -990,10 +990,10 @@ impl AttnResHarness {
         let mut layers = Vec::with_capacity(sb.windows.len());
         let mut ar_layers = Vec::with_capacity(sb.windows.len());
         for (l, &win) in sb.windows.iter().enumerate() {
-            let eq = if l % 2 == 0 {
-                ExpertQuant::Nvfp4G16
-            } else {
-                ExpertQuant::W4A16G128
+            let eq = match l {
+                0 | 2 => ExpertQuant::Nvfp4G16,
+                1 => ExpertQuant::W4A16G128,
+                _ => ExpertQuant::Mxfp8G32,
             };
             let lw = CompiledLayerWeights::gqa_moe(
                 w.lin(WeightQuant::W4A16G128, 6560, h),
@@ -1163,7 +1163,7 @@ fn compiled_attnres_strict_decode_prefill_batch_l1_nvme_profiler_k8v4() {
                 write_logits_f32: false,
             },
         ),
-        "inkling_depth_norm inkling_controller_v2 inkling_qrgs_kv_w4a16 inkling_attn_prep_store_q8 inkling_attn_decode_q8 inkling_o_proj_sconv_res inkling_moe_router_topk moe_nvfp4_gate_up_swiglu moe_nvfp4_down_sconv_res inkling_moe_gate_up_swiglu inkling_moe_down_sconv_res inkling_f16_softcap_argmax",
+        "inkling_depth_norm inkling_controller_v2 inkling_qrgs_kv_w4a16 inkling_attn_prep_store_q8 inkling_attn_decode_q8 inkling_o_proj_sconv_res inkling_moe_router_topk moe_nvfp4_gate_up_swiglu moe_nvfp4_down_sconv_res inkling_moe_gate_up_swiglu inkling_moe_down_sconv_res moe_mxfp8_gate_up_swiglu moe_mxfp8_down_accum inkling_sconv_res_batched inkling_f16_softcap_argmax",
         "inkling_attn_verify_q8"
     );
     check_run!(
@@ -1178,7 +1178,7 @@ fn compiled_attnres_strict_decode_prefill_batch_l1_nvme_profiler_k8v4() {
                 write_logits_f32: true,
             },
         ),
-        "inkling_attn_verify_q8 moe_build_batch_hot_meta_dev moe_nvfp4_gate_up_swiglu_grouped inkling_sconv_res_batched inkling_f16_softcap_argmax",
+        "inkling_attn_verify_q8 moe_build_batch_hot_meta_dev moe_nvfp4_gate_up_swiglu_grouped moe_mxfp8_gate_up_swiglu_grouped_verify moe_mxfp8_down_grouped_verify_stage1 inkling_sconv_res_batched inkling_f16_softcap_argmax",
         "inkling_attn_decode_q8"
     );
     check_run!(
@@ -1191,7 +1191,7 @@ fn compiled_attnres_strict_decode_prefill_batch_l1_nvme_profiler_k8v4() {
             },
             CompiledLmMode::Skip,
         ),
-        "inkling_attn_verify_q8 moe_build_prefill_hot_meta_dev",
+        "inkling_attn_verify_q8 moe_build_prefill_hot_meta_dev moe_mxfp8_gate_up_swiglu_grouped moe_mxfp8_down_grouped_xmx_stage1",
         "inkling_f16_softcap_argmax"
     );
 

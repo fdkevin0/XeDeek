@@ -20,13 +20,18 @@ use crate::lm_head::LmHeadDevice;
 use crate::model_loader::{load_embed_and_lm_head, plan_moe_vram_budget};
 use crate::moe::{
     alloc_hot_experts, load_routed_experts_pass, upload_expert_planes, ExpertSeedPolicy,
-    LayerColdBank, MoeActivation, RoutedExpertPassSpec, SIZEOF_PREFILL_MOE_META,
+    LayerColdBank, MoeActivation, MoeExecConfig, MoeExecMode, MoeExecutor, RoutedExpertPassSpec,
+    DEV_HOT_META_SIZE_BYTES, SIZEOF_PREFILL_MOE_META,
 };
+use crate::policy::hot_order::try_load_persisted_hot_order;
+use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::prefix_cache::state_l1::{StateArenaFingerprint, StateArenaL1Cache};
 use crate::EngineError;
 
-use super::super::attnres::{load_attnres_embed_host, load_attnres_weights};
-use super::super::attnres_mxfp8::AttnResMxfp8State;
+use super::super::attnres::{
+    load_attnres_embed_host, load_attnres_weights, measure_attnres_fixed_weights,
+    probe_attnres_layer_quants,
+};
 use super::super::{
     args, compiled_ws_spec_full, AttnResRuntime, ChannelMixerWeights, CompiledAttnWindow,
     CompiledLayerWeights, CompiledWsSlices, DenseMlpWeights, GqaLayerWeights, MlaAttnWeights,
@@ -606,45 +611,56 @@ pub(super) fn load_mla_parts(
     ))
 }
 
-fn init_attnres_mxfp8(
-    lc: &LoadCtx<'_>,
-    layers: Vec<Option<super::super::attnres_mxfp8::AttnResMxfp8Layer>>,
-    weight_bytes: usize,
-    state_arena_bytes: usize,
-    max_qrgs: usize,
-) -> Result<(Option<AttnResMxfp8State>, u64), EngineError> {
-    if !layers.iter().any(Option::is_some) {
-        return Ok((None, 0));
+const ATTNRES_MXFP8_SAFETY_BYTES: u64 = 256 * 1024 * 1024;
+const ATTNRES_MXFP8_WAVE_CAP: usize = 16;
+
+/// Plans per-layer hot VRAM slot capacity and 2-bank PCIe wave capacity for `AttnRes` `MXFP8_G32` layers.
+pub(crate) fn plan_attnres_mxfp8_hot_cap(
+    vram_cap: u64,
+    fixed_vram: u64,
+    n_mxfp8_layers: usize,
+    num_experts: usize,
+    mxfp8_expert_bytes: usize,
+    wave_expert_bytes: usize,
+    explicit_hot_cap: Option<usize>,
+) -> (usize, usize) {
+    if n_mxfp8_layers == 0 || num_experts == 0 || mxfp8_expert_bytes == 0 {
+        return (num_experts, 0);
     }
-    let mut ws_p = ArenaPlanner::default_arena();
-    let _ = ws_p.reserve_layout::<CompiledWsSlices>(compiled_ws_spec_full(
-        lc.cfg, 0, lc.chunk_m, max_qrgs, true,
-    ))?;
-    let fixed = (weight_bytes + state_arena_bytes + ws_p.total_reserved_bytes()) as u64;
-    let vram_cap = crate::policy::device_vram_cap(
-        lc.ctx.device_info().total_vram_bytes,
-        lc.opts.vram_headroom_bytes,
-        lc.opts.vram_cap_bytes,
-        lc.opts.vram_extra_reserve_bytes,
-    );
-    let state = AttnResMxfp8State::new(
-        lc.ctx,
-        layers,
-        lc.cfg.hidden_size as usize,
-        lc.cfg.moe.moe_intermediate_size as usize,
-        lc.cfg.moe.num_experts_per_tok as usize,
-        lc.chunk_m,
-        vram_cap,
-        fixed,
-    )?;
-    tracing::info!(
-        mxfp8_cache_slots = state.cache_slot_cap(),
-        mxfp8_vram_mib = format_args!("{:.1}", state.vram_bytes() as f64 / 1_048_576.0),
-        "AttnRes native MXFP8_G32 MoE staging initialized"
-    );
-    Ok((Some(state), vram_cap))
+    let per_slot_all = (n_mxfp8_layers as u64).saturating_mul(mxfp8_expert_bytes as u64);
+    let wave_cap = |hot_cap: usize| -> usize {
+        if hot_cap >= num_experts {
+            0
+        } else {
+            num_experts
+                .saturating_sub(hot_cap)
+                .next_multiple_of(2)
+                .clamp(2, ATTNRES_MXFP8_WAVE_CAP)
+        }
+    };
+    if let Some(req) = explicit_hot_cap {
+        let cap = req.min(num_experts);
+        return (cap, wave_cap(cap));
+    }
+    let avail = vram_cap
+        .saturating_sub(fixed_vram)
+        .saturating_sub(ATTNRES_MXFP8_SAFETY_BYTES);
+    if avail >= per_slot_all.saturating_mul(num_experts as u64) {
+        return (num_experts, 0);
+    }
+    let wc = ATTNRES_MXFP8_WAVE_CAP
+        .min(num_experts.next_multiple_of(2))
+        .max(2);
+    let wave_vram = (wc as u64).saturating_mul(wave_expert_bytes as u64);
+    let cap = (avail.saturating_sub(wave_vram) / per_slot_all.max(1)) as usize;
+    let hot_cap = cap.min(num_experts);
+    (hot_cap, wave_cap(hot_cap))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "two-pass AttnRes mixed-precision weight, residency, and unified MoeExecutor assembly"
+)]
 pub(super) fn load_attnres_parts(
     lc: &LoadCtx<'_>,
     list: &mut ImmediateList,
@@ -663,24 +679,114 @@ pub(super) fn load_attnres_parts(
         ));
     }
     let (ek, h_embed_tokens) = load_attnres_embed_host(lc.ctx, ld, llm)?;
+    let (nl, ne, h, inter) = (
+        lc.cfg.num_hidden_layers as usize,
+        lc.cfg.moe.num_experts as usize,
+        lc.cfg.hidden_size as usize,
+        lc.cfg.moe.moe_intermediate_size as usize,
+    );
+    let layer_quants = probe_attnres_layer_quants(ld, llm, nl);
+    let n_mxfp8 = layer_quants
+        .iter()
+        .filter(|&&(q, _)| q == ExpertQuant::Mxfp8G32)
+        .count();
+    let has_nvfp4 = layer_quants
+        .iter()
+        .any(|&(q, _)| q == ExpertQuant::Nvfp4G16);
+    let has_mxfp8 = n_mxfp8 > 0;
+    let (mxfp8_hot_cap, wave_cap, vram_cap) = if has_mxfp8 {
+        let (fixed_w, probe_qrgs) = measure_attnres_fixed_weights(
+            lc.src,
+            ld,
+            lc.cfg,
+            (llm, lc.layer_prefix, &ek),
+            &lc.sb.windows,
+            &layer_quants,
+        )?;
+        let mut ws_p = ArenaPlanner::default_arena();
+        let _ = ws_p.reserve_layout::<CompiledWsSlices>(compiled_ws_spec_full(
+            lc.cfg,
+            0,
+            lc.chunk_m,
+            probe_qrgs.max(6560),
+            true,
+        ))?;
+        let moe_meta_b = SIZEOF_PREFILL_MOE_META + DEV_HOT_META_SIZE_BYTES + (nl * ne * 2).max(64);
+        let fixed = (fixed_w + state_arena_bytes + ws_p.total_reserved_bytes() + moe_meta_b) as u64;
+        let vram_cap = crate::policy::device_vram_cap(
+            lc.ctx.device_info().total_vram_bytes,
+            lc.opts.vram_headroom_bytes,
+            lc.opts.vram_cap_bytes,
+            lc.opts.vram_extra_reserve_bytes,
+        );
+        let mxfp8_lens =
+            ExpertByteLens::compute(ExpertQuant::Mxfp8G32, ExpertQuant::Mxfp8G32, h, inter);
+        let max_lens = layer_quants.iter().fold(mxfp8_lens, |mut m, &(gq, dq)| {
+            let l = ExpertByteLens::compute(gq, dq, h, inter);
+            (m.gu_qw, m.gu_sc, m.dn_qw, m.dn_sc) = (
+                m.gu_qw.max(l.gu_qw),
+                m.gu_sc.max(l.gu_sc),
+                m.dn_qw.max(l.dn_qw),
+                m.dn_sc.max(l.dn_sc),
+            );
+            m
+        });
+        let (hc, wc) = plan_attnres_mxfp8_hot_cap(
+            vram_cap,
+            fixed,
+            n_mxfp8,
+            ne,
+            mxfp8_lens.total_bytes(),
+            max_lens.total_bytes(),
+            lc.opts.hot_experts_per_layer,
+        );
+        (hc, wc, vram_cap)
+    } else {
+        (ne, 0, 0)
+    };
+    let hot_caps: Vec<usize> = layer_quants
+        .iter()
+        .map(|&(q, _)| {
+            if q == ExpertQuant::Mxfp8G32 {
+                mxfp8_hot_cap
+            } else {
+                ne
+            }
+        })
+        .collect();
+    let any_hybrid = hot_caps.iter().any(|&c| c < ne);
+    let layer_hot_caps_u32: Vec<u32> = hot_caps.iter().map(|&c| c as u32).collect();
+    let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
+        num_layers: nl.max(1) as u32,
+        num_experts: ne as u32,
+        hot_capacity: mxfp8_hot_cap as u32,
+        per_layer_hot_capacity: if any_hybrid {
+            layer_hot_caps_u32.clone()
+        } else {
+            Vec::new()
+        },
+        ..ExpertResidencyConfig::default()
+    })?;
+    let persisted = lc
+        .hot_path
+        .and_then(|p| try_load_persisted_hot_order(p, nl, ne));
+    if let Some(c) = persisted.as_ref().and_then(|p| p.counts_by_eid.as_ref()) {
+        residency.seed_lifetime_counts(c, u64::MAX);
+    }
     let loaded = load_attnres_weights(
         lc.ctx,
         list,
         lc.src,
         ld,
         lc.cfg,
-        (llm, lc.layer_prefix, ek),
+        (llm, lc.layer_prefix, &ek),
         &lc.sb.windows,
+        &layer_quants,
+        &hot_caps,
+        &mut residency,
+        persisted.as_ref(),
     )?;
     let max_qrgs = loaded.max_qrgs.max(6560);
-    let (mxfp8_moe, vram_cap) = init_attnres_mxfp8(
-        lc,
-        loaded.mxfp8_layers,
-        loaded.arena.total_allocated_bytes(),
-        state_arena_bytes,
-        max_qrgs,
-    )?;
-    let has_mxfp8 = mxfp8_moe.is_some();
     let dims = (
         lc.max_ctx,
         lc.sb.ring_planes.len(),
@@ -700,21 +806,51 @@ pub(super) fn load_attnres_parts(
         PinnedHostBuffer::alloc_aligned(lc.ctx, (lc.cfg.active_lm_head_vocab as usize) * 4)?;
     let ar = args!(AttnResRuntime; schedule: lc.plan.schedule, block_size: block_size, globals: loaded.globals, layers: loaded.ar_layers,
         ring_planes: lc.sb.ring_planes.clone(), visit_kv_slots: lc.sb.visit_kv_slots.clone(), h_embed_tokens: h_embed_tokens, h_logits_f32: h_logits_f32,
-        h_l1_stage: None, moe_top_p: moe_top_p, moe_min_k: moe_min_k, moe_k_eff_calls: 0, l1_slots: l1_slots, mxfp8_moe: mxfp8_moe);
-    let (nl, ne) = (
-        lc.cfg.num_hidden_layers as usize,
-        lc.cfg.moe.num_experts as usize,
-    );
-    let has_nvfp4 = loaded.layers.iter().any(|l| {
-        matches!(l.channel_mixer, ChannelMixerWeights::Moe(ref m) if m.quants.0 == ExpertQuant::Nvfp4G16)
-    });
+        h_l1_stage: None, moe_top_p: moe_top_p, moe_min_k: moe_min_k, moe_k_eff_calls: 0, l1_slots: l1_slots);
     let mq = if has_nvfp4 {
         ExpertQuant::Nvfp4G16
+    } else if has_mxfp8 {
+        ExpertQuant::Mxfp8G32
     } else {
         ExpertQuant::W4A16G128
     };
     let act = args!(MoeActivation::SwiGlu; gate_cap: lc.cfg.moe.swiglu_gate_cap, up_cap: lc.cfg.moe.swiglu_up_cap);
-    let mx = init_moe_exec(lc, list, (nl, ne, (mq, mq), act, 0, false), Vec::new())?;
+    let mcfg = MoeExecConfig {
+        activation: act,
+        num_moe_layers: nl.max(1),
+        mode: MoeExecMode::Standard {
+            use_dynamic_keff: false,
+            enable_verify_batch: true,
+        },
+        ..MoeExecConfig::from_model_cfg(
+            lc.cfg,
+            mxfp8_hot_cap,
+            (mq, mq),
+            lc.chunk_m,
+            any_hybrid && lc.opts.enable_eplb,
+        )
+    };
+    let mut mx = MoeExecutor::new(
+        lc.ctx,
+        list,
+        mcfg,
+        residency,
+        loaded.cold_layers,
+        lc.opts.cpu_threads,
+        loaded.h_slot_table,
+    )?
+    .with_layer_quants(layer_quants);
+    if any_hybrid {
+        mx = mx.with_layer_hot_caps(layer_hot_caps_u32);
+        mx.enable_standard_pcie_waves(lc.ctx, wave_cap)?;
+        tracing::info!(
+            mxfp8_layers = n_mxfp8,
+            mxfp8_hot_cap,
+            wave_cap,
+            moe_exec_vram_mib = format_args!("{:.1}", mx.runtime_meta().1 as f64 / 1_048_576.0),
+            "AttnRes native MXFP8_G32 MoE unified into MoeExecutor"
+        );
+    }
     let effective_wp = match (has_nvfp4, has_mxfp8) {
         (true, true) => "native (NVFP4_G16+MXFP8)",
         (false, true) => "native (MXFP8_G32)",
@@ -836,6 +972,9 @@ pub(super) fn probe_mla_units(
     let g32_e = layer_quants
         .iter()
         .any(|&(g, d)| g == ExpertQuant::W4A16G32Asym || d == ExpertQuant::W4A16G32Asym);
+    let mxfp8_e = layer_quants
+        .iter()
+        .any(|&(g, d)| g == ExpertQuant::Mxfp8G32 || d == ExpertQuant::Mxfp8G32);
     let lb_e = layer_quants
         .iter()
         .any(|&(g, d)| is_lowbit_expert_quant(g) || is_lowbit_expert_quant(d));
@@ -855,7 +994,7 @@ pub(super) fn probe_mla_units(
     u.extend(
         [
             (w4, KernelUnit::W4a16G32Asym),
-            (dq, KernelUnit::DenseQuant),
+            (dq || mxfp8_e, KernelUnit::DenseQuant),
             (lb, KernelUnit::LowBitDense),
             (g32_e, KernelUnit::MoeW4a16G32Asym),
             (lb_e, KernelUnit::MoeLowBit),
@@ -870,4 +1009,39 @@ pub(super) fn probe_mla_units(
         base_bytes: bb,
         units: u,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_attnres_mxfp8_hot_cap;
+
+    #[test]
+    fn plan_attnres_mxfp8_hot_cap_handles_resident_hybrid_zero_and_override() {
+        let gib = 1024u64 * 1024 * 1024;
+        let exp_b = 6 * 1024 * 1024; // 6 MiB per MXFP8 expert
+                                     // Fits all 4 * 128 = 512 experts (~3 GiB) inside budget -> full resident, 0 wave staging.
+        assert_eq!(
+            plan_attnres_mxfp8_hot_cap(16 * gib, 12 * gib, 4, 128, exp_b, exp_b, None),
+            (128, 0)
+        );
+        // Fits partial hot slots after 256 MiB safety + 16 * 6 MiB wave staging.
+        let (hot, wave) =
+            plan_attnres_mxfp8_hot_cap(15 * gib, 13 * gib, 4, 128, exp_b, exp_b, None);
+        assert!(hot > 0 && hot < 128);
+        assert_eq!(wave, 16);
+        // Insufficient VRAM for any hot slots -> 0 hot slots, 16-slot wave staging.
+        assert_eq!(
+            plan_attnres_mxfp8_hot_cap(13 * gib, 13 * gib, 4, 128, exp_b, exp_b, None),
+            (0, 16)
+        );
+        // Explicit override clamps to num_experts and disables waves when full.
+        assert_eq!(
+            plan_attnres_mxfp8_hot_cap(13 * gib, 13 * gib, 4, 128, exp_b, exp_b, Some(64)),
+            (64, 16)
+        );
+        assert_eq!(
+            plan_attnres_mxfp8_hot_cap(13 * gib, 13 * gib, 4, 128, exp_b, exp_b, Some(200)),
+            (128, 0)
+        );
+    }
 }

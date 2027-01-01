@@ -68,7 +68,8 @@ pub(super) enum ColdMoeBackend {
 const fn is_lowbit_cpu_fmt(f: MoeWeightFormat) -> bool {
     matches!(
         f,
-        MoeWeightFormat::Iq4Xs
+        MoeWeightFormat::Mxfp8G32
+            | MoeWeightFormat::Iq4Xs
             | MoeWeightFormat::Q3K
             | MoeWeightFormat::Iq3Xxs
             | MoeWeightFormat::Iq3S

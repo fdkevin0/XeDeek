@@ -8,6 +8,9 @@ use xedeek_core::quant::lowbit::{
     decode_iq3_xxs_tile_blk, decode_iq4_xs_tile_blk, decode_q2_0_tile_blk, decode_q2_k_tile_blk,
     decode_q3_k_tile_blk,
 };
+use xedeek_core::quant::mxfp4::ue8m0_lut;
+use xedeek_core::quant::mxfp8::Mxfp8G32Spec;
+use xedeek_core::quant::nvfp4::fp8_e4m3fn_lut;
 use xedeek_core::quant::w4a16_g32_asym::W4A16G32AsymSpec;
 use xedeek_sys::{InferenceActiveGuard, SpinPool, SyncMutPtr};
 
@@ -391,7 +394,120 @@ fn eval_lowbit_tile(
         MoeWeightFormat::Nvfp4G16 => {
             eval_fp4_tile_scalar::<Nvfp4TileKernel>(x_f32, offs, qw_t, sc_t, k, out);
         }
+        MoeWeightFormat::Mxfp8G32 => {
+            eval_mxfp8_tile(isa, x_f32, offs, qw_t, sc_t, k, out);
+        }
         other => unreachable!("unsupported low-bit CPU cold format {other:?}"),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[inline]
+unsafe fn dot_mxfp8_tile_avx512<const CNT: usize>(
+    xp: &[*const f32; CNT],
+    qw_tile: *const u32,
+    sc_tile: *const u8,
+    num_kg: usize,
+    out: &mut [[f32; 16]],
+) {
+    use core::arch::x86_64::{
+        __m512i, _mm512_and_si512, _mm512_cvtepu8_epi32, _mm512_fmadd_ps, _mm512_i32gather_ps,
+        _mm512_loadu_si512, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps,
+        _mm512_srli_epi32, _mm512_storeu_ps, _mm_loadu_si128,
+    };
+    let w_lut = fp8_e4m3fn_lut().as_ptr();
+    let s_lut = ue8m0_lut().as_ptr();
+    let mask_ff = _mm512_set1_epi32(0xFF);
+    let mut totals = [_mm512_setzero_ps(); CNT];
+    for kg in 0..num_kg {
+        let sc_idx = _mm512_cvtepu8_epi32(_mm_loadu_si128(sc_tile.add(kg * 16).cast()));
+        let sf = _mm512_i32gather_ps::<4>(sc_idx, s_lut);
+        let kg_qw = qw_tile.add(kg * Mxfp8G32Spec::U32_PER_TILE_GROUP);
+        let k_base = kg * Mxfp8G32Spec::GROUP_SIZE;
+        let mut grp = [_mm512_setzero_ps(); CNT];
+        for sub in 0..Mxfp8G32Spec::SUBS_PER_GROUP {
+            let mut w = _mm512_loadu_si512(kg_qw.add(sub * 16).cast::<__m512i>());
+            for b in 0..4 {
+                let wf = _mm512_i32gather_ps::<4>(_mm512_and_si512(w, mask_ff), w_lut);
+                let x_idx = k_base + sub * 4 + b;
+                for c in 0..CNT {
+                    let xv = _mm512_set1_ps(*xp[c].add(x_idx));
+                    grp[c] = _mm512_fmadd_ps(wf, xv, grp[c]);
+                }
+                w = _mm512_srli_epi32::<8>(w);
+            }
+        }
+        for c in 0..CNT {
+            totals[c] = _mm512_fmadd_ps(grp[c], sf, totals[c]);
+        }
+    }
+    for c in 0..CNT {
+        _mm512_storeu_ps(out[c].as_mut_ptr(), totals[c]);
+    }
+}
+
+#[inline]
+fn eval_mxfp8_tile(
+    isa: CpuIsa,
+    x_f32: &[f32],
+    offs: &[usize],
+    qw_tile: &[u32],
+    sc_tile: &[u8],
+    k: usize,
+    out: &mut [[f32; 16]],
+) {
+    let num_kg = k / Mxfp8G32Spec::GROUP_SIZE;
+    #[cfg(target_arch = "x86_64")]
+    if matches!(isa, CpuIsa::Avx512 | CpuIsa::Avx512Bf16) {
+        macro_rules! run_mxfp8 {
+            ($c:literal) => {{
+                // SAFETY: Caller validated `offs[j] + k <= x_f32.len()`, `qw_tile`/`sc_tile` lengths, and AVX-512F+FMA support.
+                unsafe {
+                    let xp: [*const f32; $c] = std::array::from_fn(|j| x_f32.as_ptr().add(offs[j]));
+                    dot_mxfp8_tile_avx512::<$c>(&xp, qw_tile.as_ptr(), sc_tile.as_ptr(), num_kg, out);
+                }
+                return;
+            }};
+        }
+        match offs.len() {
+            1 => run_mxfp8!(1),
+            2 => run_mxfp8!(2),
+            3 => run_mxfp8!(3),
+            4 => run_mxfp8!(4),
+            _ => return,
+        }
+    }
+    let _ = isa;
+    let (w_lut, s_lut) = (fp8_e4m3fn_lut(), ue8m0_lut());
+    for (j, &off) in offs.iter().enumerate() {
+        let mut acc = [0.0f32; 16];
+        for kg in 0..num_kg {
+            let kg_qw = &qw_tile[kg * Mxfp8G32Spec::U32_PER_TILE_GROUP..];
+            let kg_sc = &sc_tile[kg * 16..(kg + 1) * 16];
+            let kg_x = &x_f32[off + kg * Mxfp8G32Spec::GROUP_SIZE..];
+            let mut grp = [0.0f32; 16];
+            for sub in 0..Mxfp8G32Spec::SUBS_PER_GROUP {
+                let sw = &kg_qw[sub * 16..(sub + 1) * 16];
+                let (x0, x1, x2, x3) = (
+                    kg_x[sub * 4],
+                    kg_x[sub * 4 + 1],
+                    kg_x[sub * 4 + 2],
+                    kg_x[sub * 4 + 3],
+                );
+                for lane in 0..16 {
+                    let b = sw[lane].to_le_bytes();
+                    grp[lane] += w_lut[usize::from(b[0])] * x0
+                        + w_lut[usize::from(b[1])] * x1
+                        + w_lut[usize::from(b[2])] * x2
+                        + w_lut[usize::from(b[3])] * x3;
+                }
+            }
+            for lane in 0..16 {
+                acc[lane] += grp[lane] * s_lut[usize::from(kg_sc[lane])];
+            }
+        }
+        out[j] = acc;
     }
 }
 
@@ -1040,5 +1156,114 @@ mod tests {
             pack_iq2_s_block_into_tile,
             decode_iq2_s_tile_blk,
         );
+    }
+
+    #[test]
+    fn cpu_cold_offload_mxfp8_g32_matches_exact_reference_scalar_and_native() {
+        use crate::types::{LowBitExpertGroup, LowBitExpertView};
+        use xedeek_core::quant::mxfp8::{
+            pack_mxfp8_g32_from_raw, pack_mxfp8_g32_interleaved_w13_from_raw, ref_gemm_mxfp8_g32,
+        };
+
+        let (h, inter, m) = (64usize, 32usize, 3usize);
+        let mk_raw = |rows: usize, cols: usize, seed: usize| -> (Vec<u8>, Vec<u8>) {
+            let w: Vec<u8> = (0..(rows * cols))
+                .map(|i| {
+                    let mag = (((i.wrapping_mul(37) + seed * 13 + 5) % 104) as u8) & 0x7F;
+                    let sign = (((i.wrapping_mul(7) + seed) & 1) as u8) << 7;
+                    sign | mag
+                })
+                .collect();
+            let s: Vec<u8> = (0..(rows * (cols / 32)))
+                .map(|i| 121u8 + ((i.wrapping_mul(11) + seed) % 6) as u8)
+                .collect();
+            (w, s)
+        };
+        let (gu_raw_w, gu_raw_s) = mk_raw(2 * inter, h, 3);
+        let (dn_raw_w, dn_raw_s) = mk_raw(h, inter, 9);
+        let (gu_qw, gu_sc) =
+            pack_mxfp8_g32_interleaved_w13_from_raw(&gu_raw_w, &gu_raw_s, inter, h).unwrap();
+        let (dn_qw, dn_sc) = pack_mxfp8_g32_from_raw(&dn_raw_w, &dn_raw_s, h, inter).unwrap();
+        let x_f16: Vec<u16> = (0..(m * h))
+            .map(|i| f32_to_f16_bits((((i * 19 + 5) % 23) as f32 - 11.0) * 0.04))
+            .collect();
+        let (gate_cap, up_cap, rw) = (4.0f32, 25.0f32, 0.75f32);
+
+        // Exact FP64-accumulated reference via xedeek-core `ref_gemm_mxfp8_g32`.
+        let gu_out = ref_gemm_mxfp8_g32(&x_f16, &gu_qw, &gu_sc, m, 2 * inter, h).unwrap();
+        let mid_f16: Vec<u16> = (0..m)
+            .flat_map(|t| {
+                let row = &gu_out[t * 2 * inter..(t + 1) * 2 * inter];
+                (0..(inter / 16)).flat_map(move |tile| {
+                    (0..16).map(move |r| {
+                        let g = (row[tile * 32 + r] / gate_cap).tanh() * gate_cap;
+                        let u = (row[tile * 32 + 16 + r] / up_cap).tanh() * up_cap;
+                        f32_to_f16_bits((g / (1.0 + (-g).exp())) * u)
+                    })
+                })
+            })
+            .collect();
+        let ref_dn: Vec<f32> = ref_gemm_mxfp8_g32(&mid_f16, &dn_qw, &dn_sc, m, h, inter)
+            .unwrap()
+            .into_iter()
+            .map(|v| v * rw)
+            .collect();
+
+        let view = LowBitExpertView {
+            gate_up_qw: &gu_qw,
+            gate_up_sc: &gu_sc,
+            down_qw: &dn_qw,
+            down_sc: &dn_sc,
+        };
+        let tids = [0usize, 1, 2];
+        let wts = [rw, rw, rw];
+        let grp = LowBitExpertGroup {
+            expert: view,
+            token_indices: &tids,
+            route_weights: &wts,
+        };
+
+        let check_engine = |eng: &CpuMoeEngine, tag: &str| {
+            let mut y_m1 = vec![0u16; h];
+            eng.eval_lowbit_experts_f16(
+                MoeWeightFormat::Mxfp8G32,
+                MoeWeightFormat::Mxfp8G32,
+                &x_f16[..h],
+                &[view],
+                &[rw],
+                (h, inter, gate_cap, up_cap),
+                &mut y_m1,
+            )
+            .unwrap();
+            let err_m1 = y_m1
+                .iter()
+                .zip(&ref_dn[..h])
+                .map(|(&g, &r)| (f16_bits_to_f32(g) - r).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err_m1 < 2e-2, "{tag} M=1 max_err={err_m1}");
+
+            let mut y_grp = vec![0u16; m * h];
+            eng.eval_lowbit_experts_grouped_f16(
+                MoeWeightFormat::Mxfp8G32,
+                MoeWeightFormat::Mxfp8G32,
+                &x_f16,
+                m,
+                &[grp],
+                (h, inter),
+                (gate_cap, up_cap),
+                &mut y_grp,
+            )
+            .unwrap();
+            let err_grp = y_grp
+                .iter()
+                .zip(&ref_dn)
+                .map(|(&g, &r)| (f16_bits_to_f32(g) - r).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err_grp < 2e-2, "{tag} grouped max_err={err_grp}");
+            assert_eq!(&y_grp[..h], &y_m1[..]);
+        };
+
+        check_engine(&CpuMoeEngine::with_isa(1, CpuIsa::Scalar), "scalar");
+        check_engine(&CpuMoeEngine::new(2), "native");
     }
 }

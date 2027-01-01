@@ -492,6 +492,14 @@ hot_kernels! {
             t.sub(H::DenseQuantGateUpDpas { fmt }, u, &format!("launch_dense_quant_gate_up_dpasINS0_11dense_quant{pol}EE"));
         }
     },
+    MoeMxfp8GateUpSwiglu { sk8: bool } @ DenseQuant [2] => sk8 as usize ;
+        |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeMxfp8GateUpSwiglu { sk8: i == 1 }, |sk| format!("launch_moe_mxfp8_gate_up_swiglu_implILi{sk}EE")),
+    MoeMxfp8DownAccum { sk2: bool } @ DenseQuant [2] => sk2 as usize ;
+        |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeMxfp8DownAccum { sk2: i == 1 }, |sk| format!("launch_moe_mxfp8_down_accum_implILi{sk}EE")),
+    MoeMxfp8GateUpSwigluGrouped @ DenseQuant ; sub1!(H::MoeMxfp8GateUpSwigluGrouped, "launch_moe_mxfp8_gate_up_swiglu_grouped_xmxE"),
+    MoeMxfp8GateUpSwigluGroupedVerify @ DenseQuant ; sub1!(H::MoeMxfp8GateUpSwigluGroupedVerify, "launch_moe_mxfp8_gate_up_swiglu_grouped_verifyILi8EE"),
+    MoeMxfp8DownGroupedStage1 @ DenseQuant ; sub1!(H::MoeMxfp8DownGroupedStage1, "launch_moe_mxfp8_down_grouped_xmx_stage1E"),
+    MoeMxfp8DownGroupedVerifyStage1 @ DenseQuant ; sub1!(H::MoeMxfp8DownGroupedVerifyStage1, "launch_moe_mxfp8_down_grouped_verify_stage1ILi4EE"),
 
     // LowBitDense (28: 7 per format across Iq4Xs, Q3K, Iq3Xxs, Iq3S)
     LowBitDenseGemv { fmt: usize, sk8: bool } @ LowBitDense [8] => fmt * 2 + sk8 as usize ; |t, u| {

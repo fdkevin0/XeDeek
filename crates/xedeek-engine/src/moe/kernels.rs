@@ -4,8 +4,8 @@
 
 use xedeek_core::ModelConfig;
 use xedeek_gpu::{
-    ComputeSink, DeviceArena, Event, KernelCatalog, L0Error, L0Result, LowBitKernels,
-    MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params,
+    ComputeSink, DenseQuantKernels, DeviceArena, Event, KernelCatalog, L0Error, L0Result,
+    LowBitKernels, MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params,
     MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams, MoeM1GateUpParams,
     MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams,
     Mxfp4Kernels, Nvfp4Kernels,
@@ -694,6 +694,9 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
             xk.moe_mxfp4_gate_up_swiglu(sink, &p, na, h, None, &[])
         }
         (Q::Mxfp4G32, A::ClampedRelu2 { .. }) => xk.moe_mxfp4_up_relu2(sink, &p, na, h, None, &[]),
+        (Q::Mxfp8G32, A::SwiGlu { .. }) => {
+            DenseQuantKernels::new(cat).moe_mxfp8_gate_up_swiglu(sink, &p, (na, h), 0, None, &[])
+        }
         (q, act) => Err(unsupported(q, act)),
     }
 }
@@ -724,6 +727,7 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
         }
         Q::Nvfp4G16 => Nvfp4Kernels::new(cat).moe_nvfp4_down_accum(sink, &p, 0, signal, &[]),
         Q::Mxfp4G32 => Mxfp4Kernels::new(cat).moe_mxfp4_down_accum(sink, &p, signal, &[]),
+        Q::Mxfp8G32 => DenseQuantKernels::new(cat).moe_mxfp8_down_accum(sink, &p, 0, signal, &[]),
         _ => unreachable!("low-bit formats handled above"),
     }
 }
@@ -762,6 +766,9 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
             xk.moe_mxfp4_gate_up_swiglu_grouped(sink, &p, None, &[])
         }
         (Q::Mxfp4G32, A::ClampedRelu2 { .. }) => xk.moe_mxfp4_up_relu2_grouped(sink, &p, None, &[]),
+        (Q::Mxfp8G32, A::SwiGlu { .. }) => {
+            DenseQuantKernels::new(cat).moe_mxfp8_gate_up_swiglu_grouped(sink, &p, None, &[])
+        }
         (q, act) => Err(unsupported(q, act)),
     }
 }
@@ -811,6 +818,9 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
         }
         Q::Mxfp4G32 => {
             Mxfp4Kernels::new(cat).moe_mxfp4_down_grouped_accum(sink, &s1, &r, signal, &[])
+        }
+        Q::Mxfp8G32 => {
+            DenseQuantKernels::new(cat).moe_mxfp8_down_grouped_accum(sink, &s1, &r, signal, &[])
         }
         _ => unreachable!("low-bit formats handled above"),
     }
