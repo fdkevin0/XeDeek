@@ -931,6 +931,9 @@ impl CompiledEngine {
                     args!(DraftedBurst; k: lk, planned_k: lk, used_lookup: true),
                 ));
             }
+            if lk > 0 {
+                ctx.rollback_masked_draft();
+            }
         }
         if ctx.forced_len > 2 {
             // Avoid multi-step MTP self-roll across long forced spans; let Target jump-forward
@@ -1084,6 +1087,10 @@ impl CompiledEngine {
             mtp.seq_pos = committed_pos;
         }
         (st.last_d_self_ms, st.last_d_self_steps) = (d_ms, d_steps);
+        if k == 0 && ctx.forced_len == 0 {
+            ctx.rollback_masked_draft();
+            return Ok(None);
+        }
         Ok(Some(
             args!(DraftedBurst; k: k, planned_k: budget_k, used_lookup: false),
         ))

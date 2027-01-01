@@ -327,6 +327,9 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
                     used_lookup: true,
                 }));
             }
+            if lk > 0 {
+                ctx.rollback_masked_draft();
+            }
         }
         if ctx.forced_len > 2 {
             return Ok(None);
@@ -479,6 +482,10 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
         if self.use_cache {
             self.model.record_step_event(StepEvent::DraftPass);
         }
+        if ak == 0 && ctx.forced_len == 0 {
+            ctx.rollback_masked_draft();
+            return Ok(None);
+        }
         Ok(Some(DraftedBurst {
             k: ak,
             planned_k: 0,
@@ -567,7 +574,9 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
                     .prefill_dhc_chunk_slot(0, chunk, pos_start + off, false, false)?;
             }
             if self.mtp.remaining_ctx() >= chunk.len() {
-                self.mtp.feed_pending_hc(self.model, chunk[0])?;
+                if off > 0 {
+                    self.mtp.feed_pending_hc(self.model, chunk[0])?;
+                }
                 if chunk.len() > 1 {
                     let hc = self.model.dhc_xhc_row_slice(0);
                     self.mtp.prefill_context(self.model, &chunk[1..], hc)?;

@@ -1,7 +1,9 @@
+use super::constrained::new_sampler_from_params;
 use super::*;
 use crate::causal_target::CustomSpecRunOutcome;
 use crate::policy::AdaptiveKConfig;
 use xedeek_runtime::api::PromptCachePlan;
+use xedeek_runtime::sampler::SamplingParams;
 
 /// Deterministic offline mock [`SpecTarget`] with an explicit KV token log so rollback
 /// and exact greedy/stochastic parity can be verified without a GPU.

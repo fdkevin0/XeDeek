@@ -6,10 +6,11 @@ pub(crate) mod constrained;
 pub(crate) mod coupled;
 pub(crate) mod mtp_k;
 pub(crate) use constrained::{
-    fallback_masked_token, harvest_forced_tokens, push_mask_row, run_draft_backend,
-    run_draft_backend_interruptible, run_draft_backend_interruptible_constrained,
-    validate_grammar_draft_prefix, DraftBackend, DraftPrefillOutcome, DraftRunReq,
-    ExternalDraftControl,
+    clamp_spec_max_k, copy_recent_window, decode_target_only, fallback_masked_token,
+    harvest_forced_tokens, initial_recent, ms_since, new_sampler, prefill_tail_len, push_mask_row,
+    run_draft_backend, run_draft_backend_interruptible,
+    run_draft_backend_interruptible_constrained, sample_or_argmax, validate_grammar_draft_prefix,
+    DraftBackend, DraftPrefillOutcome, DraftRunReq, ExternalDraftControl,
 };
 pub use coupled::{CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32};
 pub(crate) use mtp_k::{
@@ -27,81 +28,8 @@ use crate::policy::{
     CHAIN_DEFAULT_MIN_MATCH_LEN,
 };
 use crate::EngineError;
-use xedeek_runtime::api::{GenerateRequest, StopTokens};
-use xedeek_runtime::sampler::{DraftDist, SamplingParams, StructuredOutputMask, TokenSampler};
-
-/// Clamps maximum speculative burst `k` (`<= 7`) to remaining target and draft context.
-#[inline]
-pub(crate) fn clamp_spec_max_k(
-    target_max_ctx: usize,
-    draft_max_ctx: usize,
-    block_size: usize,
-    cur_pos: usize,
-) -> usize {
-    7.min(target_max_ctx.saturating_sub(cur_pos + 1))
-        .min(draft_max_ctx.saturating_sub(cur_pos + block_size))
-}
-
-/// Repenalty window of recently seen tokens (prompt tail) for stochastic sampling.
-pub(crate) fn initial_recent(prompt: &[i32], sampling: &SamplingParams, extra: usize) -> Vec<i32> {
-    let mut recent = Vec::new();
-    if !sampling.is_pure_greedy() && sampling.penalty_window > 0 {
-        recent.reserve(prompt.len().min(sampling.penalty_window) + extra);
-        copy_recent_window(&mut recent, prompt, sampling.penalty_window);
-    }
-    recent
-}
-
-pub(crate) fn copy_recent_window(dst: &mut Vec<i32>, src: &[i32], window: usize) {
-    dst.clear();
-    if window > 0 && !src.is_empty() {
-        dst.extend_from_slice(&src[src.len().saturating_sub(window)..]);
-    }
-}
-
-#[inline]
-pub(crate) fn ms_since(t0: Instant) -> f64 {
-    t0.elapsed().as_secs_f64() * 1000.0
-}
-
-#[inline]
-pub(crate) const fn prefill_tail_len(suffix_len: usize) -> usize {
-    if suffix_len > 128 {
-        64
-    } else {
-        suffix_len
-    }
-}
-
-pub(crate) fn new_sampler_from_params(sampling: &SamplingParams) -> Option<TokenSampler> {
-    (!sampling.is_pure_greedy()).then(|| TokenSampler::new(sampling.clone()))
-}
-
-pub(crate) fn new_sampler(req: &GenerateRequest) -> Option<TokenSampler> {
-    new_sampler_from_params(&req.sampling)
-}
-
-pub(crate) fn sample_or_argmax(
-    sampler: Option<&mut TokenSampler>,
-    argmax: i32,
-    logits: Option<Vec<f32>>,
-    recent: &[i32],
-) -> i32 {
-    match (sampler, logits) {
-        (Some(smp), Some(mut l)) => smp.sample(&mut l, recent),
-        _ => argmax,
-    }
-}
-
-/// A target-only step must keep sampling with the same history even when the draft no longer fits.
-pub(crate) fn decode_target_only(
-    sampler: Option<&mut TokenSampler>,
-    recent: &[i32],
-    decode: impl FnOnce(bool) -> Result<(i32, Option<Vec<f32>>), EngineError>,
-) -> Result<i32, EngineError> {
-    let (argmax, logits) = decode(sampler.is_some())?;
-    Ok(sample_or_argmax(sampler, argmax, logits, recent))
-}
+use xedeek_runtime::api::StopTokens;
+use xedeek_runtime::sampler::{DraftDist, StructuredOutputMask, TokenSampler};
 
 /// Prompt-lookup and optional chain-lookup indexes of one request, borrowed from the runner's state.
 pub(crate) struct SpecIndexes<'a> {
@@ -621,13 +549,25 @@ impl DraftRoundCtx<'_, '_, '_> {
         self.mask.is_some()
     }
 
+    /// Rolls back any speculative grammar mask advances performed during this draft round and
+    /// clears the lookahead bitmask table.
+    pub(crate) fn rollback_masked_draft(&mut self) {
+        let adv = std::mem::take(self.draft_mask_advanced);
+        if adv > 0 {
+            if let Some(mask) = self.mask.as_deref_mut() {
+                let _ = mask.rollback(adv);
+            }
+        }
+        self.lookahead_words.clear();
+        *self.lookahead_stride = None;
+    }
+
     /// Records row `0` of the lookahead bitmask table from the current post-forced grammar state.
     pub(crate) fn begin_masked_draft(&mut self) -> Option<usize> {
+        self.rollback_masked_draft();
         let mask = self.mask.as_deref()?;
-        self.lookahead_words.clear();
         let stride = push_mask_row(mask, self.lookahead_words);
         *self.lookahead_stride = Some(stride);
-        *self.draft_mask_advanced = 0;
         Some(stride)
     }
 
@@ -1711,6 +1651,17 @@ impl<S: SpecSession> Drop for SessionFreezeGuard<'_, S> {
     }
 }
 
+fn rollback_scratch_mask(mask: Option<&mut StructuredOutputMask>, scratch: &mut SpecLoopScratch) {
+    if scratch.draft_mask_advanced > 0 {
+        if let Some(m) = mask {
+            let _ = m.rollback(scratch.draft_mask_advanced);
+        }
+        scratch.draft_mask_advanced = 0;
+    }
+    scratch.lookahead_words.clear();
+    scratch.lookahead_stride = None;
+}
+
 fn emit_terminated_forced<S, F>(
     session: &mut S,
     idx: &mut SpecIndexes<'_>,
@@ -1784,11 +1735,22 @@ where
             lookahead_stride: &mut scratch.lookahead_stride,
             draft_mask_advanced: &mut scratch.draft_mask_advanced,
         };
-        frozen.0.draft_round(&mut dctx)?
+        frozen.0.draft_round(&mut dctx)
     };
     if let (Some(mark), ActiveSampler::Coupled(c)) = (history_mark, &mut state.sampler) {
         c.rollback_history(mark);
     }
+    let drafted = match drafted {
+        Ok(Some(burst)) => Some(burst),
+        Ok(None) => {
+            rollback_scratch_mask(state.mask.as_deref_mut(), scratch);
+            None
+        }
+        Err(err) => {
+            rollback_scratch_mask(state.mask.as_deref_mut(), scratch);
+            return Err(err);
+        }
+    };
     let round_draft_ms = ms_since(td0);
     match drafted {
         Some(burst) => Ok(Some(execute_spec_burst(

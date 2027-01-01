@@ -14,10 +14,82 @@ use crate::policy::AdaptiveKController;
 use crate::EngineError;
 
 use super::{
-    copy_recent_window, initial_recent, ms_since, run_spec_loop_constrained, CoupledSampler,
-    CoupledSamplingMode, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport, SpecIndexes,
-    SpecLoopOutcome, SpecLoopState, SpecSession,
+    run_spec_loop_constrained, CoupledSampler, CoupledSamplingMode, DraftRoundCtx, DraftedBurst,
+    RoundPolicy, RoundReport, SpecIndexes, SpecLoopOutcome, SpecLoopState, SpecSession,
 };
+
+/// Clamps maximum speculative burst `k` (`<= 7`) to remaining target and draft context.
+#[inline]
+pub(crate) fn clamp_spec_max_k(
+    target_max_ctx: usize,
+    draft_max_ctx: usize,
+    block_size: usize,
+    cur_pos: usize,
+) -> usize {
+    7.min(target_max_ctx.saturating_sub(cur_pos + 1))
+        .min(draft_max_ctx.saturating_sub(cur_pos + block_size))
+}
+
+/// Repenalty window of recently seen tokens (prompt tail) for stochastic sampling.
+pub(crate) fn initial_recent(prompt: &[i32], sampling: &SamplingParams, extra: usize) -> Vec<i32> {
+    let mut recent = Vec::new();
+    if !sampling.is_pure_greedy() && sampling.penalty_window > 0 {
+        recent.reserve(prompt.len().min(sampling.penalty_window) + extra);
+        copy_recent_window(&mut recent, prompt, sampling.penalty_window);
+    }
+    recent
+}
+
+pub(crate) fn copy_recent_window(dst: &mut Vec<i32>, src: &[i32], window: usize) {
+    dst.clear();
+    if window > 0 && !src.is_empty() {
+        dst.extend_from_slice(&src[src.len().saturating_sub(window)..]);
+    }
+}
+
+#[inline]
+pub(crate) fn ms_since(t0: Instant) -> f64 {
+    t0.elapsed().as_secs_f64() * 1000.0
+}
+
+#[inline]
+pub(crate) const fn prefill_tail_len(suffix_len: usize) -> usize {
+    if suffix_len > 128 {
+        64
+    } else {
+        suffix_len
+    }
+}
+
+pub(crate) fn new_sampler_from_params(sampling: &SamplingParams) -> Option<TokenSampler> {
+    (!sampling.is_pure_greedy()).then(|| TokenSampler::new(sampling.clone()))
+}
+
+pub(crate) fn new_sampler(req: &GenerateRequest) -> Option<TokenSampler> {
+    new_sampler_from_params(&req.sampling)
+}
+
+pub(crate) fn sample_or_argmax(
+    sampler: Option<&mut TokenSampler>,
+    argmax: i32,
+    logits: Option<Vec<f32>>,
+    recent: &[i32],
+) -> i32 {
+    match (sampler, logits) {
+        (Some(smp), Some(mut l)) => smp.sample(&mut l, recent),
+        _ => argmax,
+    }
+}
+
+/// A target-only step must keep sampling with the same history even when the draft no longer fits.
+pub(crate) fn decode_target_only(
+    sampler: Option<&mut TokenSampler>,
+    recent: &[i32],
+    decode: impl FnOnce(bool) -> Result<(i32, Option<Vec<f32>>), EngineError>,
+) -> Result<i32, EngineError> {
+    let (argmax, logits) = decode(sampler.is_some())?;
+    Ok(sample_or_argmax(sampler, argmax, logits, recent))
+}
 
 /// Safe fallback token ID when all GPU-masked Top-64 candidate IDs are `-1`.
 #[must_use]
@@ -475,5 +547,397 @@ impl<'a> ExternalDraftControl<'a> {
         if !early_exit {
             stats.k_choice_counts = *self.adaptive.k_choice_counts();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::causal_target::MAX_VERIFY_M;
+    use crate::lm_head::LM_VERIFY_TOPK;
+    use crate::policy::PromptLookupIndex;
+    use crate::spec_driver::{CommitAccounting, SpecLoopOutcome, VerifyCommit};
+    use std::sync::Arc;
+    use xedeek_runtime::sampler::{CanonicalByteEncoder, StructuredOutputFactory};
+
+    fn greedy_encode_vocab(vocab: &[Vec<u8>], text: &str) -> Vec<u32> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let mut best: Option<(usize, u32)> = None;
+            for (id, p) in vocab.iter().enumerate() {
+                if !p.is_empty()
+                    && bytes[off..].starts_with(p)
+                    && best.is_none_or(|(len, _)| p.len() > len)
+                {
+                    best = Some((p.len(), id as u32));
+                }
+            }
+            let Some((len, id)) = best else {
+                return Vec::new();
+            };
+            out.push(id);
+            off += len;
+        }
+        out
+    }
+
+    fn build_multi_node_vocab_and_schema() -> (Vec<Vec<u8>>, serde_json::Value, i32) {
+        let vocab: Vec<Vec<u8>> = vec![
+            b"{".to_vec(),      // 0
+            b"}".to_vec(),      // 1
+            b"[".to_vec(),      // 2
+            b"]".to_vec(),      // 3
+            b",".to_vec(),      // 4
+            b":".to_vec(),      // 5
+            b"\"".to_vec(),     // 6
+            b"a".to_vec(),      // 7
+            b"k".to_vec(),      // 8
+            b"v".to_vec(),      // 9
+            b"nodes".to_vec(),  // 10
+            b"id".to_vec(),     // 11
+            b"host".to_vec(),   // 12
+            b"port".to_vec(),   // 13
+            b"role".to_vec(),   // 14
+            b"worker".to_vec(), // 15
+            b"node-0".to_vec(), // 16
+            b"1".to_vec(),      // 17
+            b"2".to_vec(),      // 18
+            b"3".to_vec(),      // 19
+            b".int".to_vec(),   // 20
+            b"808".to_vec(),    // 21
+            b"n".to_vec(),      // 22 (prefix ambiguity)
+            b"p".to_vec(),      // 23 (prefix ambiguity)
+            Vec::new(),         // 24: EOS
+        ];
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "nodes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "host": { "type": "string" },
+                            "port": { "type": "integer" },
+                            "role": { "type": "string", "enum": ["worker"] }
+                        },
+                        "required": ["id", "host", "port", "role"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["nodes"],
+            "additionalProperties": false
+        });
+        (vocab, schema, 24)
+    }
+
+    fn multi_node_target_logits(step: usize, vocab_len: usize) -> Vec<f32> {
+        // Deterministic target sequence emitting 3 nodes (`node-01`, `node-02`, `node-03`) so
+        // node-02/node-03 trigger PromptLookup hits over node-01's repeated schema structure.
+        const TARGET: &[usize] = &[
+            0, 6, 10, 6, 5, 2, // {"nodes":[
+            0, 6, 11, 6, 5, 6, 16, 17, 6, 4, 6, 12, 6, 5, 6, 16, 17, 20, 6, 4, 6, 13, 6, 5, 21, 17,
+            4, 6, 14, 6, 5, 6, 15, 6, 1, 4, // node-01,
+            0, 6, 11, 6, 5, 6, 16, 18, 6, 4, 6, 12, 6, 5, 6, 16, 18, 20, 6, 4, 6, 13, 6, 5, 21, 18,
+            4, 6, 14, 6, 5, 6, 15, 6, 1, 4, // node-02,
+            0, 6, 11, 6, 5, 6, 16, 19, 6,
+            4, // start of node-03 (truncated by EOS/close below)
+        ];
+        const TAIL: &[usize] = &[
+            6, 12, 6, 5, 6, 16, 19, 20, 6, 4, 6, 13, 6, 5, 21, 19, 4, 6, 14, 6, 5, 6, 15, 6, 1, 3,
+            1, 24,
+        ];
+        let desired = if step < TARGET.len() {
+            TARGET[step]
+        } else {
+            TAIL.get(step - TARGET.len()).copied().unwrap_or(24)
+        };
+        let mut logits = vec![-2.0f32; vocab_len];
+        logits[desired] = 10.0;
+        logits
+    }
+
+    fn masked_topk_row_from_words(
+        logits: &[f32],
+        row_words: &[u32],
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) {
+        let mut scored: Vec<(f32, i32)> = logits
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &v)| {
+                let allowed = (row_words[id / 32] >> (id % 32)) & 1 != 0;
+                allowed.then_some((v, id as i32))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        out_vals[..LM_VERIFY_TOPK].fill(f32::NEG_INFINITY);
+        out_ids[..LM_VERIFY_TOPK].fill(-1);
+        for (i, &(v, id)) in scored.iter().take(LM_VERIFY_TOPK).enumerate() {
+            out_vals[i] = v;
+            out_ids[i] = id;
+        }
+    }
+
+    struct MultiNodeSpecSession {
+        vocab_len: usize,
+        prompt_len: usize,
+        max_ctx: usize,
+        kv_len: usize,
+        rejected_lookup_count: usize,
+        accepted_lookup_count: usize,
+        round_idx: usize,
+    }
+
+    impl SpecSession for MultiNodeSpecSession {
+        fn max_ctx(&self) -> usize {
+            self.max_ctx
+        }
+
+        fn draft_round(
+            &mut self,
+            ctx: &mut DraftRoundCtx<'_, '_, '_>,
+        ) -> Result<Option<crate::spec_driver::DraftedBurst>, EngineError> {
+            self.round_idx += 1;
+            if ctx.forced_len == 0 {
+                let lk = ctx.try_prompt_lookup_draft(7, (MAX_VERIFY_M - 1).min(ctx.rem_gen - 1));
+                if lk >= 2 {
+                    // Alternate rejecting (mimicking `allows_lookup(lk) == false`) and accepting
+                    // lookup bursts so both rollback-on-reject and partial-accept-rollback run.
+                    if self.rejected_lookup_count <= self.accepted_lookup_count {
+                        self.rejected_lookup_count += 1;
+                        ctx.rollback_masked_draft();
+                    } else {
+                        self.accepted_lookup_count += 1;
+                        return Ok(Some(crate::spec_driver::DraftedBurst {
+                            k: lk,
+                            planned_k: lk,
+                            used_lookup: true,
+                        }));
+                    }
+                }
+            }
+            if ctx.forced_len > 2 {
+                return Ok(None);
+            }
+            let max_k = (MAX_VERIFY_M - 1)
+                .saturating_sub(ctx.forced_len)
+                .min(ctx.rem_gen.saturating_sub(ctx.forced_len + 1))
+                .min(2);
+            if max_k == 0 {
+                return Ok(None);
+            }
+            ctx.begin_masked_draft();
+            let mut k = 0usize;
+            for step in 0..max_k {
+                let Some(words) = ctx.current_draft_bitmask() else {
+                    break;
+                };
+                // Pick an arbitrary grammar-valid token (intentionally causing partial rejects!).
+                let pick = (0..self.vocab_len)
+                    .rev()
+                    .find(|&id| (words[id / 32] >> (id % 32)) & 1 != 0)
+                    .unwrap_or(0) as i32;
+                ctx.batch[ctx.forced_len + step + 1] = pick;
+                k = step + 1;
+                if !ctx.commit_masked_draft_token(pick) {
+                    break;
+                }
+            }
+            Ok(Some(crate::spec_driver::DraftedBurst {
+                k,
+                planned_k: max_k,
+                used_lookup: false,
+            }))
+        }
+
+        fn verify_batch(
+            &mut self,
+            _: &[i32],
+            _: usize,
+            _: bool,
+            _: &mut [f32],
+            _: &mut [i32],
+        ) -> Result<(), EngineError> {
+            unreachable!("constrained path uses verify_batch_masked")
+        }
+
+        fn verify_batch_masked(
+            &mut self,
+            batch: &[i32],
+            pos: usize,
+            skip_lm_rows: usize,
+            _greedy: bool,
+            prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+            vvals: &mut [f32],
+            vids: &mut [i32],
+        ) -> Result<(), EngineError> {
+            let mut words = Vec::new();
+            let Some(stride) = prepare_mask(&mut words) else {
+                return Ok(());
+            };
+            let lm_rows = batch.len() - skip_lm_rows;
+            for row in 0..lm_rows {
+                let gen_step = (pos + skip_lm_rows + row + 1) - self.prompt_len;
+                let logits = multi_node_target_logits(gen_step, self.vocab_len);
+                masked_topk_row_from_words(
+                    &logits,
+                    &words[row * stride..(row + 1) * stride],
+                    &mut vvals[row * LM_VERIFY_TOPK..],
+                    &mut vids[row * LM_VERIFY_TOPK..],
+                );
+            }
+            Ok(())
+        }
+
+        fn commit_or_rollback(
+            &mut self,
+            commit: &VerifyCommit<'_>,
+        ) -> Result<CommitAccounting, EngineError> {
+            self.kv_len = commit.pos_before + commit.emitted_tokens.len();
+            Ok(CommitAccounting::VerifyAll)
+        }
+
+        fn decode_target_only_masked_topk64(
+            &mut self,
+            _cur_tok: i32,
+            pos: usize,
+            prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+            out_vals: &mut [f32],
+            out_ids: &mut [i32],
+        ) -> Result<bool, EngineError> {
+            let mut words = Vec::new();
+            let stride = prepare_mask(&mut words).expect("mask stride");
+            let gen_step = (pos + 1) - self.prompt_len;
+            let logits = multi_node_target_logits(gen_step, self.vocab_len);
+            masked_topk_row_from_words(&logits, &words[..stride], out_vals, out_ids);
+            self.kv_len = pos + 1;
+            Ok(true)
+        }
+
+        fn decode_target_only_step(
+            &mut self,
+            _: i32,
+            _: usize,
+            _: Option<&mut TokenSampler>,
+            _: &[i32],
+        ) -> Result<i32, EngineError> {
+            unreachable!("masked target-only handles constrained steps")
+        }
+    }
+
+    fn run_token_by_token_reference(
+        factory: &StructuredOutputFactory,
+        schema: &serde_json::Value,
+        vocab_len: usize,
+        eos_id: i32,
+        max_gen: usize,
+    ) -> Vec<i32> {
+        let mut mask = factory.json_schema_mask(schema).expect("ref mask");
+        let mut out = Vec::new();
+        for step in 0..max_gen {
+            let mut logits = multi_node_target_logits(step, vocab_len);
+            mask.mask_logits(&mut logits);
+            let tok = crate::causal_target::argmax_tie_smallest(&logits);
+            out.push(tok);
+            assert!(mask.advance_token(tok as u32));
+            if tok == eos_id {
+                break;
+            }
+        }
+        out
+    }
+
+    fn run_multi_node_spec(
+        factory: &StructuredOutputFactory,
+        schema: &serde_json::Value,
+        vocab_len: usize,
+        eos_id: i32,
+        max_gen: usize,
+    ) -> (Vec<i32>, usize, usize) {
+        let prompt = [0i32, 6, 10];
+        let mut mask = factory.json_schema_mask(schema).expect("spec mask");
+        let mut first_logits = multi_node_target_logits(0, vocab_len);
+        mask.mask_logits(&mut first_logits);
+        let first_tok = crate::causal_target::argmax_tie_smallest(&first_logits);
+        assert!(mask.advance_token(first_tok as u32));
+
+        let mut lookup = PromptLookupIndex::new();
+        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, true);
+        let mut generated = Vec::new();
+        let mut recent = Vec::new();
+        let mut stats = SpeculativeStats::default();
+        idx.begin(&prompt, &mut generated, first_tok);
+
+        let mut session = MultiNodeSpecSession {
+            vocab_len,
+            prompt_len: prompt.len(),
+            max_ctx: 256,
+            kv_len: prompt.len(),
+            rejected_lookup_count: 0,
+            accepted_lookup_count: 0,
+            round_idx: 0,
+        };
+        let (outcome, _, _) = run_spec_loop_constrained(
+            &mut session,
+            &mut idx,
+            SpecLoopState {
+                cur_tok: first_tok,
+                cur_pos: prompt.len(),
+                max_gen,
+                stops: StopTokens::from(eos_id),
+                sampler: None,
+                recent: &mut recent,
+                generated: &mut generated,
+                stats: &mut stats,
+            },
+            None,
+            Some(&mut mask),
+            eos_id,
+            |_| true,
+            || false,
+        )
+        .expect("spec loop");
+        assert_eq!(outcome, SpecLoopOutcome::Finished);
+        (
+            generated,
+            session.rejected_lookup_count,
+            session.accepted_lookup_count,
+        )
+    }
+
+    #[test]
+    fn multi_node_json_schema_prompt_lookup_rejection_and_jump_forward_matches_reference() {
+        let (vocab, schema, eos_id) = build_multi_node_vocab_and_schema();
+        let vocab_arc = Arc::new(vocab.clone());
+        let enc: CanonicalByteEncoder = Arc::new(move |text| greedy_encode_vocab(&vocab_arc, text));
+        let factory =
+            StructuredOutputFactory::new_with_encoder(&vocab, Some(eos_id as u32), Some(enc))
+                .expect("canonical factory");
+
+        let reference = run_token_by_token_reference(&factory, &schema, vocab.len(), eos_id, 160);
+        let (spec_tokens, rejected_lookups, accepted_lookups) =
+            run_multi_node_spec(&factory, &schema, vocab.len(), eos_id, 160);
+
+        assert_eq!(spec_tokens, reference);
+        assert!(rejected_lookups >= 1);
+        assert!(accepted_lookups >= 1);
+        let bytes: Vec<u8> = spec_tokens
+            .iter()
+            .copied()
+            .filter(|&id| id != eos_id)
+            .flat_map(|id| vocab[id as usize].iter().copied())
+            .collect();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        assert_eq!(parsed["nodes"].as_array().expect("nodes").len(), 3);
+        assert_eq!(parsed["nodes"][1]["id"], "node-02");
+        assert_eq!(parsed["nodes"][1]["port"], 8082);
+        assert_eq!(parsed["nodes"][2]["id"], "node-03");
+        assert_eq!(parsed["nodes"][2]["port"], 8083);
     }
 }
