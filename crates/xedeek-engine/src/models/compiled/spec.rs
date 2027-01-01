@@ -9,7 +9,7 @@ use xedeek_gpu::{
     DevBufRef, ImmediateList, KernelCatalog, L0Context, MiscKernels, PinnedHostBuffer,
 };
 use xedeek_runtime::api::GenerateRequest;
-use xedeek_runtime::sampler::TokenSampler;
+use xedeek_runtime::sampler::{StructuredOutputMask, TokenSampler};
 
 use crate::causal_target::{
     CustomSpecOutput, DFlashTargetRef, DevSlice, PrefixRestore, SpeculativeStats, MAX_VERIFY_M,
@@ -22,10 +22,10 @@ use crate::models::causal::rmsnorm_f16_typed;
 use crate::moe::{MoeGpuCtx, SplitRoutedStep};
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
-    copy_recent_window, initial_recent, ms_since, run_spec_loop_auto, sample_mtp_topk_draft,
-    CommitAccounting, CoupledSampler, CoupledSamplingMode, DraftRoundCtx, DraftStepDecision,
-    DraftedBurst, MtpDraftSession, RoundReport, SpecIndexes, SpecLoopState, SpecSession,
-    VerifyCommit,
+    copy_recent_window, fallback_masked_token, initial_recent, ms_since, run_spec_loop_constrained,
+    sample_mtp_topk_draft, CommitAccounting, CoupledSampler, CoupledSamplingMode, DraftRoundCtx,
+    DraftStepDecision, DraftedBurst, MtpDraftSession, RoundReport, SpecIndexes, SpecLoopState,
+    SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
@@ -262,6 +262,7 @@ impl CompiledEngine {
 enum MtpReadout<'a> {
     None,
     TopK64(&'a mut [f32], &'a mut [i32]),
+    MaskedTopK64(&'a mut [f32], &'a mut [i32], &'a [u32]),
     GreedyTop1(&'a mut (i32, f32)),
 }
 
@@ -575,6 +576,22 @@ impl CompiledEngine {
                 lm.forward_verify_topk64(&self.catalog, list, last_h, 1, vals, ids)?;
                 Ok(ids[0])
             }
+            MtpReadout::MaskedTopK64(vals, ids, mask_words) => {
+                lm.forward_verify_topk64_masked(
+                    &self.catalog,
+                    list,
+                    last_h,
+                    1,
+                    &mut |dst| {
+                        dst.clear();
+                        dst.extend_from_slice(mask_words);
+                        Some(mask_words.len())
+                    },
+                    vals,
+                    ids,
+                )?;
+                Ok(ids[0])
+            }
             MtpReadout::GreedyTop1(out) => {
                 let (tok, prob, _) =
                     lm.forward_last_token_argmax_top1_prob(&self.catalog, list, last_h)?;
@@ -658,6 +675,7 @@ impl CompiledEngine {
         prompt_ids: &[i32],
         start_off: usize,
         carry_h_f16: Option<Vec<u8>>,
+        mask: Option<&StructuredOutputMask>,
     ) -> Result<MtpPrefillOut, EngineError> {
         let (dim_b, chunk_m, total, ws) = (
             (self.cfg.hidden_size as usize) * 2,
@@ -690,11 +708,11 @@ impl CompiledEngine {
                 self.prefill_mtp_kv_only(&chunk[1..], ws.d_norm, off)?;
             }
             if is_last {
-                self.readout_mtp_last_h(
-                    ws.d_norm,
-                    m,
-                    MtpReadout::TopK64(&mut first_vals, &mut first_ids),
-                )?;
+                let readout = match mask.and_then(StructuredOutputMask::bitmask_u32) {
+                    Some(words) => MtpReadout::MaskedTopK64(&mut first_vals, &mut first_ids, words),
+                    None => MtpReadout::TopK64(&mut first_vals, &mut first_ids),
+                };
+                self.readout_mtp_last_h(ws.d_norm, m, readout)?;
                 last_h = Some(self.copy_last_h_slice_d2h(m - 1, 1)?);
             } else {
                 self.copy_ws_d2d(ws.d_norm.offset_bytes((m - 1) * dim_b), ws.d_mtp_h_b, dim_b)?;
@@ -705,6 +723,35 @@ impl CompiledEngine {
         let last_h =
             last_h.ok_or_else(|| EngineError::Runtime("MTP prefill produced no hidden".into()))?;
         Ok(args!(MtpPrefillOut; first_vals: first_vals, first_ids: first_ids, last_h: last_h))
+    }
+
+    fn flush_pending_mtp_to_kv(&mut self, pending: PendingMtpSync) -> Result<(), EngineError> {
+        let (dim_b, ws) = ((self.cfg.hidden_size as usize) * 2, self.ws);
+        match pending {
+            PendingMtpSync::OnDeviceLastH {
+                pos_start,
+                tokens,
+                len,
+            } => {
+                if len > 0 {
+                    self.prefill_mtp_kv_only(&tokens[..len], ws.d_norm, pos_start)?;
+                }
+            }
+            PendingMtpSync::OnHost {
+                pos_start,
+                tokens,
+                h_f16,
+            } => {
+                let mut off = 0usize;
+                while off < tokens.len() {
+                    let end = (off + self.prefill_chunk_m).min(tokens.len());
+                    self.upload_host_h_to_dev(ws.d_norm, &h_f16[off * dim_b..end * dim_b])?;
+                    self.prefill_mtp_kv_only(&tokens[off..end], ws.d_norm, pos_start + off)?;
+                    off = end;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn sync_pending_mtp_and_draft_first(
@@ -759,19 +806,20 @@ impl CompiledEngine {
         Ok(ws.d_mtp_h_a)
     }
 
-    pub(crate) fn generate_spec_mtp(
+    pub(crate) fn generate_spec_mtp_constrained(
         &mut self,
         req: &GenerateRequest,
         max_gen: usize,
+        mut mask: Option<StructuredOutputMask>,
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<CustomSpecOutput, EngineError> {
         let prompt_ids = &req.prompt_ids;
         if prompt_ids.is_empty() || max_gen == 0 {
             return Ok(CustomSpecOutput::default());
         }
-        let mtp_dyn = self.spec.mtp.as_mut().is_some_and(|m| {
+        let (mtp_dyn, use_lookup) = self.spec.mtp.as_mut().map_or((false, false), |m| {
             m.ctrl.reset_for_request();
-            m.ctrl.is_enabled()
+            (m.ctrl.is_enabled(), m.use_prompt_lookup)
         });
         let mut coupled = (!req.sampling.is_pure_greedy()).then(|| {
             CoupledSampler::new(
@@ -790,37 +838,59 @@ impl CompiledEngine {
             first_vals,
             first_ids,
             last_h,
-        } = self.prefill_prompt_with_mtp(prompt_ids, restore.cached_tokens, carry_h)?;
+        } = self.prefill_prompt_with_mtp(
+            prompt_ids,
+            restore.cached_tokens,
+            carry_h,
+            mask.as_ref(),
+        )?;
         stats.prefill_ms = ms_since(t_pre);
         let _ = self.save_wide_l1_checkpoint(prompt_ids);
         if self.cache.gdp_ckpt_len == prompt_ids.len() {
             self.cache.mtp_ckpt_len = prompt_ids.len();
             self.cache.mtp_ckpt_h_last.clone_from(&last_h);
         }
-        let cur_tok = match coupled.as_mut() {
-            Some(c) => {
-                let t = c.sample_from_topk(prompt_ids.len() - 1, &first_vals, &first_ids);
-                recent.push(t);
-                t
+        let has_valid_first = first_ids.iter().any(|&id| id >= 0);
+        let cur_tok = if has_valid_first {
+            match coupled.as_mut() {
+                Some(c) => {
+                    let t = c.sample_from_topk(prompt_ids.len() - 1, &first_vals, &first_ids);
+                    recent.push(t);
+                    t
+                }
+                None => first_ids[0],
             }
-            None => first_ids[0],
+        } else {
+            let fb = fallback_masked_token(mask.as_ref(), req.eos_id);
+            if let Some(c) = coupled.as_mut() {
+                c.push_history(fb);
+                recent.push(fb);
+            }
+            fb
         };
+        if let Some(m) = mask.as_mut() {
+            let _ = m.advance_token(cur_tok.max(0) as u32);
+        }
         let (mut lookup, mut generated) = (PromptLookupIndex::new(), Vec::with_capacity(max_gen));
-        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
+        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, use_lookup);
         idx.begin(prompt_ids, &mut generated, cur_tok);
         let keep_going = on_batch(&[cur_tok]);
         stats.cancelled = !keep_going;
-        if keep_going && !req.is_eos_token(cur_tok) && generated.len() < max_gen {
+        let done_grammar =
+            !req.has_eos() && mask.as_ref().is_some_and(StructuredOutputMask::is_complete);
+        if keep_going && !req.is_eos_token(cur_tok) && !done_grammar && generated.len() < max_gen {
             let t_dec = Instant::now();
             let pending = args!(PendingMtpSync::OnHost; pos_start: prompt_ids.len() - 1, tokens: vec![cur_tok], h_f16: last_h);
             let st = super::pod!(CompiledMtpState; penalty_window = req.sampling.penalty_window, mtp_dynamic = mtp_dyn, pending = Some(pending));
             let ls = args!(SpecLoopState; cur_tok: cur_tok, cur_pos: prompt_ids.len(), max_gen: max_gen, stops: req.stop_tokens(),
                 sampler: None, recent: &mut recent, generated: &mut generated, stats: &mut stats);
-            let _ = run_spec_loop_auto(
+            let _ = run_spec_loop_constrained(
                 &mut (self, st),
                 &mut idx,
                 ls,
                 coupled.as_mut(),
+                mask.as_mut(),
+                req.eos_id,
                 on_batch,
                 || false,
             )?;
@@ -832,16 +902,50 @@ impl CompiledEngine {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unified PromptLookup + Jump-Forward + Grammar-Masked MTP draft round"
+    )]
     fn mtp_draft_round(
         &mut self,
         st: &mut CompiledMtpState,
         ctx: &mut DraftRoundCtx<'_, '_, '_>,
     ) -> Result<Option<DraftedBurst>, EngineError> {
         let ctx_k = self.max_ctx.saturating_sub(ctx.cur_pos + 1);
+        if ctx.forced_len == 0 && st.lookup_cooldown == 0 {
+            let lookup_cap = (MAX_VERIFY_M - 1)
+                .min(ctx.rem_gen.saturating_sub(1))
+                .min(ctx_k);
+            let lk = ctx.try_prompt_lookup_draft(MAX_VERIFY_M - 1, lookup_cap);
+            if lk >= 2
+                && self
+                    .spec
+                    .mtp
+                    .as_ref()
+                    .is_some_and(|m| m.ctrl.allows_lookup(lk))
+            {
+                if let Some(pending) = st.pending.take() {
+                    self.flush_pending_mtp_to_kv(pending)?;
+                }
+                return Ok(Some(
+                    args!(DraftedBurst; k: lk, planned_k: lk, used_lookup: true),
+                ));
+            }
+        }
+        if ctx.forced_len > 2 {
+            // Avoid multi-step MTP self-roll across long forced spans; let Target jump-forward
+            // directly and deliver exact `h(f_r)` for the next round.
+            return Ok(None);
+        }
+        let slot_rem = (MAX_VERIFY_M - 1).saturating_sub(ctx.forced_len);
+        let rem_after = ctx.rem_gen.saturating_sub(ctx.forced_len + 1);
+        let ctx_after = self
+            .max_ctx
+            .saturating_sub(ctx.cur_pos + ctx.forced_len + 1);
         let (avail_k, budget_k, is_probe) = {
             let mtp = self.mtp_mut()?;
-            let ak = if ctx.rem_gen >= 2 && ctx_k >= 1 {
-                mtp.draft_k.min(ctx.rem_gen - 1).min(ctx_k)
+            let ak = if rem_after >= 1 && ctx_after >= 1 && slot_rem >= 1 {
+                mtp.draft_k.min(rem_after).min(ctx_after).min(slot_rem)
             } else {
                 0
             };
@@ -856,33 +960,76 @@ impl CompiledEngine {
         if budget_k == 0 {
             return Ok(None);
         }
-        let (td0, is_samp) = (
+        let (td0, is_samp, has_mask) = (
             Instant::now(),
             ctx.coupled.is_some() || ctx.sampler.is_some(),
+            ctx.has_mask(),
         );
         if ctx.coupled.is_none() && ctx.sampler.is_some() {
             copy_recent_window(&mut st.draft_rec, ctx.recent, st.penalty_window);
+            if ctx.forced_len > 0 && st.penalty_window > 0 {
+                st.draft_rec
+                    .extend_from_slice(&ctx.batch[1..=ctx.forced_len]);
+            }
+        }
+        if has_mask {
+            ctx.begin_masked_draft();
         }
         let pending = st
             .pending
             .take()
             .ok_or_else(|| EngineError::Runtime("missing pending MTP sync".into()))?;
         let mut greedy_top1 = (0i32, 0.0f32);
-        let mut cur_h = self.sync_pending_mtp_and_draft_first(
-            pending,
-            st.draft_readout(is_samp, &mut greedy_top1),
-        )?;
+        let mut cur_h = if ctx.forced_len == 0 {
+            let mask_words = ctx.current_draft_bitmask().map(<[u32]>::to_vec);
+            self.sync_pending_mtp_and_draft_first(
+                pending,
+                st.draft_readout(is_samp, mask_words.as_deref(), &mut greedy_top1),
+            )?
+        } else {
+            self.sync_pending_mtp_and_draft_first(pending, MtpReadout::None)?
+        };
         st.last_d1_ms = ms_since(td0);
         let committed_pos = self.spec.mtp.as_ref().map_or(0, |m| m.seq_pos);
+        let (mut d_ms, mut d_steps, mut to_b) = (0.0f64, 0usize, true);
+        if ctx.forced_len > 0 {
+            for f_idx in 0..ctx.forced_len {
+                let is_last_forced = f_idx + 1 == ctx.forced_len;
+                let mask_words = is_last_forced
+                    .then(|| ctx.current_draft_bitmask().map(<[u32]>::to_vec))
+                    .flatten();
+                let readout = if is_last_forced {
+                    st.draft_readout(is_samp, mask_words.as_deref(), &mut greedy_top1)
+                } else {
+                    MtpReadout::None
+                };
+                let (ts0, out_h) = (
+                    Instant::now(),
+                    if to_b {
+                        self.ws.d_mtp_h_b
+                    } else {
+                        self.ws.d_mtp_h_a
+                    },
+                );
+                let _ = self.forward_mtp_device(
+                    &[ctx.batch[1 + f_idx]],
+                    cur_h,
+                    out_h,
+                    committed_pos + f_idx,
+                    readout,
+                )?;
+                (d_ms, d_steps, cur_h, to_b) = (d_ms + ms_since(ts0), d_steps + 1, out_h, !to_b);
+            }
+        }
         ctx.batch[0] = ctx.cur_tok;
-        let (mut k, mut d_ms, mut d_steps, mut sess, mut to_b) =
-            (0usize, 0.0f64, 0usize, MtpDraftSession::new(), true);
+        let (mut k, mut sess) = (0usize, MtpDraftSession::new());
         for step in 0..budget_k {
             if step > 0 {
-                let prev = ctx.batch[step];
+                let prev = ctx.batch[ctx.forced_len + step];
                 if ctx.stops.contains(prev) {
                     break;
                 }
+                let mask_words = ctx.current_draft_bitmask().map(<[u32]>::to_vec);
                 let (ts0, out_h) = (
                     Instant::now(),
                     if to_b {
@@ -895,12 +1042,12 @@ impl CompiledEngine {
                     &[prev],
                     cur_h,
                     out_h,
-                    committed_pos + step - 1,
-                    st.draft_readout(is_samp, &mut greedy_top1),
+                    committed_pos + ctx.forced_len + step - 1,
+                    st.draft_readout(is_samp, mask_words.as_deref(), &mut greedy_top1),
                 )?;
                 (d_ms, d_steps, cur_h, to_b) = (d_ms + ms_since(ts0), d_steps + 1, out_h, !to_b);
             }
-            let (tok, prob) = if is_samp {
+            let (tok, prob) = if is_samp || has_mask {
                 sample_mtp_topk_draft(
                     ctx,
                     step,
@@ -921,7 +1068,14 @@ impl CompiledEngine {
             if dec == DraftStepDecision::StopDrop {
                 break;
             }
-            (ctx.batch[step + 1], st.round_probs[step], k) = (tok, prob, step + 1);
+            (
+                ctx.batch[ctx.forced_len + step + 1],
+                st.round_probs[step],
+                k,
+            ) = (tok, prob, step + 1);
+            if has_mask && !ctx.commit_masked_draft_token(tok) {
+                break;
+            }
             if dec == DraftStepDecision::StopKeep {
                 break;
             }
@@ -935,11 +1089,14 @@ impl CompiledEngine {
         ))
     }
 
-    fn mtp_prepare_target_only_topk(
+    fn mtp_prepare_target_only_topk_masked(
         &mut self,
         st: &mut CompiledMtpState,
         cur_tok: i32,
         pos: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
         st.pending = match st.pending.take() {
             Some(PendingMtpSync::OnDeviceLastH {
@@ -950,7 +1107,79 @@ impl CompiledEngine {
                 pos_start: pos_start, tokens: tokens[..len].to_vec(), h_f16: self.copy_last_h_slice_d2h(0, len)?)),
             other => other,
         };
-        self.forward_wide_verify_topk64(&[cur_tok], pos, &mut st.d_vals, &mut st.d_ids)
+        self.forward_wide_verify_topk64_masked(&[cur_tok], pos, 0, prepare_mask, out_vals, out_ids)
+    }
+
+    fn mtp_prepare_target_only_topk(
+        &mut self,
+        st: &mut CompiledMtpState,
+        cur_tok: i32,
+        pos: usize,
+    ) -> Result<(), EngineError> {
+        let mut vals = [0.0f32; LM_VERIFY_TOPK];
+        let mut ids = [0i32; LM_VERIFY_TOPK];
+        self.mtp_prepare_target_only_topk_masked(
+            st,
+            cur_tok,
+            pos,
+            &mut |_| None,
+            &mut vals,
+            &mut ids,
+        )?;
+        (st.d_vals, st.d_ids) = (vals, ids);
+        Ok(())
+    }
+
+    fn mtp_ingest_forced_chunk(
+        &mut self,
+        st: &mut CompiledMtpState,
+        tokens: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        if let Some(pending) = st.pending.take() {
+            self.flush_pending_mtp_to_kv(pending)?;
+        }
+        let (dim, dim_b, chunk_m, total, ws) = (
+            self.cfg.hidden_size as usize,
+            (self.cfg.hidden_size as usize) * 2,
+            self.prefill_chunk_m,
+            tokens.len(),
+            self.ws,
+        );
+        let (mut off, mut has_carry) = (0usize, false);
+        while off < total {
+            let end = (off + chunk_m).min(total);
+            let (chunk, m, is_last) = (&tokens[off..end], end - off, end == total);
+            let _ = self.run_wide_trunk_and_readout(chunk, pos_start + off, true, false, &[])?;
+            if has_carry {
+                self.copy_ws_d2d(ws.d_mtp_h_b, ws.d_mtp_h_a, dim_b)?;
+                if m > 1 {
+                    self.copy_ws_d2d(ws.d_norm, ws.d_mtp_h_a.offset_bytes(dim_b), (m - 1) * dim_b)?;
+                }
+                self.prefill_mtp_kv_only(chunk, ws.d_mtp_h_a, pos_start + off - 1)?;
+            } else if m > 1 {
+                self.prefill_mtp_kv_only(&chunk[1..], ws.d_norm, pos_start + off)?;
+            }
+            if is_last {
+                self.lm_topk64_masked(
+                    ws.d_norm.offset_bytes((m - 1) * dim_b),
+                    1,
+                    dim,
+                    prepare_mask,
+                    out_vals,
+                    out_ids,
+                )?;
+                st.forced_last_h = Some(self.copy_last_h_slice_d2h(m - 1, 1)?);
+            } else {
+                self.copy_ws_d2d(ws.d_norm.offset_bytes((m - 1) * dim_b), ws.d_mtp_h_b, dim_b)?;
+                has_carry = true;
+            }
+            off = end;
+        }
+        Ok(true)
     }
 
     fn mtp_commit_or_rollback(
@@ -973,16 +1202,26 @@ impl CompiledEngine {
 
     fn mtp_on_spec_round_complete(
         &mut self,
-        st: &CompiledMtpState,
+        st: &mut CompiledMtpState,
         s: &RoundReport,
         stats: &mut SpeculativeStats,
     ) {
         stats.total_draft_proposed += s.k;
         stats.total_draft_accepted += s.accepted;
         stats.k_choice_counts[s.k.min(8)] += 1;
+        if s.used_lookup {
+            stats.lookup_rounds += 1;
+            stats.lookup_accepted += s.accepted;
+            st.lookup_cooldown = if s.accepted == 0 { 2 } else { 0 };
+            if let Some(mtp) = self.spec.mtp.as_mut() {
+                mtp.ctrl.observe_lookup_round(s.k, s.accepted, s.verify_ms);
+            }
+            return;
+        }
+        st.lookup_cooldown = st.lookup_cooldown.saturating_sub(1);
         if let Some(mtp) = self.spec.mtp.as_mut() {
             mtp.ctrl.observe_spec_round(
-                &st.round_probs[..s.k],
+                &st.round_probs[..s.k.min(NEMOCHONK_MTP_MAX_K)],
                 s.accepted,
                 st.last_d1_ms,
                 st.last_d_self_ms,
@@ -1010,6 +1249,8 @@ struct CompiledMtpState {
     penalty_window: usize,
     mtp_dynamic: bool,
     pending: Option<PendingMtpSync>,
+    forced_last_h: Option<Vec<u8>>,
+    lookup_cooldown: usize,
     draft_rec: Vec<i32>,
     d_vals: [f32; LM_VERIFY_TOPK],
     d_ids: [i32; LM_VERIFY_TOPK],
@@ -1023,15 +1264,23 @@ struct CompiledMtpState {
 
 impl Default for CompiledMtpState {
     fn default() -> Self {
-        args!(Self; penalty_window: 0, mtp_dynamic: false, pending: None, draft_rec: Vec::new(),
+        args!(Self; penalty_window: 0, mtp_dynamic: false, pending: None, forced_last_h: None,
+            lookup_cooldown: 0, draft_rec: Vec::new(),
             d_vals: [0.0; LM_VERIFY_TOPK], d_ids: [0; LM_VERIFY_TOPK], round_probs: [0.0; NEMOCHONK_MTP_MAX_K],
             last_avail_k: 0, last_is_probe: false, last_d1_ms: 0.0, last_d_self_ms: 0.0, last_d_self_steps: 0)
     }
 }
 
 impl CompiledMtpState {
-    fn draft_readout<'a>(&'a mut self, is_samp: bool, top1: &'a mut (i32, f32)) -> MtpReadout<'a> {
-        if is_samp {
+    fn draft_readout<'a>(
+        &'a mut self,
+        is_samp: bool,
+        mask_words: Option<&'a [u32]>,
+        top1: &'a mut (i32, f32),
+    ) -> MtpReadout<'a> {
+        if let Some(words) = mask_words {
+            MtpReadout::MaskedTopK64(&mut self.d_vals, &mut self.d_ids, words)
+        } else if is_samp {
             MtpReadout::TopK64(&mut self.d_vals, &mut self.d_ids)
         } else {
             MtpReadout::GreedyTop1(top1)
@@ -1059,6 +1308,75 @@ impl SpecSession for (&mut CompiledEngine, CompiledMtpState) {
         vi: &mut [i32],
     ) -> Result<(), EngineError> {
         self.0.forward_wide_verify_topk64(b, p, vv, vi)
+    }
+    fn verify_batch_masked(
+        &mut self,
+        b: &[i32],
+        p: usize,
+        skip: usize,
+        _g: bool,
+        prep: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        vv: &mut [f32],
+        vi: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.0
+            .forward_wide_verify_topk64_masked(b, p, skip, prep, vv, vi)
+    }
+    fn prepare_forced_only_verify(&mut self, _cur_tok: i32) -> Result<(), EngineError> {
+        if let Some(pending) = self.1.pending.take() {
+            self.0.flush_pending_mtp_to_kv(pending)?;
+        }
+        Ok(())
+    }
+    fn ingest_forced_chunk(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        self.0.mtp_ingest_forced_chunk(
+            &mut self.1,
+            tokens,
+            pos_start,
+            prepare_mask,
+            out_vals,
+            out_ids,
+        )
+    }
+    fn finish_forced_chunk(
+        &mut self,
+        pos_last_forced: usize,
+        next_tok: i32,
+    ) -> Result<(), EngineError> {
+        let h_f16 = self
+            .1
+            .forced_last_h
+            .take()
+            .ok_or_else(|| EngineError::Runtime("missing forced_last_h".into()))?;
+        self.1.pending = Some(
+            args!(PendingMtpSync::OnHost; pos_start: pos_last_forced, tokens: vec![next_tok], h_f16: h_f16),
+        );
+        Ok(())
+    }
+    fn decode_target_only_masked_topk64(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        self.0.mtp_prepare_target_only_topk_masked(
+            &mut self.1,
+            cur_tok,
+            pos,
+            prepare_mask,
+            out_vals,
+            out_ids,
+        )?;
+        Ok(true)
     }
     fn commit_or_rollback(
         &mut self,
@@ -1089,7 +1407,7 @@ impl SpecSession for (&mut CompiledEngine, CompiledMtpState) {
         Ok(c.sample_from_topk(p, &self.1.d_vals, &self.1.d_ids))
     }
     fn on_spec_round_complete(&mut self, s: &RoundReport, stats: &mut SpeculativeStats) {
-        self.0.mtp_on_spec_round_complete(&self.1, s, stats);
+        self.0.mtp_on_spec_round_complete(&mut self.1, s, stats);
     }
     fn on_target_only_step(&mut self, ms: f64, _t: i32, _p: usize, stats: &mut SpeculativeStats) {
         self.0.mtp_on_target_only_step(&self.1, ms, stats);

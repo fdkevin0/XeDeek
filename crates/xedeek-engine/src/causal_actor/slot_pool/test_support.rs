@@ -28,6 +28,7 @@ pub(crate) struct FakeBatchBackend {
     pub(crate) l1_invalidations: usize,
     pub(crate) allow_l1_calls: Vec<(usize, bool)>,
     pub(crate) prefill_chunks: Vec<(usize, usize, usize)>,
+    pub(crate) masked_prefill_chunks: Vec<(usize, usize, usize)>,
     pub(crate) decode_batches: Vec<Vec<(usize, i32, usize)>>,
     pub(crate) verify_calls: Vec<(usize, usize, Vec<i32>)>,
     pub(crate) active_multimodal: Vec<Option<usize>>,
@@ -46,6 +47,7 @@ impl FakeBatchBackend {
             l1_invalidations: 0,
             allow_l1_calls: Vec::new(),
             prefill_chunks: Vec::new(),
+            masked_prefill_chunks: Vec::new(),
             decode_batches: Vec::new(),
             verify_calls: Vec::new(),
             active_multimodal: vec![None; max_slots],
@@ -60,6 +62,26 @@ impl FakeBatchBackend {
     pub(crate) fn set_vocab(&mut self, vocab: Vec<Vec<u8>>, logits: Vec<f32>) {
         self.structured_cache.set_vocab_pieces(Arc::new(vocab));
         self.scripted_logits = logits;
+    }
+
+    fn fill_masked_row(&self, row_mask: Option<&[u32]>, out_vals: &mut [f32], out_ids: &mut [i32]) {
+        out_vals[..LM_VERIFY_TOPK].fill(f32::NEG_INFINITY);
+        out_ids[..LM_VERIFY_TOPK].fill(-1);
+        let mut cands: Vec<(f32, i32)> = self
+            .scripted_logits
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| {
+                row_mask
+                    .is_none_or(|rm| rm.get(i >> 5).is_some_and(|&w| ((w >> (i & 31)) & 1) != 0))
+            })
+            .map(|(i, &v)| (v, i as i32))
+            .collect();
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (k, &(v, id)) in cands.iter().take(LM_VERIFY_TOPK).enumerate() {
+            out_vals[k] = v;
+            out_ids[k] = id;
+        }
     }
 }
 
@@ -178,6 +200,26 @@ impl BatchSlotBackend for FakeBatchBackend {
             (want_logits && !self.scripted_logits.is_empty()).then(|| self.scripted_logits.clone());
         Ok((100 + slot as i32, logits))
     }
+    fn prefill_chunk_slot_masked_topk64(
+        &mut self,
+        slot: usize,
+        toks: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        if self.scripted_logits.is_empty() {
+            return Ok(false);
+        }
+        self.kv.ensure_tokens(slot, pos_start + toks.len())?;
+        self.masked_prefill_chunks
+            .push((slot, pos_start, toks.len()));
+        let mut mask_buf = Vec::new();
+        let stride = prepare_mask(&mut mask_buf);
+        self.fill_masked_row(stride.map(|s| &mask_buf[..s]), out_topk_vals, out_topk_ids);
+        Ok(true)
+    }
     fn create_structured_mask(
         &mut self,
         mode: &ResponseFormatMode,
@@ -226,18 +268,11 @@ impl BatchSlotBackend for FakeBatchBackend {
                 out_topk_ids[base] = inp.tok_id + 1;
                 continue;
             }
-            let mut cands: Vec<(f32, i32)> = self
-                .scripted_logits
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| ((row_mask[i >> 5] >> (i & 31)) & 1) != 0)
-                .map(|(i, &v)| (v, i as i32))
-                .collect();
-            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            for (k, &(v, id)) in cands.iter().take(LM_VERIFY_TOPK).enumerate() {
-                out_topk_vals[base + k] = v;
-                out_topk_ids[base + k] = id;
-            }
+            self.fill_masked_row(
+                Some(row_mask),
+                &mut out_topk_vals[base..base + LM_VERIFY_TOPK],
+                &mut out_topk_ids[base..base + LM_VERIFY_TOPK],
+            );
         }
         self.decode_batches.push(rec);
         Ok(())

@@ -3,7 +3,9 @@
 use xedeek_runtime::api::TokenBatch;
 use xedeek_runtime::sampler::DraftDist;
 
-use crate::causal_target::{send_stream_event, SpeculativeStats, MAX_VERIFY_M};
+use crate::causal_target::{
+    requires_full_logits, send_stream_event, SpeculativeStats, MAX_VERIFY_M,
+};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::EngineError;
 
@@ -59,6 +61,16 @@ impl DecodeScratch {
             if remaining_budget == 0 {
                 break;
             }
+            if self.try_step_slot_jump_forward(
+                slots,
+                backend,
+                slot_id,
+                n_dec,
+                batch,
+                &mut remaining_budget,
+            ) {
+                continue;
+            }
             let slot_budget = remaining_budget.saturating_sub(n_dec - idx - 1).max(1);
             match try_propose_slot_spec(slots, backend, slot_id, slot_budget, max_ctx) {
                 Some(Ok(prop)) => {
@@ -111,6 +123,199 @@ impl DecodeScratch {
         if decode_count > 0 {
             self.execute_decode_batch(slots, backend, &decode_inputs[..decode_count]);
         }
+    }
+
+    fn ingest_slot_forced_span<G>(
+        &mut self,
+        slots: &mut [Option<ActiveSlot<G>>],
+        backend: &mut impl BatchSlotBackend,
+        slot_id: usize,
+        ingest: &[i32],
+        pos: usize,
+    ) -> Option<i32> {
+        let chunk_cap = backend.max_prefill_chunk_m().max(1);
+        let mut off = 0usize;
+        let mut next_tok = 0i32;
+        while off < ingest.len() {
+            let end = (off + chunk_cap).min(ingest.len());
+            let chunk = &ingest[off..end];
+            if end < ingest.len() {
+                if let Err(err) =
+                    backend.prefill_chunk_slot(slot_id, chunk, pos + off, false, false)
+                {
+                    if let Some(failed) = slots[slot_id].take() {
+                        failed.fail(backend, err);
+                    }
+                    return None;
+                }
+                off = end;
+                continue;
+            }
+            let mut mask_words = Vec::new();
+            let mask_stride = slots[slot_id]
+                .as_mut()
+                .and_then(ActiveSlot::active_bitmask_u32)
+                .map(|w| {
+                    mask_words.extend_from_slice(w);
+                    w.len()
+                });
+            let masked_res = backend.prefill_chunk_slot_masked_topk64(
+                slot_id,
+                chunk,
+                pos + off,
+                &mut |dst| {
+                    let stride = mask_stride?;
+                    dst.clear();
+                    dst.extend_from_slice(&mask_words);
+                    Some(stride)
+                },
+                &mut self.topk_vals[..LM_VERIFY_TOPK],
+                &mut self.topk_ids[..LM_VERIFY_TOPK],
+            );
+            match masked_res {
+                Ok(true) => {
+                    if let Some(slot) = slots[slot_id].as_mut() {
+                        next_tok = slot.sample_masked_topk(
+                            &self.topk_vals[..LM_VERIFY_TOPK],
+                            &self.topk_ids[..LM_VERIFY_TOPK],
+                        );
+                    }
+                }
+                Ok(false) => {
+                    match backend.prefill_chunk_slot(slot_id, chunk, pos + off, true, true) {
+                        Ok((argmax, logits_opt)) => {
+                            if let Some(slot) = slots[slot_id].as_mut() {
+                                next_tok = match logits_opt {
+                                    Some(logits) => slot.sample_masked_logits(logits),
+                                    None => argmax,
+                                };
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(failed) = slots[slot_id].take() {
+                                failed.fail(backend, err);
+                            }
+                            return None;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(failed) = slots[slot_id].take() {
+                        failed.fail(backend, err);
+                    }
+                    return None;
+                }
+            }
+            off = end;
+        }
+        Some(next_tok)
+    }
+
+    fn try_step_slot_jump_forward<G>(
+        &mut self,
+        slots: &mut [Option<ActiveSlot<G>>],
+        backend: &mut impl BatchSlotBackend,
+        slot_id: usize,
+        n_dec: usize,
+        batch: &mut StepBatch,
+        remaining_budget: &mut usize,
+    ) -> bool {
+        let max_ctx = backend.max_ctx();
+        let min_forced = if n_dec > 1 { 2 } else { 1 };
+        let (cur_tok, pos, forced, terminated) = {
+            let Some(slot) = slots[slot_id].as_mut() else {
+                return false;
+            };
+            if !slot.has_grammar_mask() || requires_full_logits(&slot.req.sampling) {
+                return false;
+            }
+            let SlotPhase::Decoding { cur_tok, pos, .. } = slot.phase else {
+                return false;
+            };
+            let (forced, terminated) = slot.harvest_forced_tokens(max_ctx, min_forced);
+            if forced.is_empty() {
+                return false;
+            }
+            (cur_tok, pos, forced, terminated)
+        };
+        let Some(slot) = slots[slot_id].as_mut() else {
+            return true;
+        };
+        slot.metrics.generated.extend_from_slice(&forced);
+        if slot.sampler.is_some() {
+            slot.recent.extend_from_slice(&forced);
+        }
+        slot.observe_committed(&forced);
+        let send_err = !send_stream_event(
+            &slot.tx,
+            TokenBatch::from_tokens(forced.clone()),
+            &slot.cancel,
+        );
+        let cancelled = send_err || slot.cancel.is_cancelled();
+        if cancelled || terminated {
+            if let Some(done) = slots[slot_id].take() {
+                done.finish(backend, cancelled);
+            }
+            return true;
+        }
+        let mut ingest = Vec::with_capacity(1 + forced.len());
+        ingest.push(cur_tok);
+        ingest.extend_from_slice(&forced);
+        let Some(next_tok) = self.ingest_slot_forced_span(slots, backend, slot_id, &ingest, pos)
+        else {
+            return true;
+        };
+        let consumed = ingest.len();
+        *remaining_budget = remaining_budget.saturating_sub(consumed);
+        batch.total_tokens += consumed;
+        batch.items.push(StepItem {
+            slot_id,
+            kind: StepItemKind::Prefill {
+                pos_start: pos,
+                len: consumed,
+                is_last: true,
+                hit_checkpoint: false,
+            },
+        });
+        let Some(slot) = slots[slot_id].as_mut() else {
+            return true;
+        };
+        slot.metrics.generated.push(next_tok);
+        if slot.sampler.is_some() {
+            slot.recent.push(next_tok);
+        }
+        slot.observe_committed(&[next_tok]);
+        let send_err = !send_stream_event(
+            &slot.tx,
+            TokenBatch::from_tokens(vec![next_tok]),
+            &slot.cancel,
+        );
+        backend.mark_slot_step_emitted(slot_id);
+        if let Some(stats) = slot.spec_stats.as_mut() {
+            stats.verify_rounds += 1;
+            stats.total_emitted += 1 + forced.len();
+            stats.k_choice_counts[forced.len().min(8)] += 1;
+        } else if let SlotPhase::Decoding { decode_steps, .. } = &mut slot.phase {
+            *decode_steps += 1;
+            slot.metrics.k_hist[forced.len().min(8)] += 1;
+        }
+        let next_pos = pos + consumed;
+        if let SlotPhase::Decoding { cur_tok, pos, .. } = &mut slot.phase {
+            *cur_tok = next_tok;
+            *pos = next_pos;
+        }
+        let cancelled = send_err || slot.cancel.is_cancelled();
+        if cancelled
+            || slot.req.is_eos_token(next_tok)
+            || (!slot.req.has_eos() && slot.is_grammar_complete())
+            || slot.metrics.generated.len() >= slot.max_gen
+            || next_pos >= max_ctx
+        {
+            if let Some(done) = slots[slot_id].take() {
+                done.finish(backend, cancelled);
+            }
+        }
+        true
     }
 
     fn execute_spec_verify<G>(

@@ -965,6 +965,10 @@ pub enum CustomSpecRunOutcome {
 pub trait CustomSpecRunner<T>: Send + 'static {
     /// Device VRAM consumed by the speculative drafter.
     fn vram_bytes(&self) -> u64;
+    /// Returns `true` when this runner supports GPU-masked structured output + Jump-Forward.
+    fn supports_structured_output(&self) -> bool {
+        false
+    }
     /// Runs interruptible speculative generation on Slot `0`.
     fn run_interruptible(
         &mut self,
@@ -974,6 +978,23 @@ pub trait CustomSpecRunner<T>: Send + 'static {
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
         should_yield: &mut dyn FnMut() -> bool,
     ) -> Result<CustomSpecRunOutcome, EngineError>;
+    /// Runs interruptible speculative generation with an optional [`StructuredOutputMask`].
+    fn run_interruptible_constrained(
+        &mut self,
+        target: &mut T,
+        req: &GenerateRequest,
+        max_gen: usize,
+        mask: Option<StructuredOutputMask>,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<CustomSpecRunOutcome, EngineError> {
+        if mask.is_none() {
+            return self.run_interruptible(target, req, max_gen, on_batch, should_yield);
+        }
+        Err(EngineError::Runtime(
+            "constrained speculative decoding not supported by this runner".into(),
+        ))
+    }
 }
 
 /// Hardware-backed causal language model target managed by `ManagedCausalEngine`.
@@ -1070,6 +1091,10 @@ pub trait CausalTarget: Send + 'static {
     fn has_custom_speculative(&self) -> bool {
         false
     }
+    /// Returns `true` when target's custom speculative drafter supports [`StructuredOutputMask`].
+    fn supports_constrained_custom_speculative(&self) -> bool {
+        false
+    }
     /// Runs target-owned speculative generation when [`Self::has_custom_speculative`] is `true`.
     fn generate_custom_speculative(
         &mut self,
@@ -1077,6 +1102,19 @@ pub trait CausalTarget: Send + 'static {
         _max_gen: usize,
         _on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Option<CustomSpecOutput>, EngineError> {
+        Ok(None)
+    }
+    /// Runs target-owned speculative generation with an optional [`StructuredOutputMask`].
+    fn generate_custom_speculative_constrained(
+        &mut self,
+        req: &GenerateRequest,
+        max_gen: usize,
+        mask: Option<StructuredOutputMask>,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<Option<CustomSpecOutput>, EngineError> {
+        if mask.is_none() {
+            return self.generate_custom_speculative(req, max_gen, on_batch);
+        }
         Ok(None)
     }
 
@@ -1145,6 +1183,23 @@ pub trait CausalTarget: Send + 'static {
                 "multi-slot prefill_chunk_slot not supported".into(),
             ))
         }
+    }
+
+    /// Prefills `chunk_ids` into `slot` starting at `pos_start`, skipping `lm_head` on interior
+    /// tokens and computing GPU-masked Top-64 logits only on the final token (`chunk_ids.last()`).
+    ///
+    /// Returns `Ok(true)` when executed via GPU Top-64, or `Ok(false)` to fall back to
+    /// `prefill_chunk_slot(..., true, true)` + CPU masking.
+    fn prefill_chunk_slot_masked_topk64(
+        &mut self,
+        _slot: usize,
+        _chunk_ids: &[i32],
+        _pos_start: usize,
+        _prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        _out_topk_vals: &mut [f32],
+        _out_topk_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        Ok(false)
     }
 
     /// Attaches per-slot multimodal embeddings and M-RoPE geometry for `slot`.
@@ -1626,6 +1681,12 @@ impl ConstrainedSampler {
         self.mask
             .as_ref()
             .is_some_and(StructuredOutputMask::is_complete)
+    }
+
+    /// Flushes any pending grammar advance and returns mutable access to the mask plus `eos_id`.
+    pub(crate) fn flush_mask_mut(&mut self) -> (Option<&mut StructuredOutputMask>, i32) {
+        self.flush_pending();
+        (self.mask.as_mut(), self.eos_id)
     }
 
     /// Builds a [`TokenBatch`] carrying a single sampled token and its optional [`TokenLogprob`].

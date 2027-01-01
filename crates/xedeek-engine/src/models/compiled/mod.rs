@@ -95,6 +95,8 @@ pub(crate) const GPT_OSS_SWIGLU_ALPHA: f32 = 1.702;
 pub(crate) const NEMOCHONK_PREFILL_CHUNK_M: usize = 128;
 pub(crate) const NEMOCHONK_MAX_TOPK: usize = 16;
 pub(crate) const NEMOCHONK_MTP_MAX_K: usize = 3;
+/// Maximum speculative verify draft count (`M = 1 + K <= MAX_VERIFY_M`) for WideResidual targets.
+pub(crate) const WIDE_VERIFY_MAX_K: usize = MAX_VERIFY_M - 1;
 /// Compressed MLA KV latent rank (`512`).
 pub const MLA_KV_LORA_RANK: usize = 512;
 /// Compressed MLA RoPE head dimension (`64`).
@@ -238,6 +240,8 @@ pub struct CompiledLoadOptions {
     pub mtp_draft_k: usize,
     /// Dynamic draft-length policy for embedded MTP (`Calibrated` by default).
     pub mtp_adaptive_k: AdaptiveKMode,
+    /// Enable zero-VRAM 4-gram `PromptLookupIndex` + MTP hybrid drafting (`true` by default).
+    pub use_prompt_lookup: bool,
     /// Layer-1 PLE N-gram table backing mode (`Bf16Direct` zero-copy HF mmap by default).
     pub ple_quant: PleRamQuant,
     /// Enable non-uniform water-filled hot slot capacities across MoE layers.
@@ -269,6 +273,7 @@ impl Default for CompiledLoadOptions {
             vram_extra_reserve_bytes: 0, enable_eplb: true, cpu_threads: 0, rewind_keep: RewindKeepConfig::default(), dc_box: None,
             zero_host_kv: false, moe_top_p: 1.0, moe_min_k: 8, graph_replay_policy: GraphReplayPolicy::Auto,
             load_mtp: true, mtp_draft_k: NEMOCHONK_MTP_MAX_K, mtp_adaptive_k: AdaptiveKMode::Calibrated,
+            use_prompt_lookup: true,
             ple_quant: PleRamQuant::Bf16Direct, nonuniform_slots: true, prefill_parity: PrefillParityMode::Fast,
             pcie_miss_cap: MAX_PCIE_MISSES, cold_expert_spill_dir: None,
             cold_expert_backing: ColdExpertBackingOverride::Auto, qsa_nvme_threshold_tokens: None,
@@ -741,6 +746,7 @@ pub(crate) struct EmbeddedMtpState {
     pub(crate) seq_pos: usize,
     pub(crate) ctrl: MtpAdaptiveKController,
     pub(crate) draft_k: usize,
+    pub(crate) use_prompt_lookup: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -617,6 +617,7 @@ fn build_compiled_options(
         load_mtp,
         mtp_draft_k: cfg.spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
         mtp_adaptive_k: spec_cfg.adaptive_k,
+        use_prompt_lookup: spec_cfg.use_prompt_lookup,
         ple_quant,
         cold_expert_spill_dir: Some(cfg.xdg.cache_dir.clone()),
         cold_expert_backing: ColdExpertBackingOverride::parse_env(

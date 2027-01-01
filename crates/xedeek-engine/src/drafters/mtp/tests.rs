@@ -62,6 +62,8 @@ fn mtp_resumes_after_local_kv_exhaustion() -> Result<(), EngineError> {
         mtp: Box::new(mtp),
         mtp_ctrl: Box::new(MtpAdaptiveKController::new(AdaptiveKMode::Off, 1)),
         vws: VerifyWorkspace::new(),
+        lookup: crate::policy::PromptLookupIndex::new(),
+        use_prompt_lookup: false,
     };
     let (ids, stats) = decoder.generate(&mut model, &prompt, 16, -1, &SamplingParams::greedy())?;
     assert_eq!(ids.len(), 16);

@@ -9,26 +9,27 @@ use std::time::Instant;
 
 use xedeek_model_io::dir_has_embedded_mtp;
 use xedeek_runtime::api::{GenerateRequest, PromptCachePlan, StopTokens};
-use xedeek_runtime::sampler::{SamplingParams, TokenSampler};
+use xedeek_runtime::sampler::{SamplingParams, StructuredOutputMask, TokenSampler};
 
 use self::runner::{
     EmbeddedMtpRunner, MtpDraftOutput, MtpReadoutMode, MtpTargetHcSrc, MTP_MAX_DRAFT_K,
 };
 use crate::causal_target::{
     AdaptiveKMode, CausalTarget, CustomSpecRunOutcome, CustomSpecRunner, SpecDecodeConfig,
-    SpeculativeStats,
+    SpeculativeStats, MAX_VERIFY_M,
 };
 use crate::lm_head::BatchLmOut;
 use crate::models::compiled::ops::dhc_exec::SingleTokenDecodeOpts;
 use crate::models::compiled::ops::mtp_verify::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::models::compiled::CompiledEngine;
+use crate::policy::PromptLookupIndex;
 use crate::prefix_cache::store::StagedSnapshot;
 use crate::spec_driver::{
     copy_recent_window, ms_since, prefill_tail_len, run_draft_backend,
-    run_draft_backend_interruptible, sample_mtp_topk_draft, sample_or_argmax, CommitAccounting,
-    CoupledSampler, DraftBackend, DraftPrefillOutcome, DraftRoundCtx, DraftRunReq,
-    DraftStepDecision, DraftedBurst, MtpAdaptiveKController, MtpDraftSession, RoundReport,
-    SpecIndexes, SpecSession, VerifyCommit,
+    run_draft_backend_interruptible_constrained, sample_mtp_topk_draft, sample_or_argmax,
+    CommitAccounting, CoupledSampler, DraftBackend, DraftPrefillOutcome, DraftRoundCtx,
+    DraftRunReq, DraftStepDecision, DraftedBurst, MtpAdaptiveKController, MtpDraftSession,
+    RoundReport, SpecIndexes, SpecSession, VerifyCommit,
 };
 use crate::telemetry::step_metrics::StepEvent;
 use crate::EngineError;
@@ -67,6 +68,8 @@ pub struct SpeculativeDecoder {
     pub(crate) mtp: Box<EmbeddedMtpRunner>,
     pub(crate) mtp_ctrl: Box<MtpAdaptiveKController>,
     pub(crate) vws: VerifyWorkspace,
+    pub(crate) lookup: PromptLookupIndex,
+    pub(crate) use_prompt_lookup: bool,
 }
 
 impl SpeculativeDecoder {
@@ -103,6 +106,8 @@ impl SpeculativeDecoder {
             mtp: Box::new(mtp),
             mtp_ctrl: Box::new(MtpAdaptiveKController::new(cfg.adaptive_k, dk)),
             vws: VerifyWorkspace::new(),
+            lookup: PromptLookupIndex::new(),
+            use_prompt_lookup: cfg.use_prompt_lookup,
         })
     }
 
@@ -149,14 +154,8 @@ impl SpeculativeDecoder {
             stops: stops.into(),
             sampling,
         };
-        let mut backend = self.make_backend(model, sampling, false);
-        let out = run_draft_backend(
-            &mut backend,
-            &mut SpecIndexes::disabled(),
-            &req,
-            max_new_tokens,
-            &mut on_batch,
-        )?;
+        let (mut backend, mut idx) = self.make_backend(model, sampling, false);
+        let out = run_draft_backend(&mut backend, &mut idx, &req, max_new_tokens, &mut on_batch)?;
         Ok((out.generated, out.stats))
     }
 
@@ -165,14 +164,15 @@ impl SpeculativeDecoder {
         model: &'a mut CompiledEngine,
         sampling: &SamplingParams,
         use_cache: bool,
-    ) -> EmbeddedMtpBackend<'a> {
+    ) -> (EmbeddedMtpBackend<'a>, SpecIndexes<'a>) {
+        self.lookup.reset();
         let dynamic = self.mtp_ctrl.is_enabled();
         let readout = match (sampling.is_pure_greedy(), dynamic) {
             (false, _) => MtpReadoutMode::TopK64,
             (true, true) => MtpReadoutMode::GreedyWithProb,
             (true, false) => MtpReadoutMode::GreedyArgmax,
         };
-        EmbeddedMtpBackend {
+        let backend = EmbeddedMtpBackend {
             mtp: &mut self.mtp,
             mtp_ctrl: &mut self.mtp_ctrl,
             vws: &mut self.vws,
@@ -182,13 +182,16 @@ impl SpeculativeDecoder {
             dynamic,
             readout,
             round: MtpRoundState::default(),
+            lookup_cooldown: 0,
             pend_toks: [0i32; 8],
             pend_len: 0,
             draft_rec: Vec::new(),
             allow_nvme: false,
             tail_argmax: None,
             staged_tail: None,
-        }
+        };
+        let idx = SpecIndexes::prompt_lookup_only(&mut self.lookup, self.use_prompt_lookup);
+        (backend, idx)
     }
 }
 
@@ -213,6 +216,7 @@ struct EmbeddedMtpBackend<'a> {
     dynamic: bool,
     readout: MtpReadoutMode,
     round: MtpRoundState,
+    lookup_cooldown: usize,
     pend_toks: [i32; 8],
     pend_len: usize,
     draft_rec: Vec<i32>,
@@ -228,24 +232,45 @@ impl EmbeddedMtpBackend<'_> {
         pos: usize,
         max_new_tokens: usize,
         mut sampler: Option<&mut TokenSampler>,
+        mask: Option<&StructuredOutputMask>,
         recent: &mut Vec<i32>,
     ) -> Result<(i32, i32), EngineError> {
-        let (argmax, logits) = if max_new_tokens == 1 {
-            self.model.prefill_dhc_with_hc(
-                prompt,
-                pos,
-                true,
-                sampler.is_some(),
-                |_, _, _| Ok(()),
-            )?
+        let want_logits = sampler.is_some() || mask.is_some();
+        let (argmax, mut logits) = if max_new_tokens == 1 {
+            self.model
+                .prefill_dhc_with_hc(prompt, pos, true, want_logits, |_, _, _| Ok(()))?
         } else {
-            prefill_prompt_with_mtp(self.model, self.mtp, prompt, pos, sampler.is_some())?
+            prefill_prompt_with_mtp(self.model, self.mtp, prompt, pos, want_logits)?
         };
+        if let (Some(m), Some(ref mut l)) = (mask, logits.as_mut()) {
+            m.mask_logits(l);
+        }
         let token = sample_or_argmax(sampler.as_deref_mut(), argmax, logits, recent);
         if max_new_tokens > 1 && sampler.is_some() {
             recent.push(token);
         }
         Ok((token, argmax))
+    }
+
+    fn flush_pending_to_mtp(&mut self, cur_tok: i32) -> Result<(), EngineError> {
+        if self.pend_len > 0 {
+            let n = self.pend_len;
+            if self.mtp.remaining_ctx() >= n {
+                let hc = self.model.dhc_xhc_row_slice(0);
+                self.mtp
+                    .prefill_context(self.model, &self.pend_toks[..n], hc)?;
+            } else {
+                self.mtp.reset_context(true);
+            }
+            self.pend_len = 0;
+        } else if self.mtp.has_pending_hc() {
+            if self.mtp.remaining_ctx() >= 1 {
+                self.mtp.feed_pending_hc(self.model, cur_tok)?;
+            } else {
+                self.mtp.reset_context(true);
+            }
+        }
+        Ok(())
     }
 
     fn run_target_only_dhc(
@@ -279,29 +304,54 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
         self.model.max_ctx()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unified PromptLookup + Jump-Forward + Grammar-Masked DHC-4 MTP draft round"
+    )]
     fn draft_round(
         &mut self,
         ctx: &mut DraftRoundCtx<'_, '_, '_>,
     ) -> Result<Option<DraftedBurst>, EngineError> {
         self.round = MtpRoundState::default();
-        let (s0, ctx_k) = (
-            self.pend_len.max(1),
-            self.model.max_ctx().saturating_sub(ctx.cur_pos + 1),
-        );
+        let ctx_k = self.model.max_ctx().saturating_sub(ctx.cur_pos + 1);
+        if ctx.forced_len == 0 && self.lookup_cooldown == 0 {
+            let lookup_cap = (MAX_VERIFY_M - 1)
+                .min(ctx.rem_gen.saturating_sub(1))
+                .min(ctx_k);
+            let lk = ctx.try_prompt_lookup_draft(MAX_VERIFY_M - 1, lookup_cap);
+            if lk >= 2 && self.mtp_ctrl.allows_lookup(lk) {
+                self.flush_pending_to_mtp(ctx.cur_tok)?;
+                return Ok(Some(DraftedBurst {
+                    k: lk,
+                    planned_k: lk,
+                    used_lookup: true,
+                }));
+            }
+        }
+        if ctx.forced_len > 2 {
+            return Ok(None);
+        }
+        let s0 = self.pend_len.max(1) + ctx.forced_len;
+        let slot_rem = (MAX_VERIFY_M - 1).saturating_sub(ctx.forced_len);
+        let ctx_after = self
+            .model
+            .max_ctx()
+            .saturating_sub(ctx.cur_pos + ctx.forced_len + 1);
+        let rem_after = ctx.rem_gen.saturating_sub(ctx.forced_len + 1);
         let avail_k = match (
             self.mtp.remaining_ctx().checked_sub(s0),
-            ctx.rem_gen.checked_sub(1),
-            ctx_k,
+            rem_after,
+            ctx_after,
         ) {
-            (Some(rem), Some(g), c) if g >= 1 && c >= 1 => {
-                MTP_MAX_DRAFT_K.min(g).min(c).min(rem + 1)
+            (Some(rem), g, c) if g >= 1 && c >= 1 && slot_rem >= 1 => {
+                MTP_MAX_DRAFT_K.min(g).min(c).min(slot_rem).min(rem + 1)
             }
             _ => 0,
         };
         if avail_k == 0 || (self.pend_len == 0 && !self.mtp.has_pending_hc()) {
             return Ok(None);
         }
-        if self.dynamic && !self.mtp_ctrl.has_baseline_itl() {
+        if ctx.forced_len == 0 && self.dynamic && !self.mtp_ctrl.has_baseline_itl() {
             // Measure one pure M=1 target step to calibrate live baseline ITL while keeping MTP KV aligned.
             if self.pend_len == 0 && self.mtp.has_pending_hc() && self.mtp.remaining_ctx() >= 1 {
                 self.mtp.feed_pending_hc(self.model, ctx.cur_tok)?;
@@ -316,8 +366,16 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
             return Ok(None);
         }
         let td0 = Instant::now();
+        let has_mask = ctx.has_mask();
         if ctx.coupled.is_none() && ctx.sampler.is_some() {
             copy_recent_window(&mut self.draft_rec, ctx.recent, self.penalty_window);
+            if ctx.forced_len > 0 && self.penalty_window > 0 {
+                self.draft_rec
+                    .extend_from_slice(&ctx.batch[1..=ctx.forced_len]);
+            }
+        }
+        if has_mask {
+            ctx.begin_masked_draft();
         }
         let (src0, toks0) = if self.pend_len > 0 {
             (
@@ -327,24 +385,59 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
         } else {
             (MtpTargetHcSrc::Pending, std::slice::from_ref(&ctx.cur_tok))
         };
-        let mut first = Some(self.mtp.draft(self.model, toks0, src0, self.readout)?);
+        let mut first = if ctx.forced_len == 0 {
+            let mask_words = ctx.current_draft_bitmask().map(<[u32]>::to_vec);
+            Some(
+                self.mtp
+                    .draft(self.model, toks0, src0, self.readout, mask_words.as_deref())?,
+            )
+        } else {
+            self.mtp.step_no_readout(self.model, toks0, src0)?;
+            None
+        };
         self.round.d1_ms = ms_since(td0);
         self.pend_len = 0;
         let committed_kv = self.mtp.kv_len();
+        if ctx.forced_len > 0 {
+            for f_idx in 0..ctx.forced_len {
+                let f_tok = ctx.batch[1 + f_idx];
+                let ts0 = Instant::now();
+                if f_idx + 1 == ctx.forced_len {
+                    let mask_words = ctx.current_draft_bitmask().map(<[u32]>::to_vec);
+                    first = Some(self.mtp.draft(
+                        self.model,
+                        &[f_tok],
+                        MtpTargetHcSrc::SelfRow,
+                        self.readout,
+                        mask_words.as_deref(),
+                    )?);
+                } else {
+                    self.mtp
+                        .step_no_readout(self.model, &[f_tok], MtpTargetHcSrc::SelfRow)?;
+                }
+                self.round.d_self_ms += ms_since(ts0);
+                self.round.d_self_steps += 1;
+            }
+        }
         ctx.batch[0] = ctx.cur_tok;
         let (mut ak, mut session) = (0usize, MtpDraftSession::new());
         for step in 0..budget_k {
             let out = if let Some(o0) = first.take() {
                 o0
             } else {
-                let prev = ctx.batch[step];
+                let prev = ctx.batch[ctx.forced_len + step];
                 if !self.mtp.is_valid_draft_token(prev) || ctx.stops.contains(prev) {
                     break;
                 }
+                let mask_words = ctx.current_draft_bitmask().map(<[u32]>::to_vec);
                 let ts0 = Instant::now();
-                let o =
-                    self.mtp
-                        .draft(self.model, &[prev], MtpTargetHcSrc::SelfRow, self.readout)?;
+                let o = self.mtp.draft(
+                    self.model,
+                    &[prev],
+                    MtpTargetHcSrc::SelfRow,
+                    self.readout,
+                    mask_words.as_deref(),
+                )?;
                 self.round.d_self_ms += ms_since(ts0);
                 self.round.d_self_steps += 1;
                 o
@@ -370,7 +463,14 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
             if decision == DraftStepDecision::StopDrop {
                 break;
             }
-            (ctx.batch[step + 1], self.round.round_probs[step], ak) = (tok, prob, step + 1);
+            (
+                ctx.batch[ctx.forced_len + step + 1],
+                self.round.round_probs[step],
+                ak,
+            ) = (tok, prob, step + 1);
+            if has_mask && !ctx.commit_masked_draft_token(tok) {
+                break;
+            }
             if decision == DraftStepDecision::StopKeep {
                 break;
             }
@@ -410,6 +510,112 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
             self.model
                 .verify_batch_core(self.vws, batch, pos, BatchLmOut::TopK64(vvals, vids))
         }
+    }
+
+    fn verify_batch_masked(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        skip_lm_rows: usize,
+        _greedy: bool,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.model.verify_batch_core_masked(
+            self.vws,
+            batch,
+            pos,
+            skip_lm_rows,
+            prepare_mask,
+            vvals,
+            vids,
+        )
+    }
+
+    fn prepare_forced_only_verify(&mut self, cur_tok: i32) -> Result<(), EngineError> {
+        self.flush_pending_to_mtp(cur_tok)
+    }
+
+    fn ingest_forced_chunk(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        self.model.wait_pending_moe_promo()?;
+        self.flush_pending_to_mtp(tokens[0])?;
+        let chunk_cap = self.model.max_prefill_chunk_m().max(1);
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let end = (off + chunk_cap).min(tokens.len());
+            let chunk = &tokens[off..end];
+            let is_last = end == tokens.len();
+            if is_last {
+                self.model.prefill_dhc_chunk_slot_masked_topk64(
+                    0,
+                    chunk,
+                    pos_start + off,
+                    prepare_mask,
+                    out_vals,
+                    out_ids,
+                )?;
+            } else {
+                self.model
+                    .prefill_dhc_chunk_slot(0, chunk, pos_start + off, false, false)?;
+            }
+            if self.mtp.remaining_ctx() >= chunk.len() {
+                self.mtp.feed_pending_hc(self.model, chunk[0])?;
+                if chunk.len() > 1 {
+                    let hc = self.model.dhc_xhc_row_slice(0);
+                    self.mtp.prefill_context(self.model, &chunk[1..], hc)?;
+                }
+                self.mtp.save_last_target_hc(self.model, chunk.len() - 1)?;
+            } else {
+                self.mtp.reset_context(true);
+                self.mtp.save_last_target_hc(self.model, chunk.len() - 1)?;
+            }
+            off = end;
+        }
+        self.pend_len = 0;
+        self.mtp.observe_target_tokens(&tokens[1..]);
+        Ok(true)
+    }
+
+    fn finish_forced_chunk(
+        &mut self,
+        _pos_last_forced: usize,
+        next_tok: i32,
+    ) -> Result<(), EngineError> {
+        self.mtp.observe_target_tokens(&[next_tok]);
+        Ok(())
+    }
+
+    fn decode_target_only_masked_topk64(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        self.model.wait_pending_moe_promo()?;
+        self.model.forward_dhc_batch_decode_masked(
+            &[0],
+            &[cur_tok],
+            &[pos],
+            prepare_mask,
+            out_vals,
+            out_ids,
+        )?;
+        if !self.round.keep_mtp_kv {
+            self.mtp.reset_context(true);
+        }
+        self.mtp.save_last_target_hc(self.model, 0)?;
+        self.pend_len = 0;
+        Ok(true)
     }
 
     fn commit_or_rollback(
@@ -461,18 +667,27 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
     }
 
     fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
-        self.mtp_ctrl.observe_spec_round(
-            &self.round.round_probs[..report.k.min(MTP_MAX_DRAFT_K)],
-            report.accepted,
-            self.round.d1_ms,
-            self.round.d_self_ms,
-            self.round.d_self_steps,
-            report.verify_ms,
-            self.round.is_probe,
-        );
         stats.k_choice_counts[report.k.min(stats.k_choice_counts.len() - 1)] += 1;
         stats.total_draft_proposed += report.k;
         stats.total_draft_accepted += report.accepted;
+        if report.used_lookup {
+            stats.lookup_rounds += 1;
+            stats.lookup_accepted += report.accepted;
+            self.lookup_cooldown = if report.accepted == 0 { 2 } else { 0 };
+            self.mtp_ctrl
+                .observe_lookup_round(report.k, report.accepted, report.verify_ms);
+        } else {
+            self.lookup_cooldown = self.lookup_cooldown.saturating_sub(1);
+            self.mtp_ctrl.observe_spec_round(
+                &self.round.round_probs[..report.k.min(MTP_MAX_DRAFT_K)],
+                report.accepted,
+                self.round.d1_ms,
+                self.round.d_self_ms,
+                self.round.d_self_steps,
+                report.verify_ms,
+                self.round.is_probe,
+            );
+        }
         if self.use_cache {
             self.model
                 .record_step_event(StepEvent::AcceptLen(report.accepted));
@@ -482,10 +697,11 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
     fn on_target_only_step(
         &mut self,
         step_ms: f64,
-        _emitted_tok: i32,
+        emitted_tok: i32,
         _pos_after: usize,
         stats: &mut SpeculativeStats,
     ) {
+        self.mtp.observe_target_tokens(&[emitted_tok]);
         self.mtp_ctrl
             .observe_bypass_round(step_ms, self.round.ctrl_bypass);
         stats.k_choice_counts[0] += 1;
@@ -519,8 +735,20 @@ impl DraftBackend for EmbeddedMtpBackend<'_> {
         &mut self,
         req: &DraftRunReq<'_>,
         max_gen: usize,
+        coupled: Option<&mut CoupledSampler>,
+        sampler: Option<&mut TokenSampler>,
+        recent: &mut Vec<i32>,
+    ) -> Result<DraftPrefillOutcome, EngineError> {
+        self.prefill_constrained(req, max_gen, coupled, sampler, None, recent)
+    }
+
+    fn prefill_constrained(
+        &mut self,
+        req: &DraftRunReq<'_>,
+        max_gen: usize,
         _coupled: Option<&mut CoupledSampler>,
         sampler: Option<&mut TokenSampler>,
+        mask: Option<&StructuredOutputMask>,
         recent: &mut Vec<i32>,
     ) -> Result<DraftPrefillOutcome, EngineError> {
         if !self.use_cache {
@@ -529,7 +757,7 @@ impl DraftBackend for EmbeddedMtpBackend<'_> {
             self.mtp_ctrl.reset_for_request();
             let tp0 = Instant::now();
             let (cur_tok, _) =
-                self.prefill_initial_token(req.prompt_ids, 0, max_gen, sampler, recent)?;
+                self.prefill_initial_token(req.prompt_ids, 0, max_gen, sampler, mask, recent)?;
             return Ok(DraftPrefillOutcome {
                 cur_tok,
                 cache_tier: 0,
@@ -538,7 +766,7 @@ impl DraftBackend for EmbeddedMtpBackend<'_> {
                 prefill_ms: ms_since(tp0),
             });
         }
-        let pure_greedy = req.sampling.is_pure_greedy();
+        let pure_greedy = req.sampling.is_pure_greedy() && mask.is_none();
         let (outcome, allow_nvme, prior_lcp) =
             self.model
                 .prefix_begin_spec_slot0(req.prompt_ids, req.cache_plan, pure_greedy)?;
@@ -560,8 +788,14 @@ impl DraftBackend for EmbeddedMtpBackend<'_> {
                 req.cache_plan,
                 allow_nvme,
             )?;
-            let (tok, argmax) =
-                self.prefill_initial_token(&req.prompt_ids[off..], off, max_gen, sampler, recent)?;
+            let (tok, argmax) = self.prefill_initial_token(
+                &req.prompt_ids[off..],
+                off,
+                max_gen,
+                sampler,
+                mask,
+                recent,
+            )?;
             (tok, Some(argmax), ms_since(tp0))
         };
         self.tail_argmax = tail_argmax;
@@ -639,6 +873,10 @@ impl CustomSpecRunner<CompiledEngine> for SpeculativeDecoder {
         Self::vram_bytes(self)
     }
 
+    fn supports_structured_output(&self) -> bool {
+        true
+    }
+
     fn run_interruptible(
         &mut self,
         target: &mut CompiledEngine,
@@ -647,13 +885,27 @@ impl CustomSpecRunner<CompiledEngine> for SpeculativeDecoder {
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
         should_yield: &mut dyn FnMut() -> bool,
     ) -> Result<CustomSpecRunOutcome, EngineError> {
+        self.run_interruptible_constrained(target, req, max_gen, None, on_batch, should_yield)
+    }
+
+    fn run_interruptible_constrained(
+        &mut self,
+        target: &mut CompiledEngine,
+        req: &GenerateRequest,
+        max_gen: usize,
+        mask: Option<StructuredOutputMask>,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<CustomSpecRunOutcome, EngineError> {
         let dreq = DraftRunReq::from_generate(req);
-        let mut backend = self.make_backend(target, &req.sampling, true);
-        run_draft_backend_interruptible(
+        let (mut backend, mut idx) = self.make_backend(target, &req.sampling, true);
+        run_draft_backend_interruptible_constrained(
             &mut backend,
-            &mut SpecIndexes::disabled(),
+            &mut idx,
             &dreq,
             max_gen,
+            mask,
+            req.eos_id,
             on_batch,
             should_yield,
         )

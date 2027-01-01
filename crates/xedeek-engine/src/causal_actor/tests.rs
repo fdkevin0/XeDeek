@@ -121,10 +121,18 @@ impl CausalTarget for MockTarget {
     fn prefill(
         &mut self,
         prompt: &[i32],
-        _: usize,
+        pos_start: usize,
         _: bool,
         want: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+        if pos_start > 0 && !self.decode_script.is_empty() {
+            self.record("prefill_jump_forward");
+            let idx =
+                (self.step + prompt.len().saturating_sub(1)).min(self.decode_script.len() - 1);
+            self.step += prompt.len();
+            let logits = self.decode_script[idx].clone();
+            return Ok((argmax_id(&logits), want.then_some(logits)));
+        }
         self.step = 0;
         self.record("prefill");
         if let Some((entered, release)) = self.gate.take() {
@@ -222,6 +230,42 @@ impl CausalTarget for MockTarget {
         w: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         self.prefill(chunk, pos, c, w)
+    }
+    fn prefill_chunk_slot_masked_topk64(
+        &mut self,
+        _: usize,
+        chunk: &[i32],
+        _pos: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        if !self.masked_topk_enabled {
+            return Ok(false);
+        }
+        self.record("prefill_chunk_slot_masked_topk64");
+        out_vals[..LM_VERIFY_TOPK].fill(f32::NEG_INFINITY);
+        out_ids[..LM_VERIFY_TOPK].fill(-1);
+        let mut mask_words = Vec::new();
+        let stride = prepare_mask(&mut mask_words);
+        let step = self.step + chunk.len().saturating_sub(1);
+        self.step += chunk.len();
+        if self.force_empty_topk_at == Some(step) {
+            return Ok(true);
+        }
+        let logits = &self.decode_script[step.min(self.decode_script.len() - 1)];
+        let mut cands: Vec<(f32, i32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| stride.is_none_or(|_| ((mask_words[i >> 5] >> (i & 31)) & 1) != 0))
+            .map(|(i, &v)| (v, i as i32))
+            .collect();
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (k, &(v, id)) in cands.iter().take(LM_VERIFY_TOPK).enumerate() {
+            out_vals[k] = v;
+            out_ids[k] = id;
+        }
+        Ok(true)
     }
     fn decode_batch_topk64(
         &mut self,
@@ -874,4 +918,171 @@ fn managed_causal_engine_runs_constrained_json_via_masked_topk64_with_penalties_
         .block_on(eng_fb.generate(req2, tx2, CancellationToken::new()))
         .unwrap();
     assert_eq!(m2.generated, vec![0, 1, 6]);
+}
+
+#[test]
+fn standalone_jump_forward_skips_decode_one_on_forced_span_in_standard_decode() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut target = MockTarget::simple();
+    target.events = Some(Arc::clone(&events));
+    target.masked_topk_enabled = true;
+    target.prefill_logits = Some(vec![5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, -1.0]);
+    target.decode_script = vec![vec![0.0, 2.0, 1.0, 1.0, 1.0, 1.0, 4.0, 5.0, 9.0, 0.5]];
+    let eng = ManagedCausalEngine::new(target);
+    let vocab = Arc::new(vec![
+        b"{".to_vec(),
+        b"}".to_vec(),
+        b"\"status\"".to_vec(),
+        b":".to_vec(),
+        b"\"ok\"".to_vec(),
+        b",\"val\":".to_vec(),
+        b"1".to_vec(),
+        b"2".to_vec(),
+        b"JUNK".to_vec(),
+        Vec::new(), // 9: EOS
+    ]);
+    eng.set_vocab_pieces(Arc::clone(&vocab)).unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "status": { "type": "string", "enum": ["ok"] },
+            "val": { "type": "integer", "enum": [1, 2] }
+        },
+        "required": ["status", "val"],
+        "additionalProperties": false
+    });
+    let (tx, _rx) = mpsc::channel(16);
+    let mut req = test_req(vec![1, 2], 16, 9);
+    req.sampling.response_format = ResponseFormatMode::JsonSchema(schema);
+    let metrics = test_rt()
+        .block_on(eng.generate(req, tx, CancellationToken::new()))
+        .unwrap();
+    let bytes: Vec<u8> = metrics
+        .generated
+        .iter()
+        .copied()
+        .filter(|&id| id != 9)
+        .flat_map(|id| vocab[id as usize].iter().copied())
+        .collect();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        serde_json::json!({ "status": "ok", "val": 2 })
+    );
+    let ops: Vec<&str> = events.lock().unwrap().iter().map(|(op, ..)| *op).collect();
+    assert!(ops.contains(&"prefill_chunk_slot_masked_topk64"));
+    assert!(!ops.contains(&"decode_one"));
+    assert!(
+        ops.iter()
+            .filter(
+                |&&op| op == "decode_one_masked_topk64" || op == "prefill_chunk_slot_masked_topk64"
+            )
+            .count()
+            < metrics.generated.len()
+    );
+}
+
+struct MockConstrainedSpecRunner {
+    supported: bool,
+    saw_mask: Arc<AtomicUsize>,
+}
+
+impl crate::causal_target::CustomSpecRunner<MockTarget> for MockConstrainedSpecRunner {
+    fn vram_bytes(&self) -> u64 {
+        0
+    }
+    fn supports_structured_output(&self) -> bool {
+        self.supported
+    }
+    fn run_interruptible(
+        &mut self,
+        _: &mut MockTarget,
+        _: &GenerateRequest,
+        _: usize,
+        _: &mut dyn FnMut(&[i32]) -> bool,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<crate::causal_target::CustomSpecRunOutcome, EngineError> {
+        panic!("unconstrained runner must not be called for constrained requests");
+    }
+    fn run_interruptible_constrained(
+        &mut self,
+        _: &mut MockTarget,
+        _: &GenerateRequest,
+        _: usize,
+        mask: Option<xedeek_runtime::sampler::StructuredOutputMask>,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<crate::causal_target::CustomSpecRunOutcome, EngineError> {
+        assert!(mask.is_some());
+        self.saw_mask.fetch_add(1, Ordering::AcqRel);
+        let _ = on_batch(&[0, 1, 3]);
+        Ok(crate::causal_target::CustomSpecRunOutcome::Finished(
+            crate::causal_target::CustomSpecOutput {
+                generated: vec![0, 1, 3],
+                ..Default::default()
+            },
+        ))
+    }
+}
+
+#[test]
+fn constrained_custom_speculative_routes_to_mtp_when_supported_and_blocks_unsupported() {
+    let vocab = Arc::new(vec![
+        b"{".to_vec(),
+        b"}".to_vec(),
+        b"JUNK".to_vec(),
+        Vec::new(),
+    ]);
+    let saw_supported = Arc::new(AtomicUsize::new(0));
+    let saw_supported_cl = Arc::clone(&saw_supported);
+    let eng_ok = ManagedCausalEngine::spawn_with_init(move || {
+        Ok((
+            MockTarget::simple(),
+            Some(super::causal_engine::AttachedSpec::resumable(Box::new(
+                MockConstrainedSpecRunner {
+                    supported: true,
+                    saw_mask: saw_supported_cl,
+                },
+            ))),
+        ))
+    })
+    .unwrap();
+    eng_ok.set_vocab_pieces(Arc::clone(&vocab)).unwrap();
+    let mut req = test_req(vec![1, 2], 4, 3);
+    req.sampling.response_format = ResponseFormatMode::JsonObject;
+    let (tx, _rx) = mpsc::channel(8);
+    let m_ok = test_rt()
+        .block_on(eng_ok.generate(req.clone(), tx, CancellationToken::new()))
+        .unwrap();
+    assert_eq!(
+        (m_ok.generated, saw_supported.load(Ordering::Acquire)),
+        (vec![0, 1, 3], 1)
+    );
+
+    // Unsupported external drafter (supports_structured_output == false) falls back to standard decode.
+    let saw_blocked = Arc::new(AtomicUsize::new(0));
+    let saw_blocked_cl = Arc::clone(&saw_blocked);
+    let eng_no = ManagedCausalEngine::spawn_with_init(move || {
+        let mut t = MockTarget::simple();
+        t.prefill_logits = Some(vec![4.0, 1.0, 9.0, 0.0]);
+        t.decode_script = vec![vec![0.0, 5.0, 9.0, 1.0]];
+        Ok((
+            t,
+            Some(super::causal_engine::AttachedSpec::external(Box::new(
+                MockConstrainedSpecRunner {
+                    supported: false,
+                    saw_mask: saw_blocked_cl,
+                },
+            ))),
+        ))
+    })
+    .unwrap();
+    eng_no.set_vocab_pieces(vocab).unwrap();
+    let (tx2, _rx2) = mpsc::channel(8);
+    let m_no = test_rt()
+        .block_on(eng_no.generate(req, tx2, CancellationToken::new()))
+        .unwrap();
+    assert_eq!(
+        (m_no.generated, saw_blocked.load(Ordering::Acquire)),
+        (vec![0, 1, 3], 0)
+    );
 }

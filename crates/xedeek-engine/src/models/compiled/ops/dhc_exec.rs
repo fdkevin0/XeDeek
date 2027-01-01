@@ -811,6 +811,77 @@ impl CompiledEngine {
         self.dhc_last_token_lm_head(self.ws.d_xhc.offset_bytes(last_off), want_logits)
     }
 
+    pub(crate) fn prefill_dhc_chunk_slot_masked_topk64(
+        &mut self,
+        slot: usize,
+        toks: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        let m = toks.len();
+        if m == 0 || m > self.prefill_plan.chunk_size() || slot >= self.max_slots {
+            return Err(EngineError::Runtime(format!(
+                "invalid masked chunk len={m} slot={slot}"
+            )));
+        }
+        if m == 1 {
+            return self.forward_dhc_batch_decode_masked(
+                &[slot],
+                toks,
+                &[pos_start],
+                prepare_mask,
+                out_vals,
+                out_ids,
+            );
+        }
+        if let Some(first) = self.vram_cap_split(slot, pos_start, m) {
+            self.prefill_dhc_chunk_slot(slot, &toks[..first], pos_start, false, false)?;
+            return self.prefill_dhc_chunk_slot_masked_topk64(
+                slot,
+                &toks[first..],
+                pos_start + first,
+                prepare_mask,
+                out_vals,
+                out_ids,
+            );
+        }
+        let (clamped, tt) = (
+            self.prepare_dhc_slot(slot, toks, pos_start)?,
+            self.prefill_plan.is_target_tile(m),
+        );
+        let flags = self.dhc_flags([tt, tt, !tt, !tt, tt, tt, tt], None);
+        self.run_dhc_program_live(
+            args!(ExecBatch::Single; slot: slot, m: m, pos_start: pos_start),
+            PleTarget::Slot(slot, &clamped, pos_start),
+            true,
+            MoePass::Prefill,
+            flags,
+        )?;
+        self.advance_slot_tok_hist(slot, &clamped);
+        let t_lm = Instant::now();
+        let last_off = (m - 1) * 8 * self.cfg.hidden_size as usize;
+        self.run_dhc_final_collapse_rows(self.ws.d_xhc.offset_bytes(last_off), 1)?;
+        let mut scratch = match self.batch_scratch.take() {
+            Some(s) => s,
+            None => BatchDecodeScratch::alloc_with_runtime(
+                &self.runtime,
+                self.max_slots.max(1) * GPU_VERIFY_TOPK * 4,
+            )?,
+        };
+        let res = self.dhc_readout_batch_lm_masked(
+            &mut scratch,
+            1,
+            true,
+            t_lm,
+            prepare_mask,
+            (out_vals, out_ids),
+        );
+        self.batch_scratch = Some(scratch);
+        res
+    }
+
     /// Prefills `token_ids` on DHC-4 models (supporting chunked, LBL, PageTail, and `on_hc` hooks).
     pub(crate) fn prefill_dhc_with_hc(
         &mut self,

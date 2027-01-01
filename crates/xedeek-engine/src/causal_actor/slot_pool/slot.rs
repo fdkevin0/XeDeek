@@ -9,6 +9,7 @@ use crate::causal_target::{
     PrefixRestore, SpeculativeStats,
 };
 use crate::multimodal::required_cached_prefix_len;
+use crate::spec_driver::harvest_forced_tokens;
 use crate::EngineError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -77,6 +78,48 @@ impl<G> ActiveSlot<G> {
         self.mask
             .as_ref()
             .and_then(StructuredOutputMask::bitmask_u32)
+    }
+
+    pub(super) fn harvest_forced_tokens(
+        &mut self,
+        max_ctx: usize,
+        min_forced: usize,
+    ) -> (Vec<i32>, bool) {
+        if let Some(tok) = self.pending_advance.take() {
+            if let Some(ref mut mask) = self.mask {
+                let _ = mask.advance_token(tok);
+            }
+        }
+        let SlotPhase::Decoding { pos, .. } = self.phase else {
+            return (Vec::new(), false);
+        };
+        let Some(ref mut mask) = self.mask else {
+            return (Vec::new(), false);
+        };
+        if min_forced > 1 && mask.compute_ff_tokens().len() < min_forced {
+            return (Vec::new(), false);
+        }
+        let rem_gen = self.max_gen.saturating_sub(self.metrics.generated.len());
+        let rem_ctx = max_ctx.saturating_sub(pos);
+        harvest_forced_tokens(
+            mask,
+            rem_gen,
+            rem_ctx,
+            self.req.stop_tokens(),
+            self.req.has_eos(),
+        )
+    }
+
+    pub(super) fn sample_masked_logits(&mut self, mut logits: Vec<f32>) -> i32 {
+        if let Some(ref mask) = self.mask {
+            mask.mask_logits(&mut logits);
+        }
+        let tok = match self.sampler.as_mut() {
+            Some(smp) => smp.sample(&mut logits, &self.recent),
+            None => crate::causal_target::argmax_tie_smallest(&logits),
+        };
+        self.record_grammar_token(tok);
+        tok
     }
 
     pub(super) fn record_grammar_token(&mut self, tok: i32) {

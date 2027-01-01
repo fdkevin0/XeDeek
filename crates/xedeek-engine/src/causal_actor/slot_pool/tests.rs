@@ -325,3 +325,59 @@ fn admit_from_pending_batches_concurrent_multimodal_slots_and_clears_independent
         })
     ));
 }
+
+#[test]
+fn slot_pool_standalone_jump_forward_ingests_forced_span_in_single_chunk() {
+    let mut backend = FakeBatchBackend::new(32, 16, 2);
+    let vocab = vec![
+        b"{".to_vec(),
+        b"}".to_vec(),
+        b"\"k\"".to_vec(),
+        b":".to_vec(),
+        b"\"v\"".to_vec(),
+        b",\"n\":".to_vec(),
+        b"1".to_vec(),
+        b"2".to_vec(),
+        b"JUNK".to_vec(),
+        Vec::new(), // 9: EOS
+    ];
+    backend.set_vocab(
+        vocab.clone(),
+        vec![3.0, 2.0, 1.0, 1.0, 1.0, 1.0, 4.0, 5.0, 9.0, 0.5],
+    );
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "k": { "type": "string", "enum": ["v"] },
+            "n": { "type": "integer", "enum": [1, 2] }
+        },
+        "required": ["k", "n"],
+        "additionalProperties": false
+    });
+    let mut pool = SlotPool::new(2);
+    let (mut req, _rx, _, mut rep) = make_pending_req(vec![1, 2], 16);
+    req.req.eos_id = 9;
+    req.req.sampling.response_format = xedeek_runtime::api::ResponseFormatMode::JsonSchema(schema);
+    let mut pending = VecDeque::from([req]);
+    pool.admit_from_pending(&mut backend, &mut pending);
+
+    // Step 1: prefill emits `{`, then Step 2 jumps forward across `"k":"v","n":` and samples `2`!
+    pool.step_once(&mut backend);
+    pool.step_once(&mut backend);
+    pool.step_once(&mut backend);
+    assert_eq!(pool.active_count(), 0);
+    assert_ne!(backend.masked_prefill_chunks.len(), 0);
+    assert!(backend.masked_prefill_chunks[0].2 >= 4);
+    let metrics = rep.try_recv().unwrap().unwrap();
+    let bytes: Vec<u8> = metrics
+        .generated
+        .iter()
+        .copied()
+        .filter(|&id| id != 9)
+        .flat_map(|id| vocab[id as usize].iter().copied())
+        .collect();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        serde_json::json!({ "k": "v", "n": 2 })
+    );
+}

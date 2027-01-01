@@ -9,7 +9,7 @@ use crate::telemetry::op_profiler::OP_TAG_GDP_RECURRENT;
 use crate::EngineError;
 
 use super::super::{
-    args, pod, ws_slot, CompiledDispatchCtx, TokenMixerWeights, WsSlot, NEMOCHONK_MTP_MAX_K,
+    args, pod, ws_slot, CompiledDispatchCtx, TokenMixerWeights, WsSlot, WIDE_VERIFY_MAX_K,
 };
 use super::ctx_linear;
 
@@ -35,7 +35,7 @@ pub(crate) fn dispatch_gdp_recurrent<S: ComputeSink + ?Sized>(
     let state_snaps = if ctx.record_gdp_snaps && ctx.ws.d_gdp_snap_rec.addr() != 0 {
         ctx.ws
             .d_gdp_snap_rec
-            .offset_bytes((gdp_idx as usize) * NEMOCHONK_MTP_MAX_K * gh * 64 * 128 * 4)
+            .offset_bytes((gdp_idx as usize) * WIDE_VERIFY_MAX_K * gh * 64 * 128 * 4)
             .addr()
     } else {
         0

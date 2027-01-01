@@ -378,6 +378,19 @@ pub trait BatchSlotBackend {
         compute_logits: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError>;
+    /// Prefills `toks` into `slot` starting at `pos_start`, skipping `lm_head` on interior tokens
+    /// and computing GPU-masked Top-64 logits only on the final token (`Ok(false)` falls back).
+    fn prefill_chunk_slot_masked_topk64(
+        &mut self,
+        _slot: usize,
+        _toks: &[i32],
+        _pos_start: usize,
+        _prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        _out_topk_vals: &mut [f32],
+        _out_topk_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
     /// Builds an optional per-slot [`StructuredOutputMask`] reusing the backend's cached
     /// `TokTrie` factory (`Ok(None)` when unconstrained or no vocabulary pieces are registered).
     fn create_structured_mask(

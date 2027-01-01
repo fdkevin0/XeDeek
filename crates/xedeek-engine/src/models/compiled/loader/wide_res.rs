@@ -947,7 +947,11 @@ pub(super) fn load_wide_res_parts(
         lm_head_key: Some("output.weight".into()),
         ..Default::default()
     };
-    let lm_b = if has_mtp { NEMOCHONK_MTP_MAX_K + 1 } else { 1 };
+    let lm_b = if has_mtp {
+        crate::causal_target::MAX_VERIFY_M
+    } else {
+        1
+    };
     let (embed, lm_head) = load_embed_and_lm_head(
         lc.src,
         lc.ctx,
@@ -1111,7 +1115,7 @@ pub(super) fn load_wide_res_parts(
     let mtp = mtp_w.map(|w| -> Result<_, EngineError> {
         let cold = mtp_cold.ok_or_else(|| EngineError::Runtime("missing MTP cold".into()))?;
         let ctrl = MtpAdaptiveKController::new(lc.opts.mtp_adaptive_k, mtp_draft_k).with_initial_timings(39.0, 55.0, 14.0, 4.9, 4.5);
-        Ok(Box::new(args!(EmbeddedMtpState; w: w, cold: cold, seq_pos: 0, ctrl: ctrl, draft_k: mtp_draft_k)))
+        Ok(Box::new(args!(EmbeddedMtpState; w: w, cold: cold, seq_pos: 0, ctrl: ctrl, draft_k: mtp_draft_k, use_prompt_lookup: lc.opts.use_prompt_lookup)))
     }).transpose()?;
     let moe_cfg = MoeExecConfig {
         num_moe_layers: dims.num_moe,

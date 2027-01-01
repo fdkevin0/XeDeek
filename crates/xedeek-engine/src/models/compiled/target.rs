@@ -673,6 +673,28 @@ impl CausalTarget for CompiledEngine {
         })
     }
 
+    fn prefill_chunk_slot_masked_topk64(
+        &mut self,
+        slot: usize,
+        chunk_ids: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        self.run_with_step_delta(&[slot], false, 0, |e| {
+            e.forward_chunk_slot_masked_topk64(
+                slot,
+                chunk_ids,
+                pos_start,
+                prepare_mask,
+                out_topk_vals,
+                out_topk_ids,
+            )
+        })?;
+        Ok(true)
+    }
+
     fn decode_one_masked_topk64(
         &mut self,
         tok: i32,
@@ -802,10 +824,24 @@ impl CausalTarget for CompiledEngine {
         self.spec.mtp.is_some()
     }
 
+    fn supports_constrained_custom_speculative(&self) -> bool {
+        self.has_mtp()
+    }
+
     fn generate_custom_speculative(
         &mut self,
         req: &GenerateRequest,
         max_gen: usize,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<Option<CustomSpecOutput>, EngineError> {
+        self.generate_custom_speculative_constrained(req, max_gen, None, on_batch)
+    }
+
+    fn generate_custom_speculative_constrained(
+        &mut self,
+        req: &GenerateRequest,
+        max_gen: usize,
+        mask: Option<xedeek_runtime::sampler::StructuredOutputMask>,
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Option<CustomSpecOutput>, EngineError> {
         if !self.has_mtp() || max_gen <= 1 {
@@ -821,7 +857,7 @@ impl CausalTarget for CompiledEngine {
             } else {
                 PrefixRestore::default()
             };
-        let mut out = self.generate_spec_mtp(req, max_gen, on_batch)?;
+        let mut out = self.generate_spec_mtp_constrained(req, max_gen, mask, on_batch)?;
         if nvme.cached_tokens > 0 {
             out.cache_tier = 2;
             out.restore_ms += nvme.restore_ms;

@@ -28,8 +28,8 @@ use crate::moe::{
 use crate::EngineError;
 
 use super::{
-    args, pod, WsSlot, MLA_MAX_SPLITS, MLA_ROPE_DIM, NEMOCHONK_MAX_TOPK, NEMOCHONK_MTP_MAX_K,
-    NEMOCHONK_PREFILL_CHUNK_M,
+    args, pod, WsSlot, MLA_MAX_SPLITS, MLA_ROPE_DIM, NEMOCHONK_MAX_TOPK, NEMOCHONK_PREFILL_CHUNK_M,
+    WIDE_VERIFY_MAX_K,
 };
 
 pub(crate) const NEMOCHONK_PFX_HEADER_BYTES: usize = 48;
@@ -511,8 +511,8 @@ pub(crate) fn compiled_ws_spec_wide_res(
         d_idx_scores = m * DSA_SCORE_TILE_TOKENS * 4, d_idx_topk = m * d.dsa_topk * 4,
         d_mtp_x = mtp_m * m * dim * 2, d_mtp_res = mtp_m * m * dim * 2,
         d_mtp_h_a = mtp_m * m * dim * 2, d_mtp_h_b = mtp_m * dim * 2,
-        d_gdp_snap_conv = snap_m * d.num_gdp * d.gdp_conv_bytes(),
-        d_gdp_snap_rec = snap_m * d.num_gdp * NEMOCHONK_MTP_MAX_K * d.gdp_rec_bytes())
+        d_gdp_snap_conv = snap_m * 2 * d.num_gdp * d.gdp_conv_bytes(),
+        d_gdp_snap_rec = snap_m * d.num_gdp * WIDE_VERIFY_MAX_K * d.gdp_rec_bytes())
 }
 
 pub(crate) const WS_MLP_UP: u8 = 1 << 0;

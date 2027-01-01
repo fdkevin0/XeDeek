@@ -40,7 +40,7 @@ pub(crate) fn sample_mtp_topk_draft(
     draft_rec: &mut Vec<i32>,
     penalty_window: usize,
 ) -> Result<(i32, f32), EngineError> {
-    if ctx.is_greedy() {
+    if ctx.is_greedy() && !ctx.has_mask() {
         return Err(EngineError::Runtime("TopK64 draft without sampler".into()));
     }
     Ok(ctx.sample_topk_step(step, vals, ids, draft_rec, penalty_window))
@@ -300,6 +300,29 @@ impl MtpAdaptiveKController {
             SpecGatePlan::Draft { max_k, is_probe } => (max_k, is_probe),
             SpecGatePlan::BypassToOrdinary => (0, false),
         }
+    }
+
+    /// Returns whether `SpecRuntimeGate` permits a zero-cost `PromptLookupIndex` burst of length
+    /// `k` (`1..=7`): always allowed when adaptive gating is off, and gated out once the runtime
+    /// circuit breaker permanently disables speculation for the request.
+    #[must_use]
+    pub fn allows_lookup(&self, k: usize) -> bool {
+        if k == 0 {
+            return false;
+        }
+        if !self.is_enabled() {
+            return true;
+        }
+        !matches!(self.gate.state(), SpecGateState::Disabled)
+    }
+
+    /// Records a completed `PromptLookupIndex` verification burst (`draft_ms = 0.0`) without
+    /// perturbing neural MTP calibration (`d1`, `d_self`, `cal_scale`).
+    pub fn observe_lookup_round(&mut self, k: usize, accepted: usize, verify_ms: f64) {
+        if k == 0 || !self.is_enabled() {
+            return;
+        }
+        self.gate.observe_spec_round(k, accepted, 0.0, verify_ms);
     }
 
     /// Fast-loop Bellman optimal-stopping check separating sunk draft cost from unsunk verify delta.

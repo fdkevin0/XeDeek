@@ -1,5 +1,7 @@
 use super::*;
+use crate::causal_target::CustomSpecRunOutcome;
 use crate::policy::AdaptiveKConfig;
+use xedeek_runtime::api::PromptCachePlan;
 
 /// Deterministic offline mock [`SpecTarget`] with an explicit KV token log so rollback
 /// and exact greedy/stochastic parity can be verified without a GPU.
@@ -1376,4 +1378,583 @@ fn draft_backend_orchestrates_early_exit_yield_and_completion_hooks() {
         (expected, 1, 1, Some(false))
     );
     assert!(out3.stats.k_choice_counts[3] > 0);
+}
+
+fn fill_masked_topk(
+    logits: &[f32],
+    mask_row: Option<&[u32]>,
+    out_vals: &mut [f32],
+    out_ids: &mut [i32],
+) {
+    out_vals[..LM_VERIFY_TOPK].fill(f32::NEG_INFINITY);
+    out_ids[..LM_VERIFY_TOPK].fill(-1);
+    let mut cands: Vec<(f32, i32)> = logits
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| {
+            mask_row.is_none_or(|rm| rm.get(i >> 5).is_some_and(|&w| ((w >> (i & 31)) & 1) != 0))
+        })
+        .map(|(i, &v)| (v, i as i32))
+        .collect();
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (k, &(v, id)) in cands.iter().take(LM_VERIFY_TOPK).enumerate() {
+        out_vals[k] = v;
+        out_ids[k] = id;
+    }
+}
+
+fn scripted_constrained_logits(vocab_len: usize, pos: usize, prev_tok: i32) -> Vec<f32> {
+    let mut logits = vec![-2.0f32; vocab_len];
+    for (i, slot) in logits.iter_mut().enumerate() {
+        let phase = ((pos as u32).wrapping_mul(31)
+            ^ (prev_tok.max(0) as u32).wrapping_mul(17)
+            ^ (i as u32).wrapping_mul(13))
+            % 19;
+        *slot = (phase as f32) * 0.25 - 1.0;
+    }
+    if vocab_len >= 2 {
+        logits[vocab_len - 2] = 25.0;
+    }
+    logits
+}
+
+struct ConstrainedMockSession {
+    vocab_len: usize,
+    max_ctx: usize,
+    kv_log: Vec<i32>,
+    draft_k: usize,
+    wrong_draft_mod: usize,
+    use_lookup: bool,
+    skipped_lm_rows_total: usize,
+    large_forced_chunks: usize,
+    finished_forced_positions: Vec<(usize, i32)>,
+    pending_mtp_pos: usize,
+    round_idx: usize,
+}
+
+impl ConstrainedMockSession {
+    fn new(
+        vocab_len: usize,
+        prompt: &[i32],
+        draft_k: usize,
+        wrong_draft_mod: usize,
+        use_lookup: bool,
+    ) -> Self {
+        Self {
+            vocab_len,
+            max_ctx: 128,
+            kv_log: prompt.to_vec(),
+            draft_k,
+            wrong_draft_mod,
+            use_lookup,
+            skipped_lm_rows_total: 0,
+            large_forced_chunks: 0,
+            finished_forced_positions: Vec::new(),
+            pending_mtp_pos: prompt.len(),
+            round_idx: 0,
+        }
+    }
+}
+
+impl SpecSession for ConstrainedMockSession {
+    fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        assert_eq!(self.pending_mtp_pos, ctx.cur_pos);
+        let ctx_k = self.max_ctx.saturating_sub(ctx.cur_pos + 1);
+        if self.use_lookup && ctx.forced_len == 0 {
+            let lookup_cap = (MAX_VERIFY_M - 1)
+                .min(ctx.rem_gen.saturating_sub(1))
+                .min(ctx_k);
+            let lk = ctx.try_prompt_lookup_draft(MAX_VERIFY_M - 1, lookup_cap);
+            if lk >= 2 {
+                return Ok(Some(DraftedBurst {
+                    k: lk,
+                    planned_k: lk,
+                    used_lookup: true,
+                }));
+            }
+        }
+        let slot_rem = (MAX_VERIFY_M - 1).saturating_sub(ctx.forced_len);
+        let rem_after = ctx.rem_gen.saturating_sub(ctx.forced_len + 1);
+        let k = self.draft_k.min(slot_rem).min(rem_after);
+        if k == 0 {
+            return Ok(None);
+        }
+        ctx.begin_masked_draft();
+        let mut prev = if ctx.forced_len > 0 {
+            ctx.batch[ctx.forced_len]
+        } else {
+            ctx.cur_tok
+        };
+        let mut draft_rec = Vec::new();
+        let mut drafted = 0usize;
+        for step in 0..k {
+            let mut logits = scripted_constrained_logits(
+                self.vocab_len,
+                ctx.cur_pos + ctx.forced_len + step,
+                prev,
+            );
+            if self.wrong_draft_mod > 0
+                && (self.round_idx + step).is_multiple_of(self.wrong_draft_mod)
+            {
+                for v in &mut logits {
+                    *v = -*v;
+                }
+            }
+            let (mut vals, mut ids) = ([0.0f32; LM_VERIFY_TOPK], [0i32; LM_VERIFY_TOPK]);
+            fill_masked_topk(&logits, ctx.current_draft_bitmask(), &mut vals, &mut ids);
+            let (tok, _) = ctx.sample_topk_step(step, &vals, &ids, &mut draft_rec, 0);
+            ctx.batch[ctx.forced_len + step + 1] = tok;
+            drafted = step + 1;
+            prev = tok;
+            if !ctx.commit_masked_draft_token(tok) || ctx.stops.contains(tok) {
+                break;
+            }
+        }
+        self.round_idx += 1;
+        Ok(Some(DraftedBurst {
+            k: drafted,
+            planned_k: k,
+            used_lookup: false,
+        }))
+    }
+
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        greedy: bool,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.verify_batch_masked(batch, pos, 0, greedy, &mut |_| None, vvals, vids)
+    }
+
+    fn verify_batch_masked(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        skip_lm_rows: usize,
+        _greedy: bool,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        assert_eq!(self.kv_log.len(), pos);
+        self.kv_log.extend_from_slice(batch);
+        self.skipped_lm_rows_total += skip_lm_rows;
+        let mut mask_words = Vec::new();
+        let stride = prepare_mask(&mut mask_words);
+        for (out_row, (i, &tok)) in batch.iter().enumerate().skip(skip_lm_rows).enumerate() {
+            let logits = scripted_constrained_logits(self.vocab_len, pos + i, tok);
+            let row_mask = stride.map(|s| &mask_words[out_row * s..(out_row + 1) * s]);
+            fill_masked_topk(
+                &logits,
+                row_mask,
+                &mut vvals[out_row * LM_VERIFY_TOPK..(out_row + 1) * LM_VERIFY_TOPK],
+                &mut vids[out_row * LM_VERIFY_TOPK..(out_row + 1) * LM_VERIFY_TOPK],
+            );
+        }
+        Ok(())
+    }
+
+    fn ingest_forced_chunk(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        assert_eq!(self.kv_log.len(), pos_start);
+        self.kv_log.extend_from_slice(tokens);
+        self.large_forced_chunks += 1;
+        let mut mask_words = Vec::new();
+        let stride = prepare_mask(&mut mask_words);
+        let last_idx = tokens.len() - 1;
+        let logits =
+            scripted_constrained_logits(self.vocab_len, pos_start + last_idx, tokens[last_idx]);
+        let row_mask = stride.map(|s| &mask_words[..s]);
+        fill_masked_topk(&logits, row_mask, out_vals, out_ids);
+        Ok(true)
+    }
+
+    fn finish_forced_chunk(
+        &mut self,
+        pos_last_forced: usize,
+        next_tok: i32,
+    ) -> Result<(), EngineError> {
+        self.finished_forced_positions
+            .push((pos_last_forced, next_tok));
+        self.pending_mtp_pos = pos_last_forced + 1;
+        Ok(())
+    }
+
+    fn decode_target_only_masked_topk64(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        assert_eq!(self.kv_log.len(), pos);
+        self.kv_log.push(cur_tok);
+        let mut mask_words = Vec::new();
+        let stride = prepare_mask(&mut mask_words);
+        let logits = scripted_constrained_logits(self.vocab_len, pos, cur_tok);
+        let row_mask = stride.map(|s| &mask_words[..s]);
+        fill_masked_topk(&logits, row_mask, out_vals, out_ids);
+        self.pending_mtp_pos = pos + 1;
+        Ok(true)
+    }
+
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        let valid_end = commit.pos_before + commit.emitted_tokens.len();
+        self.kv_log.truncate(valid_end);
+        self.pending_mtp_pos = valid_end;
+        Ok(CommitAccounting::VerifyAll)
+    }
+
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        _: Option<&mut TokenSampler>,
+        _: &[i32],
+    ) -> Result<i32, EngineError> {
+        self.kv_log.push(cur_tok);
+        self.pending_mtp_pos = pos + 1;
+        Ok(0)
+    }
+
+    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
+        record_draft_round_stats(stats, report.used_lookup, report.k, report.accepted);
+        stats.k_choice_counts[report.k.min(8)] += 1;
+    }
+}
+
+fn run_constrained_token_by_token_reference(
+    vocab: &[Vec<u8>],
+    mode: &xedeek_runtime::sampler::ResponseFormatMode,
+    prompt: &[i32],
+    eos_id: i32,
+    sampling: &SamplingParams,
+    max_gen: usize,
+) -> Vec<i32> {
+    let mut mask =
+        xedeek_runtime::sampler::StructuredOutputMask::from_mode(mode, vocab, Some(eos_id as u32))
+            .unwrap()
+            .unwrap();
+    let mut coupled = (!sampling.is_pure_greedy())
+        .then(|| CoupledSampler::new(sampling.clone(), CoupledSamplingMode::GumbelMax, prompt));
+    let mut generated = Vec::new();
+    let mut cur_pos = prompt.len();
+    let mut vals = [0.0f32; LM_VERIFY_TOPK];
+    let mut ids = [0i32; LM_VERIFY_TOPK];
+    let pre_logits =
+        scripted_constrained_logits(vocab.len(), prompt.len() - 1, *prompt.last().unwrap());
+    fill_masked_topk(&pre_logits, mask.bitmask_u32(), &mut vals, &mut ids);
+    let mut cur_tok = match coupled.as_mut() {
+        Some(c) => c.sample_from_topk(prompt.len() - 1, &vals, &ids),
+        None => ids[0],
+    };
+    assert!(mask.advance_token(cur_tok as u32));
+    generated.push(cur_tok);
+    while generated.len() < max_gen && cur_tok != eos_id {
+        let logits = scripted_constrained_logits(vocab.len(), cur_pos, cur_tok);
+        fill_masked_topk(&logits, mask.bitmask_u32(), &mut vals, &mut ids);
+        let next = match coupled.as_mut() {
+            Some(c) => c.sample_from_topk(cur_pos, &vals, &ids),
+            None => ids[0],
+        };
+        assert!(mask.advance_token(next as u32));
+        generated.push(next);
+        cur_tok = next;
+        cur_pos += 1;
+    }
+    generated
+}
+
+fn run_constrained_spec_case(
+    vocab: &[Vec<u8>],
+    mode: &xedeek_runtime::sampler::ResponseFormatMode,
+    prompt: &[i32],
+    eos_id: i32,
+    sampling: &SamplingParams,
+    max_gen: usize,
+    (draft_k, wrong_draft_mod, use_lookup): (usize, usize, bool),
+) -> (Vec<i32>, ConstrainedMockSession, SpeculativeStats, bool) {
+    let mut mask =
+        xedeek_runtime::sampler::StructuredOutputMask::from_mode(mode, vocab, Some(eos_id as u32))
+            .unwrap()
+            .unwrap();
+    let mut coupled = (!sampling.is_pure_greedy())
+        .then(|| CoupledSampler::new(sampling.clone(), CoupledSamplingMode::GumbelMax, prompt));
+    let mut vals = [0.0f32; LM_VERIFY_TOPK];
+    let mut ids = [0i32; LM_VERIFY_TOPK];
+    let pre_logits =
+        scripted_constrained_logits(vocab.len(), prompt.len() - 1, *prompt.last().unwrap());
+    fill_masked_topk(&pre_logits, mask.bitmask_u32(), &mut vals, &mut ids);
+    let first_tok = match coupled.as_mut() {
+        Some(c) => c.sample_from_topk(prompt.len() - 1, &vals, &ids),
+        None => ids[0],
+    };
+    assert!(mask.advance_token(first_tok as u32));
+    let mut lookup = PromptLookupIndex::new();
+    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, use_lookup);
+    let mut generated = Vec::new();
+    idx.begin(prompt, &mut generated, first_tok);
+    let mut recent = initial_recent(prompt, sampling, max_gen);
+    if !sampling.is_pure_greedy() {
+        recent.push(first_tok);
+    }
+    let mut stats = SpeculativeStats::default();
+    let mut session =
+        ConstrainedMockSession::new(vocab.len(), prompt, draft_k, wrong_draft_mod, use_lookup);
+    let ls = SpecLoopState {
+        cur_tok: first_tok,
+        cur_pos: prompt.len(),
+        max_gen,
+        stops: StopTokens::from(eos_id),
+        sampler: None,
+        recent: &mut recent,
+        generated: &mut generated,
+        stats: &mut stats,
+    };
+    let (outcome, _, _) = run_spec_loop_constrained(
+        &mut session,
+        &mut idx,
+        ls,
+        coupled.as_mut(),
+        Some(&mut mask),
+        eos_id,
+        |_| true,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(outcome, SpecLoopOutcome::Finished);
+    (generated, session, stats, mask.is_complete())
+}
+
+fn decode_vocab_bytes(vocab: &[Vec<u8>], tokens: &[i32], eos_id: i32) -> Vec<u8> {
+    tokens
+        .iter()
+        .copied()
+        .filter(|&id| id != eos_id)
+        .flat_map(|id| vocab[id as usize].iter().copied())
+        .collect()
+}
+
+#[test]
+fn jump_forward_and_grammar_masked_mtp_partial_accept_matches_token_by_token_reference() {
+    let vocab = vec![
+        b"{".to_vec(),
+        b"}".to_vec(),
+        b"\"status\"".to_vec(),
+        b"\"choice\"".to_vec(),
+        b":".to_vec(),
+        b",".to_vec(),
+        b"\"ok\"".to_vec(),
+        b"\"a\"".to_vec(),
+        b"\"b\"".to_vec(),
+        b"\"c\"".to_vec(),
+        b"JUNK".to_vec(),
+        Vec::new(), // 11: EOS
+    ];
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "status": { "type": "string", "enum": ["ok"] },
+            "choice": { "type": "string", "enum": ["a", "b", "c"] }
+        },
+        "required": ["status", "choice"],
+        "additionalProperties": false
+    });
+    let mode = xedeek_runtime::sampler::ResponseFormatMode::JsonSchema(schema);
+    let prompt = [0, 2, 4, 6];
+    let eos_id = 11;
+
+    let greedy_params = SamplingParams {
+        temperature: 0.0,
+        response_format: mode.clone(),
+        ..SamplingParams::greedy()
+    };
+    let ref_greedy = run_constrained_token_by_token_reference(
+        &vocab,
+        &mode,
+        &prompt,
+        eos_id,
+        &greedy_params,
+        16,
+    );
+    let (spec_greedy, sess_g, _, done_g) = run_constrained_spec_case(
+        &vocab,
+        &mode,
+        &prompt,
+        eos_id,
+        &greedy_params,
+        16,
+        (3, 2, false),
+    );
+    assert_eq!(spec_greedy, ref_greedy);
+    assert!(done_g);
+    assert!(sess_g.skipped_lm_rows_total > 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&decode_vocab_bytes(
+            &vocab,
+            &spec_greedy,
+            eos_id
+        ))
+        .unwrap()["status"],
+        serde_json::json!("ok")
+    );
+
+    let stoch_params = SamplingParams {
+        temperature: 0.9,
+        seed: 77,
+        repetition_penalty: 1.15,
+        penalty_window: 16,
+        response_format: mode.clone(),
+        ..SamplingParams::greedy()
+    };
+    let ref_stoch =
+        run_constrained_token_by_token_reference(&vocab, &mode, &prompt, eos_id, &stoch_params, 16);
+    let (spec_stoch, sess_s, _, done_s) = run_constrained_spec_case(
+        &vocab,
+        &mode,
+        &prompt,
+        eos_id,
+        &stoch_params,
+        16,
+        (3, 2, false),
+    );
+    assert_eq!(spec_stoch, ref_stoch);
+    assert!(done_s);
+    assert!(sess_s.skipped_lm_rows_total > 0);
+}
+
+#[test]
+fn large_forced_span_chunks_cleanly_and_preserves_mtp_alignment() {
+    let vocab = vec![
+        b"A".to_vec(),
+        b"B".to_vec(),
+        b"C".to_vec(),
+        b"D".to_vec(),
+        b"E".to_vec(),
+        b"F".to_vec(),
+        b"G".to_vec(),
+        b"H".to_vec(),
+        b"I".to_vec(),
+        b"J".to_vec(),
+        b"K".to_vec(),
+        b"1".to_vec(),
+        b"2".to_vec(),
+        b"JUNK".to_vec(),
+        Vec::new(), // 14: EOS
+    ];
+    let mode = xedeek_runtime::sampler::ResponseFormatMode::LarkGrammar(
+        "start: \"ABCDEFGHIJK\" (\"1\" | \"2\")".into(),
+    );
+    let prompt = [0, 1];
+    let eos_id = 14;
+    let params = SamplingParams {
+        temperature: 0.7,
+        seed: 19,
+        response_format: mode.clone(),
+        ..SamplingParams::greedy()
+    };
+    let ref_toks =
+        run_constrained_token_by_token_reference(&vocab, &mode, &prompt, eos_id, &params, 20);
+    let (spec_toks, sess, _, done) =
+        run_constrained_spec_case(&vocab, &mode, &prompt, eos_id, &params, 20, (2, 1, false));
+    assert_eq!(spec_toks, ref_toks);
+    assert!(done);
+    assert_eq!(sess.large_forced_chunks, 1);
+    assert_eq!(sess.finished_forced_positions.len(), 1);
+    assert_eq!(sess.finished_forced_positions[0].0, prompt.len() + 10);
+    let text = String::from_utf8(decode_vocab_bytes(&vocab, &spec_toks, eos_id)).unwrap();
+    assert!(text == "ABCDEFGHIJK1" || text == "ABCDEFGHIJK2");
+}
+
+#[test]
+fn prompt_lookup_hybrid_grammar_filters_candidates_and_respects_runtime_gate() {
+    assert!(crate::models::compiled::CompiledLoadOptions::default().use_prompt_lookup);
+    let vocab = vec![
+        b"p0".to_vec(),
+        b"p1".to_vec(),
+        b"p2".to_vec(),
+        b"p3".to_vec(),
+        b"x".to_vec(),
+        b"y".to_vec(),
+        b"z".to_vec(),
+        b"BAD".to_vec(),
+        Vec::new(), // 8: EOS
+    ];
+    let mode = xedeek_runtime::sampler::ResponseFormatMode::LarkGrammar(
+        "start: (\"x\" | \"z\") \"y\" \"z\"".into(),
+    );
+    let mut mask = xedeek_runtime::sampler::StructuredOutputMask::from_mode(&mode, &vocab, Some(8))
+        .unwrap()
+        .unwrap();
+    let mut lookup = PromptLookupIndex::new();
+    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, true);
+    let mut gen = Vec::new();
+    idx.begin(
+        &[0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 7, 7, 7, 0, 1, 2, 3, 0, 1, 2],
+        &mut gen,
+        3,
+    );
+    let (mut batch, mut ddists, mut words, mut stride, mut adv) = (
+        [0i32; MAX_VERIFY_M],
+        [DraftDist::default(); MAX_VERIFY_M],
+        Vec::new(),
+        None,
+        0usize,
+    );
+    let mut dctx = DraftRoundCtx {
+        cur_tok: 3,
+        cur_pos: 11,
+        rem_gen: 8,
+        forced_len: 0,
+        eos_id: 8,
+        stops: StopTokens::from(8),
+        idx: &mut idx,
+        sampler: None,
+        coupled: None,
+        mask: Some(&mut mask),
+        recent: &[],
+        batch: &mut batch,
+        ddists: &mut ddists,
+        lookahead_words: &mut words,
+        lookahead_stride: &mut stride,
+        draft_mask_advanced: &mut adv,
+    };
+    let lk = dctx.try_prompt_lookup_draft(7, 5);
+    assert_eq!(lk, 2);
+    assert_eq!(&batch[..=2], &[3, 4, 5]);
+    assert_eq!(adv, 2);
+    assert_eq!(stride, Some(1));
+    assert_eq!(words.len(), 3);
+
+    let ctrl = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3)
+        .with_initial_timings(10.0, 28.0, 10.0, 2.0, 2.0);
+    assert!(!ctrl.allows_lookup(0));
+    assert!(!ctrl.allows_lookup(4));
+    let mut active_ctrl = MtpAdaptiveKController::new(AdaptiveKMode::Calibrated, 3)
+        .with_initial_timings(10.0, 11.0, 1.0, 0.8, 0.6);
+    let before_v1 = active_ctrl.estimated_v_ms(1);
+    assert!(active_ctrl.allows_lookup(5));
+    active_ctrl.observe_lookup_round(5, 5, 14.0);
+    assert!(active_ctrl.allows_lookup(5));
+    assert!((active_ctrl.estimated_v_ms(1) - before_v1).abs() < 1e-6);
 }

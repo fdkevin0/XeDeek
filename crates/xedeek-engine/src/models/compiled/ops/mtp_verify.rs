@@ -41,6 +41,7 @@ struct VerifyGpuBuffers {
     d_qsa_k_idx_snap: Option<DeviceBuffer>,
     d_qsa_replay_qk: Option<DeviceBuffer>,
     d_ple_conv_hist_snap: Option<DeviceBuffer>,
+    d_xhc_chunk0: DeviceBuffer,
     batch_moe: BatchDecodeScratch,
     ev_gdn_src_ready: Event,
     ev_gdn_snap_stages: [Event; 3],
@@ -156,6 +157,7 @@ impl CompiledEngine {
             super::super::args!(VerifyGpuBuffers; gdn_replay: gdn_replay,
             d_qsa_k_idx_snap: d_qsa_k_idx_snap, d_qsa_replay_qk: d_qsa_replay_qk,
             d_ple_conv_hist_snap: self.ple.is_some().then(|| alloc(160 * cfg.hidden_size as usize)).transpose()?,
+            d_xhc_chunk0: alloc(MAX_FUSED_VERIFY_M * 8 * cfg.hidden_size as usize)?,
             batch_moe: BatchDecodeScratch::alloc(&ctx, MAX_VERIFY_M * GPU_VERIFY_TOPK * 4)?,
             ev_gdn_src_ready: sp.create_event()?,
             ev_gdn_snap_stages: [sp.create_event()?, sp.create_event()?, sp.create_event()?]),
@@ -706,20 +708,101 @@ impl CompiledEngine {
         vws: &mut VerifyWorkspace,
         toks: &[i32],
         pos_start: usize,
+        output: BatchLmOut<'_>,
+    ) -> Result<(), EngineError> {
+        self.verify_batch_core_impl(vws, toks, pos_start, 0, None, output)
+    }
+
+    /// Runs batched `M=1..=8` Target verification skipping `lm_head` on forced interior rows
+    /// `0..skip_lm_rows` and applying a GPU bitmask table `[m_tot - skip_lm_rows, stride]` on
+    /// the remaining rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched masked DHC verification with forced-row LM-head skipping"
+    )]
+    pub(crate) fn verify_batch_core_masked(
+        &mut self,
+        vws: &mut VerifyWorkspace,
+        toks: &[i32],
+        pos_start: usize,
+        skip_lm_rows: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.verify_batch_core_impl(
+            vws,
+            toks,
+            pos_start,
+            skip_lm_rows,
+            Some(prepare_mask),
+            BatchLmOut::TopK64(out_vals, out_ids),
+        )
+    }
+
+    fn readout_verify_chunk_lm(
+        &mut self,
+        vws: &mut VerifyWorkspace,
+        (lm_start, lm_rows, out_row): (usize, usize, usize),
+        full_mask_words: &[u32],
+        full_mask_stride: Option<usize>,
+        output: &mut BatchLmOut<'_>,
+    ) -> Result<(), EngineError> {
+        let t_lm = Instant::now();
+        self.run_dhc_final_collapse_rows(self.dhc_xhc_row_slice(lm_start), lm_rows)?;
+        if let (Some(stride), BatchLmOut::TopK64(v, ids)) = (full_mask_stride, &mut *output) {
+            let mask_slice = &full_mask_words[out_row * stride..(out_row + lm_rows) * stride];
+            return self.dhc_readout_batch_lm_masked(
+                &mut vws.gpu_mut()?.batch_moe,
+                lm_rows,
+                true,
+                t_lm,
+                &mut |dst| {
+                    dst.clear();
+                    dst.extend_from_slice(mask_slice);
+                    Some(stride)
+                },
+                (
+                    &mut v[out_row * GPU_VERIFY_TOPK..],
+                    &mut ids[out_row * GPU_VERIFY_TOPK..],
+                ),
+            );
+        }
+        let lm_out = match output {
+            BatchLmOut::Argmax(ids) => BatchLmOut::Argmax(&mut ids[out_row..]),
+            BatchLmOut::TopK64(v, ids) => BatchLmOut::TopK64(
+                &mut v[out_row * GPU_VERIFY_TOPK..],
+                &mut ids[out_row * GPU_VERIFY_TOPK..],
+            ),
+        };
+        self.dhc_readout_batch_lm(&mut vws.gpu_mut()?.batch_moe, lm_rows, true, t_lm, lm_out)
+    }
+
+    fn verify_batch_core_impl(
+        &mut self,
+        vws: &mut VerifyWorkspace,
+        toks: &[i32],
+        pos_start: usize,
+        skip_lm_rows: usize,
+        prepare_mask: Option<MaskPrepFn<'_>>,
         mut output: BatchLmOut<'_>,
     ) -> Result<(), EngineError> {
         let m_tot = toks.len();
+        let lm_tot = m_tot.saturating_sub(skip_lm_rows);
         let bad_out = match &output {
             BatchLmOut::TopK64(v, i) => {
-                v.len() < m_tot * GPU_VERIFY_TOPK || i.len() < m_tot * GPU_VERIFY_TOPK
+                v.len() < lm_tot * GPU_VERIFY_TOPK || i.len() < lm_tot * GPU_VERIFY_TOPK
             }
-            BatchLmOut::Argmax(i) => i.len() < m_tot,
+            BatchLmOut::Argmax(i) => i.len() < lm_tot,
         };
-        if !(1..=MAX_VERIFY_M).contains(&m_tot) || bad_out {
+        if !(1..=MAX_VERIFY_M).contains(&m_tot) || lm_tot == 0 || bad_out {
             return Err(EngineError::Runtime(format!(
-                "verify_batch invalid m={m_tot} or small output"
+                "verify_batch invalid m={m_tot} skip={skip_lm_rows} or small output"
             )));
         }
+        let mut full_mask_words = Vec::new();
+        let full_mask_stride = prepare_mask.and_then(|f| f(&mut full_mask_words));
+        let row_b = 8 * self.cfg.hidden_size as usize;
         self.set_vws_freeze(vws, true);
         let res = (|| -> Result<(), EngineError> {
             self.verify_snapshot(vws, toks, pos_start)?;
@@ -732,6 +815,7 @@ impl CompiledEngine {
             for (dst, &tok) in clamped.iter_mut().zip(toks) {
                 *dst = tok.clamp(0, vmax);
             }
+            let multi_chunk = m_tot > MAX_FUSED_VERIFY_M;
             for (i, rows) in clamped[..m_tot].chunks(MAX_FUSED_VERIFY_M).enumerate() {
                 let (row, pos, m) = (
                     i * MAX_FUSED_VERIFY_M,
@@ -745,16 +829,53 @@ impl CompiledEngine {
                 self.stage_dhc_embeddings_slot(0, rows, pos)?;
                 self.run_verify_chunk(vws, rows, pos, row, vram_prefix.saturating_sub(row))?;
                 self.advance_slot_tok_hist(0, rows);
-                let t_lm = Instant::now();
-                self.run_dhc_final_collapse_rows(self.ws.d_xhc, m)?;
-                let lm_out = match &mut output {
-                    BatchLmOut::Argmax(ids) => BatchLmOut::Argmax(&mut ids[row..]),
-                    BatchLmOut::TopK64(v, ids) => BatchLmOut::TopK64(
-                        &mut v[row * GPU_VERIFY_TOPK..],
-                        &mut ids[row * GPU_VERIFY_TOPK..],
-                    ),
-                };
-                self.dhc_readout_batch_lm(&mut vws.gpu_mut()?.batch_moe, m, true, t_lm, lm_out)?;
+                if multi_chunk && i == 0 {
+                    let list = self.runtime.compute()?;
+                    self.ws.d_xhc.copy_d2d_to_buf(
+                        &self.ws_arena,
+                        list,
+                        &mut vws.gpu_mut()?.d_xhc_chunk0,
+                        0,
+                        m * row_b,
+                        None,
+                        &[],
+                    )?;
+                }
+                let lm_start = skip_lm_rows.saturating_sub(row);
+                if lm_start < m {
+                    let lm_rows = m - lm_start;
+                    let out_row = (row + lm_start) - skip_lm_rows;
+                    self.readout_verify_chunk_lm(
+                        vws,
+                        (lm_start, lm_rows, out_row),
+                        &full_mask_words,
+                        full_mask_stride,
+                        &mut output,
+                    )?;
+                }
+            }
+            if multi_chunk {
+                // Reassemble contiguous `ws.d_xhc[0..m_tot]` so MTP sees all verified target rows.
+                let m1 = m_tot - MAX_FUSED_VERIFY_M;
+                let dst_chunk1 = self.dhc_xhc_row_slice(MAX_FUSED_VERIFY_M);
+                let list = self.runtime.compute()?;
+                self.ws.d_xhc.copy_d2d_same_arena(
+                    &mut self.ws_arena,
+                    dst_chunk1,
+                    list,
+                    m1 * row_b,
+                    None,
+                    &[],
+                )?;
+                self.ws.d_xhc.copy_d2d_from_buf(
+                    &mut self.ws_arena,
+                    list,
+                    &vws.gpu()?.d_xhc_chunk0,
+                    0,
+                    MAX_FUSED_VERIFY_M * row_b,
+                    None,
+                    &[],
+                )?;
             }
             Ok(())
         })();
@@ -764,3 +885,5 @@ impl CompiledEngine {
         res
     }
 }
+
+type MaskPrepFn<'a> = &'a mut dyn FnMut(&mut Vec<u32>) -> Option<usize>;

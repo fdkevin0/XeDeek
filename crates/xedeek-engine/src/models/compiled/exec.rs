@@ -24,7 +24,7 @@ use super::{
     args, dispatch_ctx, ChannelMixerWeights, CompiledDispatchCtx, CompiledEngine, CompiledKvStore,
     CompiledLmMode, CompiledStaticAddrs, ExecBatch, FusedOp, NemoChonkBlockProbe,
     NemoChonkProbeOutput, SparseOverrideSource, ATTNRES_IO_OUT_OFF, INKLING_UNPADDED_VOCAB,
-    NEMOCHONK_MTP_MAX_K,
+    WIDE_VERIFY_MAX_K,
 };
 
 /// Policy for Level Zero mutable [`CommandListGraph`] replay on `M == 1` pure-GPU decode.
@@ -499,6 +499,17 @@ impl CompiledEngine {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
+        self.finish_attnres_batch_topk64_masked_at(0, b, prepare_mask, out_vals, out_ids)
+    }
+
+    fn finish_attnres_batch_topk64_masked_at(
+        &mut self,
+        base_row: usize,
+        b: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
         let (h, av) = (
             self.cfg.hidden_size as usize,
             (self.cfg.active_lm_head_vocab as usize).min(INKLING_UNPADDED_VOCAB),
@@ -511,7 +522,7 @@ impl CompiledEngine {
             .ok_or_else(|| EngineError::Runtime("missing AttnRes".into()))?;
         let list = self.runtime.compute()?;
         for row in 0..b {
-            let r_in = self.ws.d_norm.offset_bytes(row * h * 2);
+            let r_in = self.ws.d_norm.offset_bytes((base_row + row) * h * 2);
             dispatch_attnres_lm_row(
                 &self.catalog,
                 list,
@@ -722,6 +733,103 @@ impl CompiledEngine {
         Ok(out)
     }
 
+    pub(crate) fn forward_chunk_slot_masked_topk64(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        if self.program.is_dhc() {
+            return self.prefill_dhc_chunk_slot_masked_topk64(
+                slot,
+                tokens,
+                pos_start,
+                prepare_mask,
+                out_vals,
+                out_ids,
+            );
+        }
+        let m = tokens.len();
+        if m == 0
+            || m > self.prefill_chunk_m
+            || slot >= self.max_slots
+            || pos_start + m > self.max_ctx
+        {
+            return Err(EngineError::Runtime(format!(
+                "forward_chunk_slot_masked_topk64 invalid slot={slot} m={m} pos={pos_start}"
+            )));
+        }
+        if self.program.is_wide_res() {
+            let dim = self.cfg.hidden_size as usize;
+            let _ = self.run_wide_trunk_and_readout(tokens, pos_start, true, false, &[])?;
+            self.cache.last_slot_argmax[slot] = None;
+            return self.lm_topk64_masked(
+                self.ws.d_norm.offset_bytes((m - 1) * dim * 2),
+                1,
+                dim,
+                prepare_mask,
+                out_vals,
+                out_ids,
+            );
+        }
+        self.ensure_mrope_pos_slot(slot, pos_start + m)?;
+        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
+            kv.ensure_tokens_slot(slot, self.runtime.compute()?, pos_start + m)?;
+        }
+        if self.attn_res.is_some() && pos_start == 0 {
+            self.reset_slot_sconv_rings(slot)?;
+        }
+        self.stage_tokens_embed(slot, pos_start, tokens)?;
+        let lm = if self.attn_res.is_some() {
+            CompiledLmMode::AllRows
+        } else {
+            CompiledLmMode::LastOnly {
+                write_logits_f32: false,
+            }
+        };
+        let pass = if m == 1 {
+            MoePass::Decode
+        } else {
+            MoePass::Prefill
+        };
+        self.run_on_compute(
+            ExecBatch::Single { slot, m, pos_start },
+            lm,
+            pass,
+            (false, false, false),
+            &[],
+            None,
+        )?;
+        let st = &mut self.cache.slots[slot];
+        if pos_start == 0 {
+            st.kv_high_water = 0;
+        }
+        update_l1_cached_tokens(&mut st.cached_tokens, pos_start, tokens);
+        st.kv_high_water = st.kv_high_water.max(pos_start + m);
+        self.cache.last_slot_argmax[slot] = None;
+        self.bump_keff(m);
+        if self.attn_res.is_some() {
+            return self.finish_attnres_batch_topk64_masked_at(
+                m - 1,
+                1,
+                prepare_mask,
+                out_vals,
+                out_ids,
+            );
+        }
+        self.lm_topk64_masked(
+            self.std_lm_slice(1),
+            1,
+            self.std_lm_row_elems(),
+            prepare_mask,
+            out_vals,
+            out_ids,
+        )
+    }
+
     pub(crate) fn lm_head_mut(&mut self) -> Result<&mut crate::lm_head::LmHeadDevice, EngineError> {
         self.lm_head
             .as_mut()
@@ -742,7 +850,7 @@ impl CompiledEngine {
             .forward_last_token(&self.catalog, list, lm_in, want_logits)
     }
 
-    fn lm_topk64_masked(
+    pub(crate) fn lm_topk64_masked(
         &mut self,
         slice: DevSlice,
         m: usize,
@@ -887,17 +995,37 @@ impl CompiledEngine {
         Ok(())
     }
 
-    pub(crate) fn snapshot_gdp_conv_pre(&mut self) -> Result<(), EngineError> {
+    pub(crate) fn snapshot_gdp_conv_pre(&mut self, chunk_slot: usize) -> Result<(), EngineError> {
         let ((conv_b, _, _), list) = (self.gdp_state_sizes(), self.runtime.compute()?);
+        let n_gdp = self.planes.gdp.len();
+        let base_off = chunk_slot * n_gdp * conv_b;
         for (i, &[conv_id, _]) in self.planes.gdp.iter().enumerate() {
             self.state_arena.copy_plane_to_arena(
                 (conv_id, 0),
                 (
                     &mut self.ws_arena,
-                    self.ws.d_gdp_snap_conv.offset_bytes(i * conv_b),
+                    self.ws.d_gdp_snap_conv.offset_bytes(base_off + i * conv_b),
                 ),
                 list,
                 conv_b,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn snapshot_gdp_rec_slot(&mut self, snap_idx: usize) -> Result<(), EngineError> {
+        let ((_, rec_b, _), list) = (self.gdp_state_sizes(), self.runtime.compute()?);
+        for (i, &[_, rec_id]) in self.planes.gdp.iter().enumerate() {
+            self.state_arena.copy_plane_to_arena(
+                (rec_id, 0),
+                (
+                    &mut self.ws_arena,
+                    self.ws
+                        .d_gdp_snap_rec
+                        .offset_bytes((i * WIDE_VERIFY_MAX_K + snap_idx) * rec_b),
+                ),
+                list,
+                rec_b,
             )?;
         }
         Ok(())
@@ -913,26 +1041,50 @@ impl CompiledEngine {
             return Ok(());
         }
         let ((conv_b, rec_b, tap_b), list) = (self.gdp_state_sizes(), self.runtime.compute()?);
+        let n_gdp = self.planes.gdp.len();
+        let two_chunks = k >= 4;
         for (i, &[conv_id, rec_id]) in self.planes.gdp.iter().enumerate() {
             let snap_rec = self
                 .ws
                 .d_gdp_snap_rec
-                .offset_bytes((i * NEMOCHONK_MTP_MAX_K + accepted) * rec_b);
+                .offset_bytes((i * WIDE_VERIFY_MAX_K + accepted) * rec_b);
             self.state_arena.copy_from_arena_to_plane(
                 (rec_id, 0, 0),
                 (&self.ws_arena, snap_rec),
                 list,
                 rec_b,
             )?;
-            let snap_conv = self.ws.d_gdp_snap_conv.offset_bytes(i * conv_b);
-            for j in (accepted + 1)..=k {
-                let s = ((pos_start + j) % 4) * tap_b;
+            let snap_conv0 = self.ws.d_gdp_snap_conv.offset_bytes(i * conv_b);
+            let snap_conv1 = self.ws.d_gdp_snap_conv.offset_bytes((n_gdp + i) * conv_b);
+            if two_chunks && accepted < 4 {
+                // Chunk 1 overwrote conv ring taps; restore post-chunk-0 ring first, then roll
+                // back taps `(accepted + 1)..=3` to pre-chunk-0 (`snap_conv0`).
                 self.state_arena.copy_from_arena_to_plane(
-                    (conv_id, 0, s),
-                    (&self.ws_arena, snap_conv.offset_bytes(s)),
+                    (conv_id, 0, 0),
+                    (&self.ws_arena, snap_conv1),
                     list,
-                    tap_b,
+                    conv_b,
                 )?;
+                for j in (accepted + 1)..=3 {
+                    let s = ((pos_start + j) % 4) * tap_b;
+                    self.state_arena.copy_from_arena_to_plane(
+                        (conv_id, 0, s),
+                        (&self.ws_arena, snap_conv0.offset_bytes(s)),
+                        list,
+                        tap_b,
+                    )?;
+                }
+            } else {
+                let base_snap = if two_chunks { snap_conv1 } else { snap_conv0 };
+                for j in (accepted + 1)..=k {
+                    let s = ((pos_start + j) % 4) * tap_b;
+                    self.state_arena.copy_from_arena_to_plane(
+                        (conv_id, 0, s),
+                        (&self.ws_arena, base_snap.offset_bytes(s)),
+                        list,
+                        tap_b,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -986,18 +1138,94 @@ impl CompiledEngine {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
+        self.forward_wide_verify_topk64_masked(
+            tokens,
+            pos_start,
+            0,
+            &mut |_| None,
+            out_vals,
+            out_ids,
+        )
+    }
+
+    pub(crate) fn forward_wide_verify_topk64_masked(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        skip_lm_rows: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
         if let Some(mx) = self.moe.exec.as_mut() {
             mx.wait_pending_promo()?;
         }
         let m = tokens.len();
-        if m > 1 {
-            self.snapshot_gdp_conv_pre()?;
+        let lm_rows = m
+            .checked_sub(skip_lm_rows)
+            .filter(|&n| n > 0 && m <= MAX_VERIFY_M)
+            .ok_or_else(|| {
+                EngineError::Runtime(format!(
+                    "forward_wide_verify_topk64_masked invalid m={m} skip={skip_lm_rows}"
+                ))
+            })?;
+        let dim = self.cfg.hidden_size as usize;
+        let dim_b = dim * 2;
+        if m <= 4 {
+            if m > 1 {
+                self.snapshot_gdp_conv_pre(0)?;
+            }
+            let _ = self.run_wide_trunk_and_readout(tokens, pos_start, true, m > 1, &[])?;
+        } else {
+            // Split `m = 5..=8` into two <=4 chunks so the 4-tap GDP conv ring has lossless
+            // pre-chunk-0 and pre-chunk-1 snapshots while assembling contiguous `ws.d_norm[0..m]`.
+            self.snapshot_gdp_conv_pre(0)?;
+            let _ = self.run_wide_trunk_and_readout(&tokens[..4], pos_start, true, true, &[])?;
+            {
+                let list = self.runtime.compute()?;
+                self.ws.d_norm.copy_d2d_same_arena(
+                    &mut self.ws_arena,
+                    self.ws.d_mtp_x,
+                    list,
+                    4 * dim_b,
+                    None,
+                    &[],
+                )?;
+            }
+            self.snapshot_gdp_conv_pre(1)?;
+            self.snapshot_gdp_rec_slot(3)?;
+            let (_, rec_b, _) = self.gdp_state_sizes();
+            let orig_snap_rec = self.ws.d_gdp_snap_rec;
+            if !orig_snap_rec.is_null() {
+                self.ws.d_gdp_snap_rec = orig_snap_rec.offset_bytes(4 * rec_b);
+            }
+            let chunk1_res =
+                self.run_wide_trunk_and_readout(&tokens[4..], pos_start + 4, true, true, &[]);
+            self.ws.d_gdp_snap_rec = orig_snap_rec;
+            chunk1_res?;
+            let list = self.runtime.compute()?;
+            self.ws.d_norm.copy_d2d_same_arena(
+                &mut self.ws_arena,
+                self.ws.d_mtp_x.offset_bytes(4 * dim_b),
+                list,
+                (m - 4) * dim_b,
+                None,
+                &[],
+            )?;
+            self.ws.d_mtp_x.copy_d2d_same_arena(
+                &mut self.ws_arena,
+                self.ws.d_norm,
+                list,
+                m * dim_b,
+                None,
+                &[],
+            )?;
         }
-        let _ = self.run_wide_trunk_and_readout(tokens, pos_start, true, m > 1, &[])?;
-        self.lm_topk64(
-            self.ws.d_norm,
-            m,
-            self.cfg.hidden_size as usize,
+        self.lm_topk64_masked(
+            self.ws.d_norm.offset_bytes(skip_lm_rows * dim_b),
+            lm_rows,
+            dim,
+            prepare_mask,
             out_vals,
             out_ids,
         )

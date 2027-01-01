@@ -11,6 +11,7 @@ use xedeek_gpu::{
 
 use crate::causal_target::DevSlice;
 use crate::drafters::dflash2::loader::DFLASH2_TOPK;
+use crate::lm_head::GpuBitmaskStaging;
 use crate::models::compiled::ops::dhc::{
     dispatch_dynamic_hc_input, dispatch_inject_hc_block, dispatch_inject_moe_residual,
     dispatch_resident_dhc_moe, make_packed_step,
@@ -105,6 +106,7 @@ pub(crate) struct EmbeddedMtpRunner {
     cfg: ModelConfig,
     w: MtpDeviceWeights,
     s: MtpScratch,
+    bitmask_staging: GpuBitmaskStaging,
     max_ctx: usize,
     vram_bytes: u64,
     kv_len: usize,
@@ -138,6 +140,7 @@ impl EmbeddedMtpRunner {
             cfg,
             w,
             s,
+            bitmask_staging: GpuBitmaskStaging::new(&ctx),
             max_ctx,
             vram_bytes,
             kv_len: 0,
@@ -213,7 +216,7 @@ impl EmbeddedMtpRunner {
         let row_b = 4 * (self.cfg.hidden_size as usize) * 2;
         for (i, chunk) in toks.chunks(MTP_MAX_M).enumerate() {
             let sl = hc.offset_bytes(i * MTP_MAX_M * row_b);
-            let _ = self.forward_chunk(model, chunk, MtpTargetHcSrc::ModelWs(sl), None)?;
+            let _ = self.forward_chunk(model, chunk, MtpTargetHcSrc::ModelWs(sl), None, None)?;
         }
         Ok(())
     }
@@ -224,8 +227,33 @@ impl EmbeddedMtpRunner {
         next_tok: i32,
     ) -> Result<(), EngineError> {
         if std::mem::take(&mut self.has_pending_hc) {
-            let _ = self.forward_chunk(model, &[next_tok], MtpTargetHcSrc::Pending, None)?;
+            let _ = self.forward_chunk(model, &[next_tok], MtpTargetHcSrc::Pending, None, None)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn step_no_readout(
+        &mut self,
+        model: &mut CompiledEngine,
+        toks: &[i32],
+        src: MtpTargetHcSrc,
+    ) -> Result<(), EngineError> {
+        if toks.is_empty() || toks.len() > MTP_MAX_M {
+            return Err(EngineError::Runtime(format!(
+                "MTP step_no_readout invalid len {}",
+                toks.len()
+            )));
+        }
+        match src {
+            MtpTargetHcSrc::Pending => {
+                if !std::mem::take(&mut self.has_pending_hc) {
+                    return Err(EngineError::Runtime("MTP step without pending hc".into()));
+                }
+            }
+            MtpTargetHcSrc::ModelWs(_) => self.has_pending_hc = false,
+            MtpTargetHcSrc::SelfRow => {}
+        }
+        let _ = self.forward_chunk(model, toks, src, None, None)?;
         Ok(())
     }
 
@@ -235,6 +263,7 @@ impl EmbeddedMtpRunner {
         toks: &[i32],
         src: MtpTargetHcSrc,
         readout: MtpReadoutMode,
+        bitmask: Option<&[u32]>,
     ) -> Result<MtpDraftOutput, EngineError> {
         if toks.is_empty() || toks.len() > MTP_MAX_M {
             return Err(EngineError::Runtime(format!(
@@ -251,7 +280,7 @@ impl EmbeddedMtpRunner {
             MtpTargetHcSrc::ModelWs(_) => self.has_pending_hc = false,
             MtpTargetHcSrc::SelfRow => {}
         }
-        self.forward_chunk(model, toks, src, Some(readout))?
+        self.forward_chunk(model, toks, src, Some(readout), bitmask)?
             .ok_or_else(|| EngineError::Runtime("MTP draft produced no output".into()))
     }
 
@@ -339,6 +368,7 @@ impl EmbeddedMtpRunner {
         toks: &[i32],
         target_hc: MtpTargetHcSrc,
         readout: Option<MtpReadoutMode>,
+        bitmask: Option<&[u32]>,
     ) -> Result<Option<MtpDraftOutput>, EngineError> {
         let (m, pos_local) = (toks.len(), self.kv_len);
         if pos_local + m > self.max_ctx {
@@ -443,7 +473,8 @@ impl EmbeddedMtpRunner {
                 1,
             )?;
         }
-        self.run_mtp_lm_head(model, toks[m - 1], readout).map(Some)
+        self.run_mtp_lm_head(model, toks[m - 1], readout, bitmask)
+            .map(Some)
     }
 
     fn run_mtp_lm_head(
@@ -451,6 +482,7 @@ impl EmbeddedMtpRunner {
         model: &mut CompiledEngine,
         tok: i32,
         readout: MtpReadoutMode,
+        bitmask: Option<&[u32]>,
     ) -> Result<MtpDraftOutput, EngineError> {
         let h = model.mtp_host();
         let compat =
@@ -458,8 +490,23 @@ impl EmbeddedMtpRunner {
         let mode = self
             .vocab_fallback
             .select_lm_head(&self.w.vocab_map, tok, compat);
-        self.vocab_fallback.record_mode(mode);
-        let full = mode == MtpLmHeadMode::TargetFullVocab;
+        let mut full = mode == MtpLmHeadMode::TargetFullVocab;
+        let mut pruned_mask = Vec::new();
+        let mut use_pruned_mask = false;
+        if let Some(target_mask) = bitmask {
+            if !full && !self.w.vocab_map.is_empty() {
+                if project_mask_to_pruned_vocab(target_mask, &self.w.vocab_map, &mut pruned_mask) {
+                    use_pruned_mask = true;
+                } else if compat {
+                    full = true;
+                }
+            }
+        }
+        self.vocab_fallback.record_mode(if full {
+            MtpLmHeadMode::TargetFullVocab
+        } else {
+            MtpLmHeadMode::Pruned
+        });
         let (cat, ws, list, d) = (h.catalog, h.ws, h.runtime.compute()?, self.s.d);
         let (logits, vocab) = if full {
             h.lm_head.linear_f16(
@@ -483,7 +530,42 @@ impl EmbeddedMtpRunner {
                 .dispatch(cat, list, x, out, TypedResidual::None, 1)?;
             (d.logits_f16.addr(), lm.out_features)
         };
-        self.readout_mtp_logits(model, logits, vocab, full, readout)
+        let eff_mask = if use_pruned_mask {
+            Some(pruned_mask.as_slice())
+        } else if full || self.w.vocab_map.is_empty() {
+            bitmask
+        } else {
+            Some(pruned_mask.as_slice())
+        };
+        let eff_readout = if eff_mask.is_some() {
+            MtpReadoutMode::TopK64
+        } else {
+            readout
+        };
+        self.readout_mtp_logits(model, logits, vocab, full, eff_readout, eff_mask)
+    }
+
+    fn upload_mtp_bitmask(
+        &mut self,
+        list: &mut xedeek_gpu::ImmediateList,
+        vocab: i32,
+        full: bool,
+        bitmask: Option<&[u32]>,
+    ) -> Result<Option<(u64, i32)>, EngineError> {
+        let Some(words) = bitmask else {
+            return Ok(None);
+        };
+        let active_v = if full {
+            (self.cfg.active_lm_head_vocab as usize).min(vocab as usize)
+        } else {
+            vocab as usize
+        };
+        self.bitmask_staging
+            .prepare_and_upload(list, 1, (vocab as usize, active_v), &mut |dst| {
+                dst.clear();
+                dst.extend_from_slice(words);
+                Some(words.len())
+            })
     }
 
     fn readout_mtp_logits(
@@ -493,6 +575,7 @@ impl EmbeddedMtpRunner {
         vocab: i32,
         full: bool,
         readout: MtpReadoutMode,
+        bitmask: Option<&[u32]>,
     ) -> Result<MtpDraftOutput, EngineError> {
         let h = model.mtp_host();
         let (cat, ws, list, d) = (h.catalog, h.ws, h.runtime.compute()?, self.s.d);
@@ -518,6 +601,7 @@ impl EmbeddedMtpRunner {
             }
             MtpReadoutMode::TopK64 => {
                 let nb = GPU_VERIFY_TOPK * 4;
+                let gpu_mask = self.upload_mtp_bitmask(list, vocab, full, bitmask)?;
                 MiscKernels::new(cat).gpu_topk64_logits_f16(
                     list,
                     logits,
@@ -525,7 +609,7 @@ impl EmbeddedMtpRunner {
                     d.topk_ids.addr(),
                     1,
                     vocab,
-                    None,
+                    gpu_mask,
                     None,
                     &[],
                 )?;
@@ -635,6 +719,28 @@ impl EmbeddedMtpRunner {
             (m, true, false, false),
         )
     }
+}
+
+fn project_mask_to_pruned_vocab(
+    target_mask: &[u32],
+    vocab_map: &[i32],
+    dst: &mut Vec<u32>,
+) -> bool {
+    dst.clear();
+    dst.resize(vocab_map.len().div_ceil(32), 0u32);
+    let mut any = false;
+    for (i, &tid) in vocab_map.iter().enumerate() {
+        if let Ok(u) = usize::try_from(tid) {
+            if target_mask
+                .get(u >> 5)
+                .is_some_and(|&w| ((w >> (u & 31)) & 1) != 0)
+            {
+                dst[i >> 5] |= 1u32 << (i & 31);
+                any = true;
+            }
+        }
+    }
+    any
 }
 
 fn sync_topk_host<'a>(

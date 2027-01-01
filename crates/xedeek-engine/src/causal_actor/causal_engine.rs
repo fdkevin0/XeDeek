@@ -472,6 +472,159 @@ fn prefill_standard_sequence<T: CausalTarget>(
     Ok((argmax_tok, logits_opt, ran_prefill))
 }
 
+fn ingest_standard_forced_span<T: CausalTarget>(
+    target: &mut T,
+    sampler: &mut ConstrainedSampler,
+    ingest: &[i32],
+    pos_start: usize,
+    recent: &[i32],
+    next_argmax: &mut Option<i32>,
+) -> Result<i32, EngineError> {
+    let chunk_cap = target.max_prefill_chunk_m().max(1);
+    let mut off = 0usize;
+    while off < ingest.len() {
+        let end = (off + chunk_cap).min(ingest.len());
+        let chunk = &ingest[off..end];
+        let is_last = end == ingest.len();
+        let pos = pos_start + off;
+        if !is_last {
+            target.prefill_chunk_slot(0, chunk, pos, false, false)?;
+            off = end;
+            continue;
+        }
+        let mut vals = [0.0f32; LM_VERIFY_TOPK];
+        let mut ids = [0i32; LM_VERIFY_TOPK];
+        if target.prefill_chunk_slot_masked_topk64(
+            0,
+            chunk,
+            pos,
+            &mut |dst| sampler.prepare_bitmask_row(dst),
+            &mut vals,
+            &mut ids,
+        )? {
+            *next_argmax = None;
+            return Ok(sampler.sample_from_masked_topk(&vals, &ids, recent));
+        }
+        let (raw_argmax, next_logits) = target.prefill_chunk_slot(0, chunk, pos, true, true)?;
+        *next_argmax = Some(raw_argmax);
+        return Ok(match next_logits {
+            Some(mut logits) => sampler.sample_with_logprob(&mut logits, recent).0,
+            None => raw_argmax,
+        });
+    }
+    unreachable!("ingest_standard_forced_span requires non-empty ingest")
+}
+
+enum StandardJumpOutcome {
+    None,
+    Stepped,
+    Done,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "standalone jump-forward helper sharing standard decode loop state"
+)]
+fn try_run_standard_jump_forward<T: CausalTarget>(
+    target: &mut T,
+    sampler: &mut ConstrainedSampler,
+    req: &GenerateRequest,
+    max_gen: usize,
+    max_ctx: usize,
+    tx: &mpsc::Sender<TokenBatch>,
+    cancel: &CancellationToken,
+    metrics: &mut GenMetrics,
+    recent: &mut Vec<i32>,
+    cur_tok: &mut i32,
+    pos: &mut usize,
+    hit_eos: &mut bool,
+    next_argmax: &mut Option<i32>,
+) -> Result<StandardJumpOutcome, EngineError> {
+    let rem_gen = max_gen - metrics.generated.len();
+    let rem_ctx = max_ctx - *pos;
+    let (Some(mask), _) = sampler.flush_mask_mut() else {
+        return Ok(StandardJumpOutcome::None);
+    };
+    let (forced, terminated) = crate::spec_driver::harvest_forced_tokens(
+        mask,
+        rem_gen,
+        rem_ctx,
+        req.stop_tokens(),
+        req.has_eos(),
+    );
+    if forced.is_empty() {
+        return Ok(StandardJumpOutcome::None);
+    }
+    metrics.generated.extend_from_slice(&forced);
+    recent.extend_from_slice(&forced);
+    if !send_stream_event(tx, TokenBatch::from_tokens(forced.clone()), cancel) {
+        metrics.cancelled = true;
+        return Ok(StandardJumpOutcome::Done);
+    }
+    if terminated || cancel.is_cancelled() {
+        metrics.cancelled = cancel.is_cancelled();
+        return Ok(StandardJumpOutcome::Done);
+    }
+    let mut ingest = Vec::with_capacity(1 + forced.len());
+    ingest.push(*cur_tok);
+    ingest.extend_from_slice(&forced);
+    let next_tok =
+        ingest_standard_forced_span(target, sampler, &ingest, *pos, recent, next_argmax)?;
+    metrics.generated.push(next_tok);
+    recent.push(next_tok);
+    if !send_stream_event(tx, ConstrainedSampler::single_batch(next_tok, None), cancel) {
+        metrics.cancelled = true;
+        return Ok(StandardJumpOutcome::Done);
+    }
+    target.on_step_emitted();
+    *cur_tok = next_tok;
+    *pos += ingest.len();
+    *hit_eos = req.is_eos_token(*cur_tok) || (!req.has_eos() && sampler.is_grammar_complete());
+    Ok(StandardJumpOutcome::Stepped)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-token decode helper sharing standard decode loop state"
+)]
+fn decode_one_standard_step<T: CausalTarget>(
+    target: &mut T,
+    sampler: &mut ConstrainedSampler,
+    cur_tok: i32,
+    pos: usize,
+    use_masked_topk: bool,
+    greedy: bool,
+    recent: &[i32],
+    next_argmax: &mut Option<i32>,
+) -> Result<(i32, Option<xedeek_runtime::api::TokenLogprob>), EngineError> {
+    if use_masked_topk {
+        let mut vals = [0.0f32; LM_VERIFY_TOPK];
+        let mut ids = [0i32; LM_VERIFY_TOPK];
+        if target.decode_one_masked_topk64(
+            cur_tok,
+            pos,
+            &mut |dst| sampler.prepare_bitmask_row(dst),
+            &mut vals,
+            &mut ids,
+        )? {
+            *next_argmax = None;
+            return Ok((sampler.sample_from_masked_topk(&vals, &ids, recent), None));
+        }
+        let (raw_argmax, next_logits) = target.decode_one(cur_tok, pos, true)?;
+        *next_argmax = Some(raw_argmax);
+        return Ok(match next_logits {
+            Some(mut logits) => sampler.sample_with_logprob(&mut logits, recent),
+            None => (raw_argmax, None),
+        });
+    }
+    let (raw_argmax, next_logits) = target.decode_one(cur_tok, pos, !greedy)?;
+    *next_argmax = Some(raw_argmax);
+    Ok(match (!greedy, next_logits) {
+        (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, recent),
+        _ => (raw_argmax, None),
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single-sequence standard decode pipeline"
@@ -495,6 +648,7 @@ fn run_standard_decode<T: CausalTarget>(
         req.prompt_ids.clone(),
     );
     let use_masked_topk = !greedy && !requires_full_logits(&req.sampling) && sampler.has_mask();
+    let max_ctx = target.max_ctx();
 
     let t_dec = Instant::now();
     let mut next_argmax = None;
@@ -527,39 +681,42 @@ fn run_standard_decode<T: CausalTarget>(
             req.prompt_ids.len(),
             req.is_eos_token(cur_tok) || (!req.has_eos() && sampler.is_grammar_complete()),
         );
-        while !hit_eos && !metrics.cancelled && metrics.generated.len() < max_gen {
+        while !hit_eos && !metrics.cancelled && metrics.generated.len() < max_gen && pos < max_ctx {
             if cancel.is_cancelled() {
                 metrics.cancelled = true;
                 break;
             }
-            let (next_tok, next_lp) = if use_masked_topk {
-                let mut vals = [0.0f32; LM_VERIFY_TOPK];
-                let mut ids = [0i32; LM_VERIFY_TOPK];
-                if target.decode_one_masked_topk64(
-                    cur_tok,
-                    pos,
-                    &mut |dst| sampler.prepare_bitmask_row(dst),
-                    &mut vals,
-                    &mut ids,
+            if use_masked_topk {
+                match try_run_standard_jump_forward(
+                    target,
+                    &mut sampler,
+                    req,
+                    max_gen,
+                    max_ctx,
+                    tx,
+                    cancel,
+                    metrics,
+                    &mut recent,
+                    &mut cur_tok,
+                    &mut pos,
+                    &mut hit_eos,
+                    &mut next_argmax,
                 )? {
-                    next_argmax = None;
-                    (sampler.sample_from_masked_topk(&vals, &ids, &recent), None)
-                } else {
-                    let (raw_argmax, next_logits) = target.decode_one(cur_tok, pos, true)?;
-                    next_argmax = Some(raw_argmax);
-                    match next_logits {
-                        Some(mut logits) => sampler.sample_with_logprob(&mut logits, &recent),
-                        None => (raw_argmax, None),
-                    }
+                    StandardJumpOutcome::None => {}
+                    StandardJumpOutcome::Stepped => continue,
+                    StandardJumpOutcome::Done => break,
                 }
-            } else {
-                let (raw_argmax, next_logits) = target.decode_one(cur_tok, pos, !greedy)?;
-                next_argmax = Some(raw_argmax);
-                match (!greedy, next_logits) {
-                    (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, &recent),
-                    _ => (raw_argmax, None),
-                }
-            };
+            }
+            let (next_tok, next_lp) = decode_one_standard_step(
+                target,
+                &mut sampler,
+                cur_tok,
+                pos,
+                use_masked_topk,
+                greedy,
+                &recent,
+                &mut next_argmax,
+            )?;
             metrics.generated.push(next_tok);
             recent.push(next_tok);
             if !send_stream_event(
@@ -597,10 +754,15 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
         self.target.save_mid_prefill_checkpoints()
     }
     fn prefers_exclusive_single_request(&self, req: &GenerateRequest, queue_len: usize) -> bool {
+        let constrained = req.sampling.response_format.is_constrained();
+        let full_logits = requires_full_logits(&req.sampling);
         queue_len == 1
             && req.multimodal_inputs.is_empty()
-            && !req.sampling.response_format.is_constrained()
-            && (self.spec.is_some() || self.target.has_custom_speculative())
+            && (self.spec.as_ref().is_some_and(|s| {
+                !constrained || (!full_logits && s.runner.supports_structured_output())
+            }) || (self.target.has_custom_speculative()
+                && (!constrained
+                    || (!full_logits && self.target.supports_constrained_custom_speculative()))))
     }
     fn create_structured_mask(
         &mut self,
@@ -668,6 +830,24 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         self.target
             .prefill_chunk_slot(slot, toks, pos_start, compute_logits, want_logits)
+    }
+    fn prefill_chunk_slot_masked_topk64(
+        &mut self,
+        slot: usize,
+        toks: &[i32],
+        pos_start: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        self.target.prefill_chunk_slot_masked_topk64(
+            slot,
+            toks,
+            pos_start,
+            prepare_mask,
+            out_topk_vals,
+            out_topk_ids,
+        )
     }
     fn decode_batch_slots(
         &mut self,
@@ -793,27 +973,50 @@ impl<T: CausalTarget> EngineState<T> {
         let is_multimodal = !req.multimodal_inputs.is_empty();
         let full_logits = requires_full_logits(&req.sampling);
         let constrained = req.sampling.response_format.is_constrained();
-        if !is_multimodal && !constrained {
+        if !is_multimodal {
             let mut cb = |batch: &[i32]| {
                 send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel)
             };
-            if let Some(spec) = self
-                .spec
-                .as_mut()
-                .filter(|s| !s.external_only_multi_tok || (!full_logits && max_gen > 1))
-            {
+            if let Some(spec) = self.spec.as_mut().filter(|s| {
+                (!constrained || (!full_logits && s.runner.supports_structured_output()))
+                    && (!s.external_only_multi_tok || (!full_logits && max_gen > 1))
+            }) {
+                let mask = if constrained {
+                    self.structured_cache
+                        .create_mask(&req.sampling.response_format, req.eos_id)
+                        .map_err(EngineError::into_server_error)?
+                } else {
+                    None
+                };
                 if let CustomSpecRunOutcome::Finished(out) = spec
                     .runner
-                    .run_interruptible(&mut self.target, req, max_gen, &mut cb, &mut || false)
+                    .run_interruptible_constrained(
+                        &mut self.target,
+                        req,
+                        max_gen,
+                        mask,
+                        &mut cb,
+                        &mut || false,
+                    )
                     .map_err(EngineError::into_server_error)?
                 {
                     return Ok(self.finish_spec_metrics(out, req.prompt_ids.len()));
                 }
             }
-            if !full_logits && self.target.has_custom_speculative() {
+            if !full_logits
+                && self.target.has_custom_speculative()
+                && (!constrained || self.target.supports_constrained_custom_speculative())
+            {
+                let mask = if constrained {
+                    self.structured_cache
+                        .create_mask(&req.sampling.response_format, req.eos_id)
+                        .map_err(EngineError::into_server_error)?
+                } else {
+                    None
+                };
                 if let Some(out) = self
                     .target
-                    .generate_custom_speculative(req, max_gen, &mut cb)
+                    .generate_custom_speculative_constrained(req, max_gen, mask, &mut cb)
                     .map_err(EngineError::into_server_error)?
                 {
                     return Ok(self.finish_spec_metrics(out, req.prompt_ids.len()));
