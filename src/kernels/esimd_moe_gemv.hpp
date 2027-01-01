@@ -152,6 +152,164 @@ XEDEEK_ESIMD_INLINE void slm_reduce_pair_swiglu_m1(int lid, int local_t, int s, 
   }
 }
 
+// Unified 0..cnt Split-K Grouped GEMV verify skeleton shared across LowBit, FP4, and W4A16G32Asym.
+template <int SPLIT_K, bool kIsGateUp, uint32_t kLutBytes = 0u, typename InitLutFn,
+          typename AccumSingleGuFn, typename AccumBranchFn, typename EmitGuFn,
+          typename EmitSingleFn>
+XEDEEK_ESIMD_INLINE void moe_grouped_verify_skeleton(
+    sycl::nd_item<1> item, int wgs_per_group, const int32_t* group_slots,
+    const int32_t* group_tok_cnt, const int32_t* group_in_ids, const int32_t* group_pair_ids,
+    int group_stride, int num_tiles, int num_k_groups, int k_dim, const sycl::half* x_in,
+    InitLutFn&& init_lut, AccumSingleGuFn&& accum_single_gu, AccumBranchFn&& accum_branch,
+    EmitGuFn&& emit_gu, EmitSingleFn&& emit_single) {
+  static_assert(SPLIT_K > 1 && (16 % SPLIT_K) == 0);
+  if constexpr (kIsGateUp) static_assert(SPLIT_K >= 4);
+  constexpr int kWgTiles = 16 / SPLIT_K;
+  constexpr uint32_t kThreadBytes = 256u;
+  esimd::slm_init<kLutBytes + 16u * kThreadBytes>();
+
+  const int wg_id = static_cast<int>(item.get_group(0));
+  const int g = wg_id / wgs_per_group;
+  const int wg_in_g = wg_id - g * wgs_per_group;
+  const int32_t slot = group_slots[g];
+  const int cnt = group_tok_cnt[g];
+  if (slot < 0 || cnt <= 0) return;
+
+  const int lid = static_cast<int>(item.get_local_id(0));
+  if constexpr (kLutBytes > 0u) init_lut(lid);
+
+  const int local_nt = lid / SPLIT_K;
+  const int s = lid % SPLIT_K;
+  const int nt = wg_in_g * kWgTiles + local_nt;
+  const bool valid_nt = (nt < num_tiles);
+  const int kg_begin = (s * num_k_groups) / SPLIT_K;
+  const int kg_end = ((s + 1) * num_k_groups) / SPLIT_K;
+
+  const int32_t* g_in = group_in_ids + static_cast<size_t>(g) * static_cast<size_t>(group_stride);
+  const int32_t* g_pairs =
+      group_pair_ids + static_cast<size_t>(g) * static_cast<size_t>(group_stride);
+  const uint32_t my_slm = kLutBytes + static_cast<uint32_t>(lid) * kThreadBytes;
+  const uint32_t grp_slm = kLutBytes + static_cast<uint32_t>(local_nt * SPLIT_K) * kThreadBytes;
+
+  if (cnt == 1) {
+    const sycl::half* x0 = x_in + static_cast<size_t>(g_in[0]) * static_cast<size_t>(k_dim);
+    const int32_t pair0 = g_pairs[0];
+    if constexpr (kIsGateUp) {
+      esimd::simd<float, 16> g_acc = 0.0f, u_acc = 0.0f;
+      if (valid_nt && kg_begin < kg_end) {
+        accum_single_gu(slot, nt, x0, kg_begin, kg_end, g_acc, u_acc);
+      }
+      if (valid_nt) {
+        esimd::slm_block_store<float, 16>(my_slm, g_acc);
+        esimd::slm_block_store<float, 16>(my_slm + 64u, u_acc);
+      }
+      esimd::barrier();
+      if (valid_nt && s == 0) {
+        const auto g_sum = slm_reduce_splitk_vec16<SPLIT_K>(grp_slm, kThreadBytes);
+        const auto u_sum = slm_reduce_splitk_vec16<SPLIT_K>(grp_slm + 64u, kThreadBytes);
+        emit_gu(slot, nt, pair0, g_sum, u_sum);
+      }
+    } else {
+      esimd::simd<float, 16> acc[1] = {0.0f};
+      const sycl::half* xp[1] = {x0};
+      if (valid_nt && kg_begin < kg_end) {
+        accum_branch(std::integral_constant<int, 1>{}, slot, nt, 0, xp, kg_begin, kg_end, acc);
+      }
+      if (valid_nt) esimd::slm_block_store<float, 16>(my_slm, acc[0]);
+      esimd::barrier();
+      if (valid_nt && s == 0) {
+        const auto sum = slm_reduce_splitk_vec16<SPLIT_K>(grp_slm, kThreadBytes);
+        emit_single(slot, nt, g, 0, pair0, sum);
+      }
+    }
+    return;
+  }
+
+  for (int tok_base = 0; tok_base < cnt; tok_base += 4) {
+    const int valid_m = ((cnt - tok_base) < 4) ? (cnt - tok_base) : 4;
+    const sycl::half* r0 = x_in + static_cast<size_t>(g_in[tok_base]) * static_cast<size_t>(k_dim);
+    const sycl::half* r1 =
+        (valid_m > 1)
+            ? (x_in + static_cast<size_t>(g_in[tok_base + 1]) * static_cast<size_t>(k_dim))
+            : r0;
+    const sycl::half* r2 =
+        (valid_m > 2)
+            ? (x_in + static_cast<size_t>(g_in[tok_base + 2]) * static_cast<size_t>(k_dim))
+            : r0;
+    const sycl::half* r3 =
+        (valid_m > 3)
+            ? (x_in + static_cast<size_t>(g_in[tok_base + 3]) * static_cast<size_t>(k_dim))
+            : r0;
+
+    auto run_branch = [&](int branch) XEDEEK_ESIMD_LAMBDA {
+      if (valid_m == 1) {
+        esimd::simd<float, 16> acc[1] = {0.0f};
+        const sycl::half* xp[1] = {r0};
+        if (valid_nt && kg_begin < kg_end) {
+          accum_branch(std::integral_constant<int, 1>{}, slot, nt, branch, xp, kg_begin, kg_end,
+                       acc);
+        }
+        if (valid_nt) esimd::slm_block_store<float, 16>(my_slm, acc[0]);
+      } else if (valid_m <= 2) {
+        esimd::simd<float, 16> acc[2] = {0.0f, 0.0f};
+        const sycl::half* xp[2] = {r0, r1};
+        if (valid_nt && kg_begin < kg_end) {
+          accum_branch(std::integral_constant<int, 2>{}, slot, nt, branch, xp, kg_begin, kg_end,
+                       acc);
+        }
+        if (valid_nt) {
+          esimd::slm_block_store<float, 16>(my_slm, acc[0]);
+          esimd::slm_block_store<float, 16>(my_slm + 64u, acc[1]);
+        }
+      } else {
+        esimd::simd<float, 16> acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const sycl::half* xp[4] = {r0, r1, r2, r3};
+        if (valid_nt && kg_begin < kg_end) {
+          accum_branch(std::integral_constant<int, 4>{}, slot, nt, branch, xp, kg_begin, kg_end,
+                       acc);
+        }
+        if (valid_nt) {
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            if (r < valid_m) {
+              esimd::slm_block_store<float, 16>(my_slm + static_cast<uint32_t>(r) * 64u, acc[r]);
+            }
+          }
+        }
+      }
+    };
+
+    if constexpr (kIsGateUp) {
+      run_branch(0);
+      esimd::barrier();
+      esimd::simd<float, 16> g_sum = 0.0f;
+      if (valid_nt && s < valid_m) {
+        g_sum = slm_reduce_splitk_vec16<SPLIT_K>(grp_slm + static_cast<uint32_t>(s) * 64u,
+                                                 kThreadBytes);
+      }
+      esimd::barrier();
+      run_branch(1);
+      esimd::barrier();
+      if (valid_nt && s < valid_m) {
+        const auto u_sum = slm_reduce_splitk_vec16<SPLIT_K>(
+            grp_slm + static_cast<uint32_t>(s) * 64u, kThreadBytes);
+        emit_gu(slot, nt, g_pairs[tok_base + s], g_sum, u_sum);
+      }
+    } else {
+      run_branch(0);
+      esimd::barrier();
+      if (valid_nt) {
+        for (int r = s; r < valid_m; r += SPLIT_K) {
+          const auto sum = slm_reduce_splitk_vec16<SPLIT_K>(
+              grp_slm + static_cast<uint32_t>(r) * 64u, kThreadBytes);
+          emit_single(slot, nt, g, tok_base + r, g_pairs[tok_base + r], sum);
+        }
+      }
+    }
+    if (tok_base + 4 < cnt) esimd::barrier();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Unified W4A16_G128 Dense GEMV / Verify / Prefill Device Bodies
 // ---------------------------------------------------------------------------
@@ -194,37 +352,47 @@ XEDEEK_ESIMD_INLINE void w4a16_shared_gu_rows(int lid, int local_nt, int s, int 
                                               sycl::half* mid, int inter, SProps props,
                                               int active_m = M_TILE) {
   static_assert(M_TILE <= SPLIT_K);
-  constexpr uint32_t kRowBytes = 16u * sizeof(float);
-  constexpr uint32_t kBranchBytes = M_TILE * kRowBytes;
-  constexpr uint32_t kThreadBytes = 2u * kBranchBytes;
-  if (nt < num_tiles) {
-    const int begin = (s * num_k_groups) / SPLIT_K;
-    const int end = ((s + 1) * num_k_groups) / SPLIT_K;
+  auto run_mtile = [&](auto run_m_c) XEDEEK_ESIMD_LAMBDA {
+    constexpr int kRunM = run_m_c.value;
+    constexpr uint32_t kRowBytes = 16u * sizeof(float);
+    constexpr uint32_t kBranchBytes = kRunM * kRowBytes;
+    constexpr uint32_t kThreadBytes = 2u * kBranchBytes;
+    if (nt < num_tiles) {
+      const int begin = (s * num_k_groups) / SPLIT_K;
+      const int end = ((s + 1) * num_k_groups) / SPLIT_K;
 #pragma nounroll
-    for (int branch = 0; branch < 2; ++branch) {
-      const size_t base = static_cast<size_t>(2 * nt + branch) * num_k_groups;
-      esimd::simd<float, 16> acc[M_TILE];
+      for (int branch = 0; branch < 2; ++branch) {
+        const size_t base = static_cast<size_t>(2 * nt + branch) * num_k_groups;
+        esimd::simd<float, 16> acc[kRunM];
 #pragma unroll
-      for (int r = 0; r < M_TILE; ++r) acc[r] = 0.0f;
-      for (int kg = begin; kg < end; ++kg) {
-        w4a16_mtile_accumulate<M_TILE>(x, hidden, static_cast<size_t>(kg) * 128u,
-                                       qw + (base + kg) * 256u, sc + (base + kg) * 16u, props, acc,
-                                       active_m);
+        for (int r = 0; r < kRunM; ++r) acc[r] = 0.0f;
+        for (int kg = begin; kg < end; ++kg) {
+          w4a16_mtile_accumulate<kRunM>(x, hidden, static_cast<size_t>(kg) * 128u,
+                                        qw + (base + kg) * 256u, sc + (base + kg) * 16u, props, acc,
+                                        active_m);
+        }
+        const uint32_t off = lid * kThreadBytes + branch * kBranchBytes;
+#pragma unroll
+        for (int r = 0; r < kRunM; ++r)
+          esimd::slm_block_store<float, 16>(off + r * kRowBytes, acc[r]);
       }
-      const uint32_t off = lid * kThreadBytes + branch * kBranchBytes;
-#pragma unroll
-      for (int r = 0; r < M_TILE; ++r)
-        esimd::slm_block_store<float, 16>(off + r * kRowBytes, acc[r]);
+    }
+    esimd::barrier();
+    if (s < active_m && nt < num_tiles) {
+      const uint32_t off = local_nt * SPLIT_K * kThreadBytes + s * kRowBytes;
+      const auto gate = slm_reduce_splitk_vec16<SPLIT_K>(off, kThreadBytes);
+      const auto up = slm_reduce_splitk_vec16<SPLIT_K>(off + kBranchBytes, kThreadBytes);
+      esimd::block_store<sycl::half, 16>(mid + static_cast<size_t>(s) * inter + nt * 16,
+                                         eval_swiglu16(gate, up, 0.0f, 0.0f));
+    }
+  };
+  if constexpr (M_TILE == 4) {
+    if (active_m <= 2) {
+      run_mtile(std::integral_constant<int, 2>{});
+      return;
     }
   }
-  esimd::barrier();
-  if (s < active_m && nt < num_tiles) {
-    const uint32_t off = local_nt * SPLIT_K * kThreadBytes + s * kRowBytes;
-    const auto gate = slm_reduce_splitk_vec16<SPLIT_K>(off, kThreadBytes);
-    const auto up = slm_reduce_splitk_vec16<SPLIT_K>(off + kBranchBytes, kThreadBytes);
-    esimd::block_store<sycl::half, 16>(mid + static_cast<size_t>(s) * inter + nt * 16,
-                                       eval_swiglu16(gate, up, 0.0f, 0.0f));
-  }
+  run_mtile(std::integral_constant<int, M_TILE>{});
 }
 
 template <int SPLIT_K, typename EpilogueFn>

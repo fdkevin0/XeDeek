@@ -99,7 +99,10 @@ void anchor_nvfp4_kernels(void (**out)()) {
                &launch_moe_nvfp4_down_sconv_res_impl<sk>);
   });
   anchor_fns(out, &launch_nvfp4_dpas_prefill, &launch_moe_nvfp4_gate_up_swiglu_grouped_xmx,
-             &launch_moe_nvfp4_up_relu2_grouped_xmx, &launch_moe_nvfp4_down_grouped_xmx_stage1);
+             &launch_moe_nvfp4_up_relu2_grouped_xmx, &launch_moe_nvfp4_down_grouped_xmx_stage1,
+             &launch_moe_nvfp4_gate_up_swiglu_grouped_verify<8>,
+             &launch_moe_nvfp4_up_relu2_grouped_verify<8>,
+             &launch_moe_nvfp4_down_grouped_verify_stage1<4>);
 }
 
 }  // namespace xedeek::kernels

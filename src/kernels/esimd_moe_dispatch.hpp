@@ -11,6 +11,28 @@ namespace xedeek::kernels::moe_detail {
 // Unified MoE Device Kernel Bodies (shared across W4A16, W3A16, NVFP4, MXFP4)
 // ---------------------------------------------------------------------------
 
+template <bool kHasBias, bool kHasGlobalScales>
+XEDEEK_ESIMD_INLINE void apply_moe_gu_bias_scales(int32_t slot, int nt,
+                                                  const sycl::half* experts_bias,
+                                                  size_t expert_bias_stride,
+                                                  const float* experts_global_scales,
+                                                  esimd::simd<float, 16>& gate_acc,
+                                                  esimd::simd<float, 16>& up_acc) {
+  if constexpr (kHasBias) {
+    if (experts_bias != nullptr) {
+      const sycl::half* eb = experts_bias + static_cast<size_t>(slot) * expert_bias_stride;
+      gate_acc += esimd::simd<float, 16>(
+          esimd::block_load<sycl::half, 16>(eb + static_cast<size_t>(2 * nt) * 16u, kActProps));
+      up_acc += esimd::simd<float, 16>(
+          esimd::block_load<sycl::half, 16>(eb + static_cast<size_t>(2 * nt + 1) * 16u, kActProps));
+    }
+  }
+  if constexpr (kHasGlobalScales) {
+    gate_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 0u];
+    up_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 1u];
+  }
+}
+
 template <typename Trait, int SPLIT_K,
           int kWgTiles = (SPLIT_K <= 2) ? (32 / SPLIT_K) : (16 / SPLIT_K)>
 XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_kernel(
@@ -67,19 +89,8 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_kernel(
     }
   }
   if (valid_tile && slot >= 0) {
-    if constexpr (Trait::kHasBias) {
-      if (experts_bias != nullptr) {
-        const sycl::half* eb = experts_bias + static_cast<size_t>(slot) * expert_bias_stride;
-        gate_acc += esimd::simd<float, 16>(
-            esimd::block_load<sycl::half, 16>(eb + static_cast<size_t>(2 * nt) * 16u, kActProps));
-        up_acc += esimd::simd<float, 16>(esimd::block_load<sycl::half, 16>(
-            eb + static_cast<size_t>(2 * nt + 1) * 16u, kActProps));
-      }
-    }
-    if constexpr (Trait::kHasGlobalScales) {
-      gate_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 0u];
-      up_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 1u];
-    }
+    apply_moe_gu_bias_scales<Trait::kHasBias, Trait::kHasGlobalScales>(
+        slot, nt, experts_bias, expert_bias_stride, experts_global_scales, gate_acc, up_acc);
     const auto act = Trait::eval_act(gate_acc, up_acc, p0, p1);
     sycl::half* dst = out_mid + static_cast<size_t>(expert_idx) * inter + nt * 16;
     if constexpr (Trait::kUseStoreProps) {

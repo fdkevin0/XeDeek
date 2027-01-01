@@ -56,7 +56,10 @@ void anchor_mxfp4_kernels(void (**out)()) {
                &launch_moe_mxfp4_down_accum_impl<sk>, &launch_moe_mxfp4_up_relu2_impl<sk>);
   });
   anchor_fns(out, &launch_moe_mxfp4_gate_up_swiglu_grouped_xmx,
-             &launch_moe_mxfp4_down_grouped_xmx_stage1, &launch_moe_mxfp4_up_relu2_grouped_xmx);
+             &launch_moe_mxfp4_down_grouped_xmx_stage1, &launch_moe_mxfp4_up_relu2_grouped_xmx,
+             &launch_moe_mxfp4_gate_up_swiglu_grouped_verify<8>,
+             &launch_moe_mxfp4_up_relu2_grouped_verify<8>,
+             &launch_moe_mxfp4_down_grouped_verify_stage1<4>);
 }
 
 sycl::event launch_gpt_oss_router_topk(sycl::queue& q, const sycl::half* x,

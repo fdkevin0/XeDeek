@@ -16,8 +16,7 @@ use crate::linear_dispatch::{
 use crate::telemetry::op_profiler::OP_TAG_LM_HEAD_ARGMAX;
 use crate::EngineError;
 
-/// Top-K candidates returned per verified token by [`LmHeadDevice::forward_verify_topk64`].
-pub const LM_VERIFY_TOPK: usize = 64;
+pub use crate::causal_target::LM_VERIFY_TOPK;
 const F16_NEG_INF_BITS: u16 = 0xFC00;
 
 const fn is_supported_lm_head_dtype(dtype: TensorDType) -> bool {

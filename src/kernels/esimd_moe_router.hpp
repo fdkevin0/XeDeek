@@ -900,7 +900,7 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
   static_assert(M_TILE == 1 || M_TILE == 4, "M_TILE must be 1 or 4");
   constexpr int kLocal = 16;
   constexpr int kExpertsPerWg = 4;
-  constexpr int kRouterSplitK = M_TILE == 1 ? 4 : 2;
+  constexpr int kRouterSplitK = 4;
   constexpr int kTileN = 16;
   constexpr int kSharedSplitK = 16;
   constexpr uint32_t kRowBytes = static_cast<uint32_t>(kTileN * sizeof(float));

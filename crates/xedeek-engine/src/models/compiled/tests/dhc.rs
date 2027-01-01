@@ -1000,7 +1000,7 @@ fn qwen4_dhc_modelopt_q8_dense_nvfp4_experts_strict_recording_sink() {
     .unwrap());
     h.env.assert_branches(
         0,
-        "dhc_4stream_rmsnorm_inject_post q8_g128_linear_f16 q8_g128_gate_up_silu_f16 moe_nvfp4_gate_up_swiglu moe_nvfp4_down_accum moe_nvfp4_gate_up_swiglu_grouped moe_nvfp4_down_grouped_xmx_stage1 hc_dual_block_inject",
+        "dhc_4stream_rmsnorm_inject_post q8_g128_linear_f16 q8_g128_gate_up_silu_f16 moe_nvfp4_gate_up_swiglu moe_nvfp4_down_accum moe_nvfp4_gate_up_swiglu_grouped_verify moe_nvfp4_down_grouped_verify_stage1 hc_dual_block_inject",
         "w4a16_linear_split dhc4_fused",
     );
 }

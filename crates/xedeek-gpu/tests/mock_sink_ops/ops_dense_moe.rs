@@ -4,11 +4,12 @@
 use super::{load_catalog, Fixture};
 use xedeek_core::ExpertQuant;
 use xedeek_gpu::{
-    DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, DenseQuantLinearArgs, F16Epilogue,
-    F16LinearArgs, GptOssRouterArgs, KernelCatalog, LowBitKernels, MoeBuildPrefillHotMetaParams,
-    MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    classify_moe_regime, resolve_moe_kernel, DenseQuantFormat, DenseQuantGateUpArgs,
+    DenseQuantKernels, DenseQuantLinearArgs, F16Epilogue, F16LinearArgs, GptOssRouterArgs,
+    KernelCatalog, LowBitKernels, MoeBuildPrefillHotMetaParams, MoeDownReduceArgs,
+    MoeDownReduceHcInjectParams, MoeDownSconvResParams, MoeExecutionRegime,
     MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams,
-    MoeM1GateUpParams, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
+    MoeM1GateUpParams, MoeProjection, MoeRouter512Stage2Params, MoeRouterStage1SharedGuParams,
     MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams, Mxfp4Kernels, Nvfp4Kernels,
     PlanarSplit3, Q8GateUpSiluParams, TypedQ8LinearArgs, TypedResidual, TypedW4a16LinearArgs,
     W4a16G32AsymKernels, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
@@ -766,5 +767,244 @@ fn moe_w4_w3_g32_and_router_ops_validate_against_schema() {
     let mut fx = Fixture::new(strict);
     run_moe_w4_w3_and_g32(&cat, &mut fx);
     run_moe_hc_meta_and_routers(&cat, &mut fx);
+    assert!(fx.sink.launch_count() > 0);
+}
+
+const ALL_EXPERT_QUANTS: [ExpertQuant; 14] = [
+    ExpertQuant::W4A16G128,
+    ExpertQuant::W3A16G64,
+    ExpertQuant::W4A16G32Asym,
+    ExpertQuant::Nvfp4G16,
+    ExpertQuant::Mxfp4G32,
+    ExpertQuant::Iq4Xs,
+    ExpertQuant::Q3K,
+    ExpertQuant::Iq3Xxs,
+    ExpertQuant::Iq3S,
+    ExpertQuant::Q2K,
+    ExpertQuant::Q2_0,
+    ExpertQuant::Iq2Xxs,
+    ExpertQuant::Iq2Xs,
+    ExpertQuant::Iq2S,
+];
+
+fn k_align_for(q: ExpertQuant) -> i32 {
+    match q {
+        ExpertQuant::W4A16G128 => 128,
+        ExpertQuant::W3A16G64 | ExpertQuant::Nvfp4G16 | ExpertQuant::Mxfp4G32 => 64,
+        ExpertQuant::W4A16G32Asym => 32,
+        ExpertQuant::Iq4Xs
+        | ExpertQuant::Q3K
+        | ExpertQuant::Iq3Xxs
+        | ExpertQuant::Iq3S
+        | ExpertQuant::Q2K
+        | ExpertQuant::Q2_0
+        | ExpertQuant::Iq2Xxs
+        | ExpertQuant::Iq2Xs
+        | ExpertQuant::Iq2S => 256,
+    }
+}
+
+fn dispatch_moe_gu_for_regime(
+    cat: &KernelCatalog,
+    fx: &mut Fixture,
+    q: ExpertQuant,
+    m: i32,
+    ng: i32,
+    inter: i32,
+    hidden: i32,
+) {
+    let (b, g) = (fx.b, fx.grp);
+    let moe = MoeKernels::new(cat);
+    let nv = Nvfp4Kernels::new(cat);
+    let mx = Mxfp4Kernels::new(cat);
+    let lb = LowBitKernels::new(cat);
+    if m == 1 {
+        let p = pod!(MoeM1GateUpParams; x => b[0], experts_qw => b[1], experts_sc => b[2], experts_global_scales => b[3], experts_bias => b[3], active_expert_ids => b[4], out_mid => b[5], inter => inter);
+        dispatched!(
+            fx,
+            match q {
+                ExpertQuant::W4A16G128 => {
+                    moe.moe_w4a16_gate_up_swiglu(&mut fx.sink, &p, 8, hidden, 0)
+                }
+                ExpertQuant::W3A16G64 => {
+                    moe.moe_w3a16_gate_up_swiglu(&mut fx.sink, &p, (8, hidden), 0, None, &[])
+                }
+                ExpertQuant::W4A16G32Asym => moe.moe_w4a16_g32_asym_gate_up_swiglu(
+                    &mut fx.sink,
+                    &p,
+                    (8, hidden),
+                    0,
+                    None,
+                    &[],
+                ),
+                ExpertQuant::Nvfp4G16 => {
+                    nv.moe_nvfp4_gate_up_swiglu(&mut fx.sink, &p, (8, hidden), 0, None, &[])
+                }
+                ExpertQuant::Mxfp4G32 => {
+                    mx.moe_mxfp4_gate_up_swiglu(&mut fx.sink, &p, 8, hidden, None, &[])
+                }
+                _ => lb.moe_m1_gate_up_swiglu(&mut fx.sink, q, &p, (8, hidden), None, &[]),
+            }
+        );
+    } else {
+        let p = pod!(MoeGroupedGateUpParams; x => b[0], experts_qw => b[1], experts_sc => b[2], experts_global_scales => b[3], experts_bias => b[3], group_slots => g[0], group_tok_cnt => g[1], group_tok_ids => g[2], group_pair_ids => g[3], out_mid => b[5], num_groups => ng, group_stride => 8, inter => inter, hidden => hidden);
+        dispatched!(
+            fx,
+            match q {
+                ExpertQuant::W4A16G128 => moe.moe_gate_up_swiglu_grouped(&mut fx.sink, false, &p),
+                ExpertQuant::W3A16G64 => moe.moe_gate_up_swiglu_grouped(&mut fx.sink, true, &p),
+                ExpertQuant::W4A16G32Asym => {
+                    moe.moe_w4a16_g32_asym_gate_up_swiglu_grouped(&mut fx.sink, &p, None, &[])
+                }
+                ExpertQuant::Nvfp4G16 => {
+                    nv.moe_nvfp4_gate_up_swiglu_grouped(&mut fx.sink, &p, None, &[])
+                }
+                ExpertQuant::Mxfp4G32 => {
+                    mx.moe_mxfp4_gate_up_swiglu_grouped(&mut fx.sink, &p, None, &[])
+                }
+                _ => lb.moe_grouped_gate_up_swiglu(&mut fx.sink, q, &p, None, &[]),
+            }
+        );
+    }
+}
+
+fn dispatch_moe_dn_for_regime(
+    cat: &KernelCatalog,
+    fx: &mut Fixture,
+    q: ExpertQuant,
+    m: i32,
+    ng: i32,
+    inter: i32,
+    hidden: i32,
+) {
+    let (b, g) = (fx.b, fx.grp);
+    let moe = MoeKernels::new(cat);
+    let nv = Nvfp4Kernels::new(cat);
+    let mx = Mxfp4Kernels::new(cat);
+    let lb = LowBitKernels::new(cat);
+    if m == 1 {
+        let p = pod!(MoeM1DownAccumParams; x_mid => b[5], experts_qw => b[1], experts_sc => b[2], experts_global_scales => b[3], active_expert_ids => b[4], active_expert_weights => b[6], y => b[7], num_active => 8, hidden => hidden, inter => inter);
+        dispatched!(
+            fx,
+            match q {
+                ExpertQuant::W4A16G128 => moe.moe_w4a16_down_accum(&mut fx.sink, &p, 0, None, &[]),
+                ExpertQuant::W3A16G64 => moe.moe_w3a16_down_accum(&mut fx.sink, &p, 0),
+                ExpertQuant::W4A16G32Asym => {
+                    moe.moe_w4a16_g32_asym_down_accum(&mut fx.sink, &p, 0, None, &[])
+                }
+                ExpertQuant::Nvfp4G16 => nv.moe_nvfp4_down_accum(&mut fx.sink, &p, 0, None, &[]),
+                ExpertQuant::Mxfp4G32 => mx.moe_mxfp4_down_accum(&mut fx.sink, &p, None, &[]),
+                _ => lb.moe_m1_down_accum(&mut fx.sink, q, &p, None, &[]),
+            }
+        );
+    } else {
+        let s1 = pod!(MoeGroupedDownStage1Params; x_mid => b[5], experts_qw => b[1], experts_sc => b[2], experts_global_scales => b[3], experts_bias => b[3], group_slots => g[0], group_tok_cnt => g[1], group_pair_ids => g[3], group_tok_wts => g[4], pair_out_half => b[6], num_groups => ng, group_stride => 8, hidden => hidden, inter => inter);
+        let s2 = args!(MoeDownReduceArgs; pair_out_half => b[6], tok_hot_cnt => b[8], tok_hot_pair_ids => b[9], y => b[7], m => m, top_k => 8, hidden => hidden, residual_add => None);
+        dispatched!(
+            fx,
+            match q {
+                ExpertQuant::W4A16G128 => moe.moe_down_grouped_accum(&mut fx.sink, false, &s1, &s2),
+                ExpertQuant::W3A16G64 => moe.moe_down_grouped_accum(&mut fx.sink, true, &s1, &s2),
+                ExpertQuant::W4A16G32Asym => {
+                    moe.moe_w4a16_g32_asym_down_grouped_accum(&mut fx.sink, &s1, &s2, None, &[])
+                }
+                ExpertQuant::Nvfp4G16 => {
+                    nv.moe_nvfp4_down_grouped_accum(&mut fx.sink, &s1, &s2, None, &[])
+                }
+                ExpertQuant::Mxfp4G32 => {
+                    mx.moe_mxfp4_down_grouped_accum(&mut fx.sink, &s1, &s2, None, &[])
+                }
+                _ => lb.moe_grouped_down_accum(&mut fx.sink, q, &s1, &s2, None, &[]),
+            }
+        );
+    }
+}
+
+fn assert_launch_regime(
+    label: &str,
+    q: ExpertQuant,
+    m: i32,
+    ng: i32,
+    want: MoeExecutionRegime,
+    wgs_per_group: i32,
+    launch: &xedeek_gpu::RecordedLaunch,
+) {
+    if want == MoeExecutionRegime::SmallBatchVerify {
+        assert!(
+            launch.group_count.x >= 128,
+            "{label} occupancy regression for {q:?} M={m}: total_wgs={} < 128 ({})",
+            launch.group_count.x,
+            launch.kernel_name
+        );
+        assert!(
+            !launch.kernel_name.contains("xmx"),
+            "{label} SmallBatchVerify must not route to XMX for {q:?} M={m}: {}",
+            launch.kernel_name
+        );
+        assert_eq!(launch.group_count.x, (ng * wgs_per_group) as u32);
+    } else if want == MoeExecutionRegime::PrefillXmx {
+        assert!(
+            launch.kernel_name.contains("xmx"),
+            "{label} PrefillXmx must route to XMX for {q:?} M={m}: {}",
+            launch.kernel_name
+        );
+    }
+}
+
+fn assert_moe_occupancy_matrix_all_14_formats(cat: &KernelCatalog, fx: &mut Fixture) {
+    let lut_base = cat.lowbit_lut_addr(0).unwrap();
+    fx.sink
+        .register_range(
+            "lowbit_lut_matrix",
+            lut_base,
+            xedeek_core::quant::lowbit_luts::LOWBIT_LUT_TOTAL_BYTES as u64,
+        )
+        .unwrap();
+    let (hidden, inter) = (2048, 512);
+    for q in ALL_EXPERT_QUANTS {
+        let ka = k_align_for(q);
+        for (m, ng, want) in [
+            (1, 0, MoeExecutionRegime::SingleToken),
+            (2, 16, MoeExecutionRegime::SmallBatchVerify),
+            (4, 32, MoeExecutionRegime::SmallBatchVerify),
+            (64, 288, MoeExecutionRegime::PrefillXmx),
+        ] {
+            let (gu_kg, dn_kg, gs) = (hidden / ka, inter / ka, if m == 1 { 0 } else { 8 });
+            assert_eq!(
+                classify_moe_regime(q, MoeProjection::GateUpSwiGlu, Some(m), ng, gs, gu_kg),
+                want,
+                "GU regime mismatch for {q:?} M={m}"
+            );
+            assert_eq!(
+                classify_moe_regime(q, MoeProjection::DownStage1, Some(m), ng, gs, dn_kg),
+                want,
+                "DN regime mismatch for {q:?} M={m}"
+            );
+            let gu_res =
+                resolve_moe_kernel(q, MoeProjection::GateUpSwiGlu, want, gu_kg, inter / 16)
+                    .unwrap();
+            let dn_res =
+                resolve_moe_kernel(q, MoeProjection::DownStage1, want, dn_kg, hidden / 16).unwrap();
+
+            dispatch_moe_gu_for_regime(cat, fx, q, m, ng, inter, hidden);
+            let gu_l = fx.sink.last_launch().unwrap();
+            assert_launch_regime("GU", q, m, ng, want, gu_res.wgs_per_group, gu_l);
+
+            dispatch_moe_dn_for_regime(cat, fx, q, m, ng, inter, hidden);
+            let dn_l = if m == 1 {
+                fx.sink.last_launch().unwrap()
+            } else {
+                &fx.sink.launches()[fx.sink.launch_count() - 2]
+            };
+            assert_launch_regime("DN", q, m, ng, want, dn_res.wgs_per_group, dn_l);
+        }
+    }
+}
+
+#[test]
+fn moe_orthogonal_matrix_enforces_small_batch_verify_occupancy_across_all_14_formats() {
+    let (cat, strict) = load_catalog();
+    let mut fx = Fixture::new(strict);
+    assert_moe_occupancy_matrix_all_14_formats(&cat, &mut fx);
     assert!(fx.sink.launch_count() > 0);
 }

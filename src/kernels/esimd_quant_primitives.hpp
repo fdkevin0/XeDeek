@@ -149,6 +149,61 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> w4_g32_asym_unscaled_dot16(
   return acc0 + acc1;
 }
 
+template <int BN>
+struct X32SumBatch {
+  using Elem = std::conditional_t<(BN <= 2), float, sycl::half>;
+  esimd::simd<Elem, 32> xf[BN];
+  float x_sum[BN];
+  esimd::simd<float, 16> acc[BN];
+
+  SYCL_ESIMD_FUNCTION inline void load(const sycl::half* const* x_ptrs, size_t k_off) {
+#pragma unroll
+    for (int r = 0; r < BN; ++r) {
+      const esimd::simd<float, 32> tmp =
+          esimd::block_load<sycl::half, 32>(x_ptrs[r] + k_off, kActProps);
+      x_sum[r] = esimd::reduce<float>(tmp, std::plus<>{});
+      xf[r] = tmp;
+      acc[r] = 0.0f;
+    }
+  }
+};
+
+template <int BN, typename WProps, typename SProps>
+SYCL_ESIMD_FUNCTION inline void w4_g32_asym_kgroup_dot16_multi(const sycl::half* const* x_ptrs,
+                                                               const uint32_t* w_ptr,
+                                                               const sycl::half* sm_ptr,
+                                                               WProps w_props, SProps s_props,
+                                                               esimd::simd<float, 16>* acc) {
+  auto w64 = esimd::block_load<uint32_t, 64>(w_ptr, w_props);
+  esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(sm_ptr, s_props);
+  const esimd::simd<float, 16> d_f = sm32.select<16, 1>(0);
+  const esimd::simd<float, 16> m_f = sm32.select<16, 1>(16);
+  X32SumBatch<BN> xb_batch;
+  xb_batch.load(x_ptrs, 0u);
+#pragma unroll
+  for (int sub = 0; sub < 4; ++sub) {
+    const esimd::simd<uint32_t, 16> p = w64.select<16, 1>(sub * 16);
+    const esimd::simd<uint32_t, 16> p_hi = p >> 16;
+    const int xb = sub * 8;
+    auto accum_pair = [&](uint32_t mask, uint32_t exp_bits, float bias,
+                          int off) XEDEEK_ESIMD_LAMBDA {
+      const auto w_lo = u32_unib_mask_to_f32(p, mask, exp_bits, bias);
+      const auto w_hi = u32_unib_mask_to_f32(p_hi, mask, exp_bits, bias);
+#pragma unroll
+      for (int r = 0; r < BN; ++r) {
+        xb_batch.acc[r] += w_lo * static_cast<float>(xb_batch.xf[r][xb + off]) +
+                           w_hi * static_cast<float>(xb_batch.xf[r][xb + off + 4]);
+      }
+    };
+    accum_pair(0x0000000Fu, 0x4B000000u, 8388608.0f, 0);
+    accum_pair(0x000000F0u, 0x49000000u, 524288.0f, 1);
+    accum_pair(0x00000F00u, 0x47000000u, 32768.0f, 2);
+    accum_pair(0x0000F000u, 0x45000000u, 2048.0f, 3);
+  }
+#pragma unroll
+  for (int r = 0; r < BN; ++r) acc[r] += xb_batch.acc[r] * d_f + m_f * xb_batch.x_sum[r];
+}
+
 template <typename WProps, typename SProps>
 SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> w4_g32_asym_kgroup_dot16(const sycl::half* x_ptr,
                                                                            const uint32_t* w_ptr,

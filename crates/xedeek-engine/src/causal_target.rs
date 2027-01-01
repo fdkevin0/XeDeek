@@ -30,6 +30,9 @@ use crate::telemetry::op_profiler::{
 };
 use crate::EngineError;
 
+/// Top-K candidates returned per verified token by GPU verify paths (`LmHeadDevice`).
+pub const LM_VERIFY_TOPK: usize = 64;
+
 /// Maximum batch size for speculative verification (`M=1..=8`).
 pub const MAX_VERIFY_M: usize = 8;
 
@@ -1329,8 +1332,8 @@ pub(crate) fn profile_causal_target_ops_with<T: CausalTarget, C>(
     let (first_tok, _) = target.prefill(prompt_ids, 0, true, false)?;
     let s = measure_steps.max(1);
     let mut state = (first_tok, prompt_ids.len());
-    let mut topk_vals = vec![0.0f32; batch_m * crate::lm_head::LM_VERIFY_TOPK];
-    let mut topk_ids = vec![0i32; batch_m * crate::lm_head::LM_VERIFY_TOPK];
+    let mut topk_vals = vec![0.0f32; batch_m * LM_VERIFY_TOPK];
+    let mut topk_ids = vec![0i32; batch_m * LM_VERIFY_TOPK];
     let mut batch_toks = [0i32; MAX_VERIFY_M];
     run_op_profile_loop(
         target,

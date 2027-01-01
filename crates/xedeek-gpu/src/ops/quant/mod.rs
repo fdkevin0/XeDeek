@@ -2,6 +2,8 @@
 //! for quantized GPU linear and expert ops (`W4A16_G128`, `W3A16_G64`, `W4A16_G32_ASYM`,
 //! `NVFP4_G16`, `MXFP4_G32`).
 
+use xedeek_core::ExpertQuant;
+
 use crate::catalog::{ComputeSink, KernelCatalog};
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
@@ -30,6 +32,390 @@ define_args! {
     }
 }
 
+/// Execution regime for MoE expert projection kernels across all quantized formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoeExecutionRegime {
+    /// Single-token decode (`M = 1`): active-expert Split-K GEMV.
+    SingleToken,
+    /// Small-batch speculative verify (`M in 2..=8`): `0..cnt` Split-K Grouped GEMV.
+    SmallBatchVerify,
+    /// Large-batch prefill (`M > 8` or below Split-K floor): XMX DPAS.
+    PrefillXmx,
+}
+
+/// MoE expert projection kind for [`classify_moe_regime`] and [`resolve_moe_kernel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoeProjection {
+    /// Fused Gate + Up + SwiGLU projection.
+    GateUpSwiGlu,
+    /// Non-gated Up + clamped squared-ReLU projection.
+    UpRelu2,
+    /// Down projection (`M = 1` weighted accumulation or grouped Stage 1).
+    DownStage1,
+}
+
+/// Resolved MoE kernel slot and 1D workgroup geometry returned by [`resolve_moe_kernel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedMoeKernel {
+    /// Pre-resolved hot kernel table key.
+    pub hot: HotKernel,
+    /// Workgroup size (`local_x`).
+    pub local_x: u32,
+    /// Workgroups dispatched per expert group (`1` for `SingleToken`).
+    pub wgs_per_group: i32,
+    /// XMX K-merge hint (`0` outside W3/W4 XMX prefill).
+    pub k_merge: i32,
+}
+
+/// Minimum K-groups required to enter the Split-K `SmallBatchVerify` kernel for `(quant, proj)`.
+#[inline]
+const fn min_verify_k_groups(quant: ExpertQuant, proj: MoeProjection) -> i32 {
+    match quant {
+        ExpertQuant::W4A16G128 | ExpertQuant::W3A16G64 => 1,
+        ExpertQuant::W4A16G32Asym | ExpertQuant::Nvfp4G16 | ExpertQuant::Mxfp4G32 => match proj {
+            MoeProjection::GateUpSwiGlu | MoeProjection::UpRelu2 => 8,
+            MoeProjection::DownStage1 => 4,
+        },
+        ExpertQuant::Iq4Xs
+        | ExpertQuant::Q3K
+        | ExpertQuant::Iq3Xxs
+        | ExpertQuant::Iq3S
+        | ExpertQuant::Q2K
+        | ExpertQuant::Q2_0
+        | ExpertQuant::Iq2Xxs
+        | ExpertQuant::Iq2Xs
+        | ExpertQuant::Iq2S => match proj {
+            MoeProjection::GateUpSwiGlu | MoeProjection::UpRelu2 => 8,
+            MoeProjection::DownStage1 => 2,
+        },
+    }
+}
+
+/// Authoritative MoE execution-regime classifier shared across all 14 [`ExpertQuant`] formats.
+#[must_use]
+pub const fn classify_moe_regime(
+    quant: ExpertQuant,
+    proj: MoeProjection,
+    m_hint: Option<i32>,
+    num_groups: i32,
+    group_stride: i32,
+    num_k_groups: i32,
+) -> MoeExecutionRegime {
+    if num_groups <= 0 && matches!(m_hint, Some(1)) {
+        return MoeExecutionRegime::SingleToken;
+    }
+    let small_m = match m_hint {
+        Some(m) => m <= 8,
+        None => true,
+    };
+    if small_m
+        && group_stride <= 8
+        && num_groups <= 128
+        && num_k_groups >= min_verify_k_groups(quant, proj)
+    {
+        MoeExecutionRegime::SmallBatchVerify
+    } else {
+        MoeExecutionRegime::PrefillXmx
+    }
+}
+
+#[inline]
+const fn lowbit_fam(quant: ExpertQuant) -> Option<usize> {
+    match quant {
+        ExpertQuant::Iq4Xs => Some(0),
+        ExpertQuant::Q3K => Some(1),
+        ExpertQuant::Iq3Xxs => Some(2),
+        ExpertQuant::Iq3S => Some(3),
+        ExpertQuant::Q2K | ExpertQuant::Q2_0 => Some(4),
+        ExpertQuant::Iq2Xxs | ExpertQuant::Iq2Xs | ExpertQuant::Iq2S => Some(5),
+        ExpertQuant::W4A16G128
+        | ExpertQuant::W3A16G64
+        | ExpertQuant::W4A16G32Asym
+        | ExpertQuant::Nvfp4G16
+        | ExpertQuant::Mxfp4G32 => None,
+    }
+}
+
+#[inline]
+const fn mk_moe(
+    hot: HotKernel,
+    local_x: u32,
+    wgs_per_group: i32,
+    k_merge: i32,
+) -> ResolvedMoeKernel {
+    ResolvedMoeKernel {
+        hot,
+        local_x,
+        wgs_per_group,
+        k_merge,
+    }
+}
+
+fn resolve_moe_single_token(
+    quant: ExpertQuant,
+    proj: MoeProjection,
+    num_k_groups: i32,
+) -> Option<ResolvedMoeKernel> {
+    use {ExpertQuant as Q, HotKernel as H, MoeProjection as P};
+    let (sk8, sk4, sk2) = (num_k_groups >= 8, num_k_groups >= 4, num_k_groups >= 2);
+    let hot = match (quant, proj) {
+        (Q::W4A16G128, P::GateUpSwiGlu) => H::MoeW4a16GateUpSwiglu { sk8 },
+        (Q::W4A16G128, P::DownStage1) => H::MoeW4a16DownAccum { sk2 },
+        (Q::W3A16G64, P::GateUpSwiGlu) => H::MoeW3a16GateUpSwiglu { sk8 },
+        (Q::W3A16G64, P::DownStage1) => H::MoeW3a16DownAccum { sk2 },
+        (Q::W4A16G32Asym, P::GateUpSwiGlu) => H::MoeW4a16G32AsymGateUpSwiglu { sk8 },
+        (Q::W4A16G32Asym, P::UpRelu2) => H::MoeW4a16G32AsymUpRelu2 { sk8 },
+        (Q::W4A16G32Asym, P::DownStage1) => H::MoeW4a16G32AsymDownAccum { sk2 },
+        (Q::Nvfp4G16, P::GateUpSwiGlu) => H::MoeNvfp4GateUpSwiglu { sk8 },
+        (Q::Nvfp4G16, P::UpRelu2) => H::MoeNvfp4UpRelu2 { sk8 },
+        (Q::Nvfp4G16, P::DownStage1) => H::MoeNvfp4DownAccum { sk2 },
+        (Q::Mxfp4G32, P::GateUpSwiGlu) => H::MoeMxfp4GateUpSwiglu { sk4 },
+        (Q::Mxfp4G32, P::UpRelu2) => H::MoeMxfp4UpRelu2 { sk4 },
+        (Q::Mxfp4G32, P::DownStage1) => H::MoeMxfp4DownAccum { sk4 },
+        (
+            Q::Iq4Xs
+            | Q::Q3K
+            | Q::Iq3Xxs
+            | Q::Iq3S
+            | Q::Q2K
+            | Q::Q2_0
+            | Q::Iq2Xxs
+            | Q::Iq2Xs
+            | Q::Iq2S,
+            P::GateUpSwiGlu,
+        ) => H::MoeLowBitGateUpSwiglu {
+            fam: lowbit_fam(quant)?,
+            sk8,
+        },
+        (
+            Q::Iq4Xs
+            | Q::Q3K
+            | Q::Iq3Xxs
+            | Q::Iq3S
+            | Q::Q2K
+            | Q::Q2_0
+            | Q::Iq2Xxs
+            | Q::Iq2Xs
+            | Q::Iq2S,
+            P::DownStage1,
+        ) => H::MoeLowBitDownAccum {
+            fam: lowbit_fam(quant)?,
+            sk2,
+        },
+        (
+            Q::W4A16G128
+            | Q::W3A16G64
+            | Q::Iq4Xs
+            | Q::Q3K
+            | Q::Iq3Xxs
+            | Q::Iq3S
+            | Q::Q2K
+            | Q::Q2_0
+            | Q::Iq2Xxs
+            | Q::Iq2Xs
+            | Q::Iq2S,
+            P::UpRelu2,
+        ) => return None,
+    };
+    Some(mk_moe(hot, 16, 1, 0))
+}
+
+fn resolve_moe_small_batch_verify(
+    quant: ExpertQuant,
+    proj: MoeProjection,
+    num_k_groups: i32,
+    num_tiles: i32,
+) -> Option<ResolvedMoeKernel> {
+    use {ExpertQuant as Q, HotKernel as H, MoeProjection as P};
+    let (w2, w4, w8, w16) = (
+        ceil_div(num_tiles, 2),
+        ceil_div(num_tiles, 4),
+        ceil_div(num_tiles, 8),
+        ceil_div(num_tiles, 16),
+    );
+    let (sk8, sk4) = (
+        num_k_groups % 8 == 0,
+        num_k_groups % 4 == 0 && num_k_groups >= 8,
+    );
+    Some(match quant {
+        Q::W4A16G128 => match proj {
+            P::GateUpSwiGlu => mk_moe(
+                H::MoeW4a16GateUpSwigluGrouped { sk8 },
+                16,
+                if sk8 { w2 } else { w16 },
+                0,
+            ),
+            P::DownStage1 => {
+                let sk = if sk4 {
+                    4
+                } else if num_k_groups % 5 == 0 {
+                    5
+                } else {
+                    1
+                };
+                let wg = if sk == 5 { 4 } else { 16 / sk };
+                mk_moe(
+                    H::MoeW4a16DownGroupedStage1 {
+                        sk_idx: H::moe_dn_grp_sk_idx(sk).unwrap_or(0),
+                    },
+                    (wg * sk) as u32,
+                    ceil_div(num_tiles, wg),
+                    0,
+                )
+            }
+            P::UpRelu2 => return None,
+        },
+        Q::W3A16G64 => match proj {
+            P::GateUpSwiGlu => mk_moe(
+                H::MoeW3a16GateUpSwigluGrouped { sk8 },
+                16,
+                if sk8 { w2 } else { w16 },
+                0,
+            ),
+            P::DownStage1 => mk_moe(
+                H::MoeW3a16DownGroupedStage1 { sk4 },
+                16,
+                if sk4 { w4 } else { w16 },
+                0,
+            ),
+            P::UpRelu2 => return None,
+        },
+        Q::W4A16G32Asym => match proj {
+            P::GateUpSwiGlu => mk_moe(H::MoeW4a16G32AsymGateUpSwigluGroupedVerify, 16, w2, 0),
+            P::UpRelu2 => mk_moe(H::MoeW4a16G32AsymUpRelu2GroupedVerify, 16, w2, 0),
+            P::DownStage1 => mk_moe(H::MoeW4a16G32AsymDownGroupedVerifyStage1, 16, w4, 0),
+        },
+        Q::Nvfp4G16 => match proj {
+            P::GateUpSwiGlu => mk_moe(H::MoeNvfp4GateUpSwigluGroupedVerify, 16, w2, 0),
+            P::UpRelu2 => mk_moe(H::MoeNvfp4UpRelu2GroupedVerify, 16, w2, 0),
+            P::DownStage1 => mk_moe(H::MoeNvfp4DownGroupedVerifyStage1, 16, w4, 0),
+        },
+        Q::Mxfp4G32 => match proj {
+            P::GateUpSwiGlu => mk_moe(H::MoeMxfp4GateUpSwigluGroupedVerify, 16, w2, 0),
+            P::UpRelu2 => mk_moe(H::MoeMxfp4UpRelu2GroupedVerify, 16, w2, 0),
+            P::DownStage1 => mk_moe(H::MoeMxfp4DownGroupedVerifyStage1, 16, w4, 0),
+        },
+        Q::Iq4Xs
+        | Q::Q3K
+        | Q::Iq3Xxs
+        | Q::Iq3S
+        | Q::Q2K
+        | Q::Q2_0
+        | Q::Iq2Xxs
+        | Q::Iq2Xs
+        | Q::Iq2S => {
+            let fam = lowbit_fam(quant)?;
+            match proj {
+                P::GateUpSwiGlu => mk_moe(H::MoeLowBitGateUpGroupedVerify { fam }, 16, w2, 0),
+                P::DownStage1 => mk_moe(H::MoeLowBitDownGroupedVerifyStage1 { fam }, 16, w8, 0),
+                P::UpRelu2 => return None,
+            }
+        }
+    })
+}
+
+fn resolve_moe_prefill_xmx(
+    quant: ExpertQuant,
+    proj: MoeProjection,
+    num_tiles: i32,
+) -> Option<ResolvedMoeKernel> {
+    use {ExpertQuant as Q, HotKernel as H, MoeProjection as P};
+    let w16 = ceil_div(num_tiles, 16);
+    let w4 = ceil_div(num_tiles, 4);
+    Some(match (quant, proj) {
+        (Q::W4A16G128, P::GateUpSwiGlu) => mk_moe(H::MoeW4a16GateUpSwigluXmx, 16, w4, 8),
+        (Q::W4A16G128, P::DownStage1) => mk_moe(H::MoeW4a16DownGroupedXmxStage1, 16, w16, 4),
+        (Q::W3A16G64, P::GateUpSwiGlu) => mk_moe(H::MoeW3a16GateUpSwigluXmx, 16, w4, 8),
+        (Q::W3A16G64, P::DownStage1) => mk_moe(H::MoeW3a16DownGroupedXmxStage1, 16, w16, 4),
+        (Q::W4A16G32Asym, P::GateUpSwiGlu) => {
+            mk_moe(H::MoeW4a16G32AsymGateUpSwigluGrouped, 16, w16, 0)
+        }
+        (Q::W4A16G32Asym, P::UpRelu2) => mk_moe(H::MoeW4a16G32AsymUpRelu2Grouped, 16, w16, 0),
+        (Q::W4A16G32Asym, P::DownStage1) => mk_moe(H::MoeW4a16G32AsymDownGroupedStage1, 16, w16, 0),
+        (Q::Nvfp4G16, P::GateUpSwiGlu) => mk_moe(H::MoeNvfp4GateUpSwigluGrouped, 16, w16, 0),
+        (Q::Nvfp4G16, P::UpRelu2) => mk_moe(H::MoeNvfp4UpRelu2Grouped, 16, w16, 0),
+        (Q::Nvfp4G16, P::DownStage1) => mk_moe(H::MoeNvfp4DownGroupedStage1, 16, w16, 0),
+        (Q::Mxfp4G32, P::GateUpSwiGlu) => mk_moe(H::MoeMxfp4GateUpSwigluGrouped, 16, w16, 0),
+        (Q::Mxfp4G32, P::UpRelu2) => mk_moe(H::MoeMxfp4UpRelu2Grouped, 16, w16, 0),
+        (Q::Mxfp4G32, P::DownStage1) => mk_moe(H::MoeMxfp4DownGroupedStage1, 16, w16, 0),
+        (
+            Q::Iq4Xs
+            | Q::Q3K
+            | Q::Iq3Xxs
+            | Q::Iq3S
+            | Q::Q2K
+            | Q::Q2_0
+            | Q::Iq2Xxs
+            | Q::Iq2Xs
+            | Q::Iq2S,
+            P::GateUpSwiGlu,
+        ) => mk_moe(
+            H::MoeLowBitGateUpGrouped {
+                fam: lowbit_fam(quant)?,
+            },
+            16,
+            w16,
+            0,
+        ),
+        (
+            Q::Iq4Xs
+            | Q::Q3K
+            | Q::Iq3Xxs
+            | Q::Iq3S
+            | Q::Q2K
+            | Q::Q2_0
+            | Q::Iq2Xxs
+            | Q::Iq2Xs
+            | Q::Iq2S,
+            P::DownStage1,
+        ) => mk_moe(
+            H::MoeLowBitDownGroupedStage1 {
+                fam: lowbit_fam(quant)?,
+            },
+            16,
+            w16,
+            0,
+        ),
+        (
+            Q::W4A16G128
+            | Q::W3A16G64
+            | Q::Iq4Xs
+            | Q::Q3K
+            | Q::Iq3Xxs
+            | Q::Iq3S
+            | Q::Q2K
+            | Q::Q2_0
+            | Q::Iq2Xxs
+            | Q::Iq2Xs
+            | Q::Iq2S,
+            P::UpRelu2,
+        ) => return None,
+    })
+}
+
+/// Exhaustive, zero-wildcard MoE kernel resolver mapping `(ExpertQuant, MoeProjection, MoeExecutionRegime)`
+/// to its [`HotKernel`] slot and workgroup geometry.
+pub fn resolve_moe_kernel(
+    quant: ExpertQuant,
+    proj: MoeProjection,
+    regime: MoeExecutionRegime,
+    num_k_groups: i32,
+    num_tiles: i32,
+) -> L0Result<ResolvedMoeKernel> {
+    let resolved = match regime {
+        MoeExecutionRegime::SingleToken => resolve_moe_single_token(quant, proj, num_k_groups),
+        MoeExecutionRegime::SmallBatchVerify => {
+            resolve_moe_small_batch_verify(quant, proj, num_k_groups, num_tiles)
+        }
+        MoeExecutionRegime::PrefillXmx => resolve_moe_prefill_xmx(quant, proj, num_tiles),
+    };
+    resolved.ok_or_else(|| {
+        L0Error::InvalidArgument(format!(
+            "unsupported MoE kernel combination ({quant:?}, {proj:?}, {regime:?})"
+        ))
+    })
+}
+
 /// Internal quantized MoE weight format tag driving table-based kernel selection and stride math.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuantKind {
@@ -40,17 +426,12 @@ pub(crate) enum QuantKind {
     Mxfp4G32,
 }
 
-/// Operation selector for [`kernel_for`].
+/// Operation selector for [`kernel_for`] (M=1 active-expert and Stage-2 reduce kernels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuantOp {
     MoeM1Gu(bool),
     MoeM1Up(bool),
     MoeM1Dn(bool),
-    MoeGrpGu(bool),
-    MoeGrpGuXmx,
-    MoeGrpUp,
-    MoeGrpDn(usize),
-    MoeGrpDnXmx,
     MoeRedS2(bool),
 }
 
@@ -79,36 +460,6 @@ pub(crate) const fn kernel_for(quant: QuantKind, op: QuantOp) -> Option<HotKerne
             Q::Nvfp4G16 => H::MoeNvfp4DownAccum { sk2: sk_hi },
             Q::Mxfp4G32 => H::MoeMxfp4DownAccum { sk4: sk_hi },
         },
-        O::MoeGrpGu(sk8) => match quant {
-            Q::W4a16G128 => H::MoeW4a16GateUpSwigluGrouped { sk8 },
-            Q::W3a16G64 => H::MoeW3a16GateUpSwigluGrouped { sk8 },
-            _ => return None,
-        },
-        O::MoeGrpGuXmx => match quant {
-            Q::W4a16G128 => H::MoeW4a16GateUpSwigluXmx,
-            Q::W3a16G64 => H::MoeW3a16GateUpSwigluXmx,
-            Q::W4a16G32Asym => H::MoeW4a16G32AsymGateUpSwigluGrouped,
-            Q::Nvfp4G16 => H::MoeNvfp4GateUpSwigluGrouped,
-            Q::Mxfp4G32 => H::MoeMxfp4GateUpSwigluGrouped,
-        },
-        O::MoeGrpUp => match quant {
-            Q::Mxfp4G32 => H::MoeMxfp4UpRelu2Grouped,
-            Q::Nvfp4G16 => H::MoeNvfp4UpRelu2Grouped,
-            Q::W4a16G32Asym => H::MoeW4a16G32AsymUpRelu2Grouped,
-            _ => return None,
-        },
-        O::MoeGrpDn(sk_idx) => match quant {
-            Q::W4a16G128 => H::MoeW4a16DownGroupedStage1 { sk_idx },
-            Q::W3a16G64 => H::MoeW3a16DownGroupedStage1 { sk4: sk_idx == 1 },
-            _ => return None,
-        },
-        O::MoeGrpDnXmx => match quant {
-            Q::W4a16G128 => H::MoeW4a16DownGroupedXmxStage1,
-            Q::W3a16G64 => H::MoeW3a16DownGroupedXmxStage1,
-            Q::W4a16G32Asym => H::MoeW4a16G32AsymDownGroupedStage1,
-            Q::Nvfp4G16 => H::MoeNvfp4DownGroupedStage1,
-            Q::Mxfp4G32 => H::MoeMxfp4DownGroupedStage1,
-        },
         O::MoeRedS2(vec64) => match quant {
             Q::W4a16G128 | Q::W3a16G64 => H::MoeW4a16DownReduceStage2 { vec64 },
             _ => return None,
@@ -128,6 +479,17 @@ pub(crate) struct MoeDownLaunch {
 }
 
 impl QuantKind {
+    #[inline]
+    pub(crate) const fn as_expert_quant(self) -> ExpertQuant {
+        match self {
+            Self::W4a16G128 => ExpertQuant::W4A16G128,
+            Self::W3a16G64 => ExpertQuant::W3A16G64,
+            Self::W4a16G32Asym => ExpertQuant::W4A16G32Asym,
+            Self::Nvfp4G16 => ExpertQuant::Nvfp4G16,
+            Self::Mxfp4G32 => ExpertQuant::Mxfp4G32,
+        }
+    }
+
     #[inline]
     pub(crate) const fn k_align(self) -> i32 {
         match self {
@@ -379,17 +741,18 @@ impl QuantDispatch<'_> {
         dispatch_pod!(self.0, sink, hot: resolve_kernel(q, QuantOp::MoeM1Dn(g.sk_high))?, 1d(g.local_x, g.groups_x), &params, sig, wait)
     }
 
-    /// Unified grouped MoE Gate+Up+SwiGLU dispatcher (XMX-only formats + adaptive W3/W4 grouped).
+    /// Unified grouped MoE Gate+Up+SwiGLU / Up+ReLU2 dispatcher via `classify_moe_regime` + `resolve_moe_kernel`.
     pub(crate) fn moe_grp_gu<S: ComputeSink + ?Sized>(
         self,
         sink: &mut S,
         op_name: &str,
         p: &MoeGroupedGateUpParams,
-        (up_relu2, adaptive_w34): (bool, bool),
+        up_relu2: bool,
         (sig, wait): SyncDeps<'_>,
     ) -> L0Result<()> {
         let q = self.1;
-        if adaptive_w34 {
+        let is_w34 = matches!(q, QuantKind::W4a16G128 | QuantKind::W3a16G64);
+        if is_w34 {
             if p.num_groups <= 0 {
                 return Ok(());
             }
@@ -407,25 +770,33 @@ impl QuantDispatch<'_> {
         let kg = q.moe_k_groups(p.hidden);
         let (strides, flags) = q.gu_meta(p.inter, p.hidden, (p.act_p0, p.act_p1), up_relu2);
         let nt = p.inter / 16;
-        let (op, wgs, km) = if !adaptive_w34 {
-            (
-                if up_relu2 {
-                    QuantOp::MoeGrpUp
-                } else {
-                    QuantOp::MoeGrpGuXmx
-                },
-                ceil_div(nt, 16),
-                0,
-            )
-        } else if p.num_groups > 128 {
-            (QuantOp::MoeGrpGuXmx, ceil_div(nt, 4), 8)
+        let proj = if up_relu2 {
+            MoeProjection::UpRelu2
         } else {
-            let sk8 = kg.0 % 8 == 0;
-            let sk = if sk8 { 8 } else { 1 };
-            (QuantOp::MoeGrpGu(sk8), ceil_div(nt, 16 / sk), 0)
+            MoeProjection::GateUpSwiGlu
         };
-        let mut params = finalize_moe_grp_gu(p, strides, (wgs, km), kg, flags);
-        if adaptive_w34 {
+        let eff_stride = if is_w34 && p.group_stride <= 0 {
+            8
+        } else {
+            p.group_stride
+        };
+        let regime = classify_moe_regime(
+            q.as_expert_quant(),
+            proj,
+            None,
+            p.num_groups,
+            eff_stride,
+            kg.0,
+        );
+        let resolved = resolve_moe_kernel(q.as_expert_quant(), proj, regime, kg.0, nt)?;
+        let mut params = finalize_moe_grp_gu(
+            p,
+            strides,
+            (resolved.wgs_per_group, resolved.k_merge),
+            kg,
+            flags,
+        );
+        if is_w34 {
             params.group_stride = 8;
         } else if matches!(q, QuantKind::Mxfp4G32) {
             if up_relu2 {
@@ -434,20 +805,25 @@ impl QuantDispatch<'_> {
                 params.expert_bias_stride = (2 * p.inter) as u64;
             }
         }
-        dispatch_pod!(self.0, sink, hot: resolve_kernel(q, op)?, 1d(16, (p.num_groups * wgs) as u32), &params, sig, wait)
+        dispatch_pod!(
+            self.0, sink, hot: resolved.hot,
+            1d(resolved.local_x, (p.num_groups * resolved.wgs_per_group) as u32),
+            &params, sig, wait
+        )
     }
 
-    /// Unified grouped MoE Down Stage-1 dispatcher (`adaptive_m = Some(m)` for W3/W4, `None` for XMX-only).
+    /// Unified grouped MoE Down Stage-1 dispatcher via `classify_moe_regime` + `resolve_moe_kernel`.
     pub(crate) fn moe_grp_dn<S: ComputeSink + ?Sized>(
         self,
         sink: &mut S,
         op_name: &str,
         p: &MoeGroupedDownStage1Params,
-        adaptive_m: Option<i32>,
+        m_hint: Option<i32>,
         (sig, wait): SyncDeps<'_>,
     ) -> L0Result<()> {
         let q = self.1;
-        if adaptive_m.is_some() {
+        let is_w34 = matches!(q, QuantKind::W4a16G128 | QuantKind::W3a16G64);
+        if is_w34 {
             if p.num_groups <= 0 {
                 return Ok(());
             }
@@ -462,38 +838,41 @@ impl QuantDispatch<'_> {
             )?;
         }
         let (kg, nt) = (q.moe_k_groups(p.inter), p.hidden / 16);
-        let (op, lx, wgs, km) = match adaptive_m {
-            None => (QuantOp::MoeGrpDnXmx, 16, ceil_div(nt, 16), 0),
-            Some(m) if m > 8 => (QuantOp::MoeGrpDnXmx, 16, ceil_div(nt, 16), 4),
-            Some(_) => {
-                let w3 = matches!(q, QuantKind::W3a16G64);
-                let sk = if kg.0 % 4 == 0 && kg.0 >= 8 {
-                    4
-                } else if !w3 && kg.0 % 5 == 0 {
-                    5
-                } else {
-                    1
-                };
-                let idx = if w3 {
-                    usize::from(sk == 4)
-                } else {
-                    HotKernel::moe_dn_grp_sk_idx(sk).unwrap_or(0)
-                };
-                let wg = if sk == 5 { 4 } else { 16 / sk };
-                (QuantOp::MoeGrpDn(idx), wg * sk, ceil_div(nt, wg), 0)
-            }
+        let eff_stride = if is_w34 && p.group_stride <= 0 {
+            8
+        } else {
+            p.group_stride
         };
+        let regime = classify_moe_regime(
+            q.as_expert_quant(),
+            MoeProjection::DownStage1,
+            m_hint,
+            p.num_groups,
+            eff_stride,
+            kg.0,
+        );
+        let resolved = resolve_moe_kernel(
+            q.as_expert_quant(),
+            MoeProjection::DownStage1,
+            regime,
+            kg.0,
+            nt,
+        )?;
         let mut params = finalize_moe_grp_dn(
             p,
             q.moe_strides(p.hidden, p.inter),
-            (wgs, km),
+            (resolved.wgs_per_group, resolved.k_merge),
             kg,
             q.flags(),
         );
-        if adaptive_m.is_some() {
+        if is_w34 {
             params.group_stride = 8;
         }
-        dispatch_pod!(self.0, sink, hot: resolve_kernel(q, op)?, 1d(lx as u32, (p.num_groups * wgs) as u32), &params, sig, wait)
+        dispatch_pod!(
+            self.0, sink, hot: resolved.hot,
+            1d(resolved.local_x, (p.num_groups * resolved.wgs_per_group) as u32),
+            &params, sig, wait
+        )
     }
 
     pub(crate) fn moe_red_s2<S: ComputeSink + ?Sized>(
@@ -528,7 +907,7 @@ impl QuantDispatch<'_> {
             s2.m,
             s2.top_k
         );
-        self.moe_grp_dn(sink, op_name, s1, None, (None, wait))?;
+        self.moe_grp_dn(sink, op_name, s1, Some(s2.m), (None, wait))?;
         sink.append_barrier()?;
         QuantDispatch(self.0, QuantKind::W4a16G128).moe_red_s2(sink, s2, (sig, &[]))
     }
@@ -566,7 +945,7 @@ macro_rules! delegate_quant_moe {
         delegate_quant_moe!($($r)*);
     };
     ($(#[$d:meta])* grp_gu $n:ident ($q:ident, $u:expr); $($r:tt)*) => {
-        delegate_quant_moe!(@f $(#[$d])* $n ($q) (p: &MoeGroupedGateUpParams, s: Option<&Event>, w: &[&Event]) => |d, k| d.moe_grp_gu(k, stringify!($n), p, ($u, false), (s, w)));
+        delegate_quant_moe!(@f $(#[$d])* $n ($q) (p: &MoeGroupedGateUpParams, s: Option<&Event>, w: &[&Event]) => |d, k| d.moe_grp_gu(k, stringify!($n), p, $u, (s, w)));
         delegate_quant_moe!($($r)*);
     };
     ($(#[$d:meta])* grp_dn_s1 $n:ident ($q:ident); $($r:tt)*) => {

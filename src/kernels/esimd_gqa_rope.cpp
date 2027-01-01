@@ -590,7 +590,8 @@ ESIMD_INLINE void gqa_decode_256_slm_merge_and_store(
                                           esimd::simd<sycl::half, kChunkD>(acc));
 }
 
-// Shared 2-pass 128-dim intra-WG SLM merge across `kSubSplits` for GQA-grouped Split-KV S1.
+// Shared 4-pass 64-dim intra-WG SLM merge across `kSubSplits` for GQA-grouped Split-KV S1.
+// Uses 16,896 B SLM (<= 32 KiB) so 2+ WGs/Xe-core stay resident across the KV loop.
 template <int kSplitKv, int kSubSplits>
 ESIMD_INLINE void gqa_split_s1_slm_merge_256(
     int q_local, int sub, int tok, int head, int p, int m, int n_heads, float m_max, float l_sum,
@@ -598,20 +599,19 @@ ESIMD_INLINE void gqa_split_s1_slm_merge_256(
     const esimd::simd<float, 64>& o2, const esimd::simd<float, 64>& o3, float* split_scratch) {
   constexpr int kHeadDim = 256;
   constexpr int kChunk = 64;
-  constexpr int kHalfDim = 128;
   constexpr int kMaxLocal = 64;
   constexpr uint32_t kSlmMOff = 0u;
   constexpr uint32_t kSlmLOff = static_cast<uint32_t>(kMaxLocal) * 4u;
   constexpr uint32_t kSlmOOff = static_cast<uint32_t>(kMaxLocal) * 8u;
-  constexpr uint32_t kSlmHalfOBytes = static_cast<uint32_t>(kHalfDim) * sizeof(float);
-  constexpr auto kScratchStoreProps = xedeek::esimd_lsc::kStoreStream64;
+  constexpr uint32_t kSlmChunkBytes = static_cast<uint32_t>(kChunk) * sizeof(float);
+  constexpr int kMergeD = kChunk / kSubSplits;
+  constexpr auto kScratchStoreProps = xedeek::esimd_lsc::kStoreStream32;
 
   const uint32_t slot_idx = static_cast<uint32_t>(q_local * kSubSplits + sub);
   esimd::slm_scalar_store<float>(kSlmMOff + slot_idx * 4u, m_max);
   esimd::slm_scalar_store<float>(kSlmLOff + slot_idx * 4u, l_sum);
-  const uint32_t my_o_slm = kSlmOOff + slot_idx * kSlmHalfOBytes;
-  esimd::slm_block_store<float, kChunk>(my_o_slm + 0u, o0);
-  esimd::slm_block_store<float, kChunk>(my_o_slm + 256u, o1);
+  const uint32_t my_o_slm = kSlmOOff + slot_idx * kSlmChunkBytes;
+  esimd::slm_block_store<float, kChunk>(my_o_slm, o0);
   esimd::barrier();
 
   const uint32_t q_ml_base = static_cast<uint32_t>(q_local * kSubSplits) * 4u;
@@ -624,17 +624,8 @@ ESIMD_INLINE void gqa_split_s1_slm_merge_256(
   w_sub.merge(0.0f, l_sub <= 0.0f);
   const float wg_l = esimd::reduce<float>(l_sub * w_sub, std::plus<>{});
 
-  constexpr int kMergeD = kHalfDim / kSubSplits;
-  const uint32_t q_o_base = kSlmOOff + static_cast<uint32_t>(q_local * kSubSplits) * kSlmHalfOBytes;
+  const uint32_t q_o_base = kSlmOOff + static_cast<uint32_t>(q_local * kSubSplits) * kSlmChunkBytes;
   const uint32_t d_byte = static_cast<uint32_t>(sub * kMergeD) * sizeof(float);
-
-  esimd::simd<float, kMergeD> acc_lo = 0.0f;
-  for (int ks = 0; ks < kSubSplits; ++ks) {
-    acc_lo += esimd::slm_block_load<float, kMergeD>(
-                  q_o_base + static_cast<uint32_t>(ks) * kSlmHalfOBytes + d_byte) *
-              static_cast<float>(w_sub[ks]);
-  }
-
   const size_t ml_stride = static_cast<size_t>(m) * static_cast<size_t>(n_heads) * kSplitKv;
   const size_t ml_idx = (static_cast<size_t>(tok) * n_heads + head) * kSplitKv + p;
   float* o_dst = split_scratch + 2u * ml_stride + ml_idx * kHeadDim;
@@ -642,20 +633,29 @@ ESIMD_INLINE void gqa_split_s1_slm_merge_256(
     split_scratch[ml_idx] = wg_max;
     split_scratch[ml_stride + ml_idx] = wg_l;
   }
-  esimd::block_store<float, kMergeD>(o_dst + sub * kMergeD, acc_lo, kScratchStoreProps);
 
-  esimd::barrier();
-  esimd::slm_block_store<float, kChunk>(my_o_slm + 0u, o2);
-  esimd::slm_block_store<float, kChunk>(my_o_slm + 256u, o3);
-  esimd::barrier();
+  auto reduce_store_chunk = [&](int chunk_idx) XEDEEK_ESIMD_LAMBDA {
+    esimd::simd<float, kMergeD> acc = 0.0f;
+    for (int ks = 0; ks < kSubSplits; ++ks) {
+      acc += esimd::slm_block_load<float, kMergeD>(
+                 q_o_base + static_cast<uint32_t>(ks) * kSlmChunkBytes + d_byte) *
+             static_cast<float>(w_sub[ks]);
+    }
+    esimd::block_store<float, kMergeD>(o_dst + chunk_idx * kChunk + sub * kMergeD, acc,
+                                       kScratchStoreProps);
+  };
 
-  esimd::simd<float, kMergeD> acc_hi = 0.0f;
-  for (int ks = 0; ks < kSubSplits; ++ks) {
-    acc_hi += esimd::slm_block_load<float, kMergeD>(
-                  q_o_base + static_cast<uint32_t>(ks) * kSlmHalfOBytes + d_byte) *
-              static_cast<float>(w_sub[ks]);
-  }
-  esimd::block_store<float, kMergeD>(o_dst + kHalfDim + sub * kMergeD, acc_hi, kScratchStoreProps);
+  reduce_store_chunk(0);
+  auto merge_pass = [&](const esimd::simd<float, kChunk>& o_chunk, int chunk_idx)
+                        XEDEEK_ESIMD_LAMBDA {
+                          esimd::barrier();
+                          esimd::slm_block_store<float, kChunk>(my_o_slm, o_chunk);
+                          esimd::barrier();
+                          reduce_store_chunk(chunk_idx);
+                        };
+  merge_pass(o1, 1);
+  merge_pass(o2, 2);
+  merge_pass(o3, 3);
 }
 
 using ad::compute_split_range;
@@ -783,10 +783,9 @@ template <int kSplitKv, KvQuantMode kKvQuant = KvQuantMode::kQ8_0>
 inline sycl::event launch_qwen38_gqa_decode_256_split_s1_impl(sycl::queue& q,
                                                               ::xedeek::Gqa256Params p) {
   constexpr int kChunk = 64;
-  constexpr int kHalfDim = 128;
   constexpr int kMaxLocal = 64;
   constexpr uint32_t kTotalSlmBytes =
-      static_cast<uint32_t>(kMaxLocal) * (8u + static_cast<uint32_t>(kHalfDim) * sizeof(float));
+      static_cast<uint32_t>(kMaxLocal) * (8u + static_cast<uint32_t>(kChunk) * sizeof(float));
 
   const int sub_splits = (p.flags == 4u) ? 4 : 8;
   const int local_size = p.gqa_ratio * sub_splits;
@@ -1088,7 +1087,7 @@ ESIMD_INLINE void gqa_sparse_split_s1_run(
     const int32_t* page_table_h, const int8_t* k_pages_h, const sycl::half* k_scales_h,
     const int8_t* v_pages_h, const sycl::half* v_scales_h, int m, int n_heads,
     float* split_scratch) {
-  esimd::slm_init<64u * (8u + 128u * sizeof(float))>();
+  esimd::slm_init<64u * (8u + 64u * sizeof(float))>();
   const int sub = lid / gqa_ratio, q_local = lid % gqa_ratio;
   const int p = wg % kSplitKv, wg_kv = wg / kSplitKv;
   const int tok = wg_kv / n_kv_heads, kvh = wg_kv % n_kv_heads;

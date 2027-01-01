@@ -54,6 +54,34 @@ ESIMD_INLINE esimd::simd<sycl::half, 16> decode_fp8_e4m3_to_f16(esimd::simd<uint
   return res;
 }
 
+// Unscaled 16-element K-group E2M1 dot product across 16 output channels for BN rows.
+template <int BN>
+ESIMD_INLINE void fp4_g16_unscaled_dot16_multi(esimd::simd<uint32_t, 16> w_sub0,
+                                               esimd::simd<uint32_t, 16> w_sub1,
+                                               const esimd::simd<float, 16> (&xf)[BN],
+                                               esimd::simd<float, 16> (&out)[BN]) {
+  esimd::simd<uint16_t, 32> lo_pair, hi_pair;
+  esimd_quant::deinterleave_u16_pair(w_sub0, w_sub1, lo_pair, hi_pair);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const auto w_lo = decode_e2m1_nib32_to_f16(lo_pair);
+    const esimd::simd<float, 16> w0 = w_lo.select<16, 1>(0);
+    const esimd::simd<float, 16> w1 = w_lo.select<16, 1>(16);
+    const auto w_hi = decode_e2m1_nib32_to_f16(hi_pair);
+    const esimd::simd<float, 16> w2 = w_hi.select<16, 1>(0);
+    const esimd::simd<float, 16> w3 = w_hi.select<16, 1>(16);
+#pragma unroll
+    for (int r = 0; r < BN; ++r) {
+      out[r] += w0 * static_cast<float>(xf[r][j]) + w1 * static_cast<float>(xf[r][j + 8]) +
+                w2 * static_cast<float>(xf[r][j + 4]) + w3 * static_cast<float>(xf[r][j + 12]);
+    }
+    if (j < 3) {
+      lo_pair >>= 4;
+      hi_pair >>= 4;
+    }
+  }
+}
+
 // Unscaled 16-element K-group E2M1 dot product across 16 output channels.
 ESIMD_INLINE esimd::simd<float, 16> fp4_g16_unscaled_dot16(esimd::simd<uint32_t, 16> w_sub0,
                                                            esimd::simd<uint32_t, 16> w_sub1,
@@ -225,6 +253,33 @@ struct MxFp4Policy : Fp4PolicyBase<MxFp4Policy, Mxfp4G32Spec, 32u, true, false, 
     }
   }
 
+  template <int BN>
+  ESIMD_INLINE static void kblk64_dot16_multi(const sycl::half* const* x_ptrs,
+                                              const uint32_t* w_ptr, const uint8_t* s_ptr,
+                                              esimd::simd<float, 16>* acc) {
+    auto sc32 = esimd::block_load<uint8_t, 32>(s_ptr, kMxScale32Props);
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+      auto w64 = esimd::block_load<uint32_t, 64>(w_ptr + g * 64, kWeightUncachedProps);
+      const auto sf = decode_ue8m0_to_f32(sc32.select<16, 1>(g * 16));
+      esimd::simd<float, 16> grp[BN];
+      esimd::simd<float, 16> xf[BN];
+#pragma unroll
+      for (int r = 0; r < BN; ++r) {
+        grp[r] = 0.0f;
+        xf[r] = esimd::block_load<sycl::half, 16>(x_ptrs[r] + g * 32, kActProps);
+      }
+      fp4_g16_unscaled_dot16_multi<BN>(w64.select<16, 1>(0), w64.select<16, 1>(16), xf, grp);
+#pragma unroll
+      for (int r = 0; r < BN; ++r) {
+        xf[r] = esimd::block_load<sycl::half, 16>(x_ptrs[r] + g * 32 + 16, kActProps);
+      }
+      fp4_g16_unscaled_dot16_multi<BN>(w64.select<16, 1>(32), w64.select<16, 1>(48), xf, grp);
+#pragma unroll
+      for (int r = 0; r < BN; ++r) acc[r] += grp[r] * sf;
+    }
+  }
+
   ESIMD_INLINE static esimd::simd<float, 16> kblk64_dot16_uncached(
       const uint32_t* w_ptr, const uint8_t* s_ptr, esimd::simd<sycl::half, 64>& x_h) {
     auto sc32 = esimd::block_load<uint8_t, 32>(s_ptr, kMxScale32Props);
@@ -300,6 +355,33 @@ struct NvFp4Policy : Fp4PolicyBase<NvFp4Policy, Nvfp4G16Spec, 64u, false, true, 
       }
     }
     return sum;
+  }
+
+  template <int BN>
+  ESIMD_INLINE static void kblk64_dot16_multi(const sycl::half* const* x_ptrs,
+                                              const uint32_t* w_ptr, const uint8_t* s_ptr,
+                                              esimd::simd<float, 16>* acc) {
+    auto sc64 = esimd::block_load<uint8_t, 64>(s_ptr, kNvScale64Props);
+#pragma unroll
+    for (int hb = 0; hb < 2; ++hb) {
+      auto w64 = esimd::block_load<uint32_t, 64>(w_ptr + hb * 64, kWeightUncachedProps);
+#pragma unroll
+      for (int gi = 0; gi < 2; ++gi) {
+        const int g = hb * 2 + gi;
+        const esimd::simd<float, 16> sf = decode_fp8_e4m3_to_f16(sc64.select<16, 1>(g * 16));
+        esimd::simd<float, 16> grp[BN];
+        esimd::simd<float, 16> xf[BN];
+#pragma unroll
+        for (int r = 0; r < BN; ++r) {
+          grp[r] = 0.0f;
+          xf[r] = esimd::block_load<sycl::half, 16>(x_ptrs[r] + g * 16, kActProps);
+        }
+        fp4_g16_unscaled_dot16_multi<BN>(w64.select<16, 1>(gi * 32),
+                                         w64.select<16, 1>(gi * 32 + 16), xf, grp);
+#pragma unroll
+        for (int r = 0; r < BN; ++r) acc[r] += grp[r] * sf;
+      }
+    }
   }
 
   ESIMD_INLINE static esimd::simd<float, 16> kblk64_dot16_uncached(
@@ -631,6 +713,132 @@ template <typename Policy>
 ESIMD_INLINE void moe_fp4_grouped_dn_dispatch(sycl::nd_item<1> item,
                                               const ::xedeek::MoeGroupedDownStage1Params& p) {
   moe_fp4_grouped_xmx_body<Policy, false, false>(
+      item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_n_tiles, p.experts_qw,
+      p.expert_qw_stride, static_cast<const uint8_t*>(p.experts_sc), p.expert_sc_stride,
+      Policy::kHasGlobalScales ? p.experts_global_scales : nullptr, p.num_k_groups,
+      p.group_pair_ids, p.group_stride, p.group_pair_ids, p.group_tok_wts,
+      Policy::kHasBias ? static_cast<const sycl::half*>(p.experts_bias) : nullptr,
+      Policy::kHasBias ? static_cast<size_t>(p.hidden) : 0u, p.inter,
+      static_cast<const sycl::half*>(p.x_mid), 0.0f, 0.0f,
+      static_cast<sycl::half*>(p.pair_out_half), p.hidden);
+}
+
+template <typename Policy, bool kIsGateUp, bool kIsRelu2, int SPLIT_K>
+ESIMD_INLINE void moe_fp4_grouped_verify_body(
+    sycl::nd_item<1> item, int wgs_per_group, const int32_t* group_slots,
+    const int32_t* group_tok_cnt, int num_tiles, const uint32_t* experts_qw,
+    size_t expert_qw_stride, const uint8_t* experts_sc, size_t expert_sc_stride,
+    const float* experts_global_scales, int num_k_blocks, const int32_t* group_in_ids,
+    int group_stride, const int32_t* group_pair_ids, const float* group_tok_wts,
+    const sycl::half* experts_bias, size_t expert_bias_stride, int k_dim, const sycl::half* x_in,
+    float p0, float p1, sycl::half* out_mat, int out_dim) {
+  const size_t w_kb = static_cast<size_t>(num_k_blocks) * 128u;
+  const size_t s_kb = static_cast<size_t>(num_k_blocks) * Policy::kScalesPerKb;
+
+  auto noop_lut = [](int) XEDEEK_ESIMD_LAMBDA {};
+
+  auto accum_single_gu = [&](int32_t slot, int nt, const sycl::half* x0, int kb_begin, int kb_end,
+                             esimd::simd<float, 16>& g_acc,
+                             esimd::simd<float, 16>& u_acc) XEDEEK_ESIMD_LAMBDA {
+    const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
+    const uint8_t* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+    const size_t w0_base = static_cast<size_t>(2 * nt) * w_kb;
+    const size_t s0_base = static_cast<size_t>(2 * nt) * s_kb;
+    const size_t w1_base = static_cast<size_t>(2 * nt + 1) * w_kb;
+    const size_t s1_base = static_cast<size_t>(2 * nt + 1) * s_kb;
+    for (int kb = kb_begin; kb < kb_end; ++kb) {
+      Policy::kgroup_dot16_pair(
+          x0 + static_cast<size_t>(kb) * 64u, slot_qw + w0_base + static_cast<size_t>(kb) * 128u,
+          slot_qw + w1_base + static_cast<size_t>(kb) * 128u,
+          slot_sc + s0_base + static_cast<size_t>(kb) * Policy::kScalesPerKb,
+          slot_sc + s1_base + static_cast<size_t>(kb) * Policy::kScalesPerKb, g_acc, u_acc);
+    }
+  };
+
+  auto accum_branch = [&](auto bn_c, int32_t slot, int nt, int branch,
+                          const sycl::half* const* x_ptrs, int kb_begin, int kb_end,
+                          esimd::simd<float, 16>* acc) XEDEEK_ESIMD_LAMBDA {
+    constexpr int kBn = bn_c.value;
+    const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
+    const uint8_t* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+    const size_t t_idx = kIsGateUp ? (static_cast<size_t>(2 * nt) + static_cast<size_t>(branch))
+                                   : static_cast<size_t>(nt);
+    const uint32_t* tw = slot_qw + t_idx * w_kb;
+    const uint8_t* ts = slot_sc + t_idx * s_kb;
+    for (int kb = kb_begin; kb < kb_end; ++kb) {
+      const size_t k_off = static_cast<size_t>(kb) * 64u;
+      if constexpr (kBn == 1) {
+        acc[0] += Policy::kgroup_dot16(x_ptrs[0] + k_off, tw + static_cast<size_t>(kb) * 128u,
+                                       ts + static_cast<size_t>(kb) * Policy::kScalesPerKb);
+      } else {
+        const sycl::half* xp[kBn];
+#pragma unroll
+        for (int r = 0; r < kBn; ++r) xp[r] = x_ptrs[r] + k_off;
+        Policy::template kblk64_dot16_multi<kBn>(
+            xp, tw + static_cast<size_t>(kb) * 128u,
+            ts + static_cast<size_t>(kb) * Policy::kScalesPerKb, acc);
+      }
+    }
+  };
+
+  auto emit_gu = [&](int32_t slot, int nt, int32_t pair_id, esimd::simd<float, 16> g_sum,
+                     esimd::simd<float, 16> u_sum) XEDEEK_ESIMD_LAMBDA {
+    moe_detail::apply_moe_gu_bias_scales<Policy::kHasBias, Policy::kHasGlobalScales>(
+        slot, nt, experts_bias, expert_bias_stride, experts_global_scales, g_sum, u_sum);
+    esimd::block_store<sycl::half, 16>(
+        out_mat + static_cast<size_t>(pair_id) * out_dim + static_cast<size_t>(nt) * 16u,
+        esimd::simd<sycl::half, 16>(Policy::swiglu(g_sum, u_sum, p0, p1)), kStoreProps);
+  };
+
+  auto emit_single = [&](int32_t slot, int nt, int g, int tok_idx, int32_t pair_id,
+                         esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA {
+    if constexpr (Policy::kHasBias && !kIsRelu2) {
+      if (experts_bias != nullptr) {
+        const sycl::half* eb = experts_bias + static_cast<size_t>(slot) * expert_bias_stride;
+        sum += esimd::simd<float, 16>(
+            esimd::block_load<sycl::half, 16>(eb + static_cast<size_t>(nt) * 16u, kActProps));
+      }
+    }
+    const float s2 =
+        Policy::kHasGlobalScales ? experts_global_scales[static_cast<size_t>(slot)] : 1.0f;
+    esimd::simd<float, 16> out_v;
+    if constexpr (kIsRelu2) {
+      if constexpr (Policy::kHasGlobalScales) sum *= s2;
+      out_v = clamped_relu2_16(sum, p0);
+    } else {
+      const float w =
+          group_tok_wts[static_cast<size_t>(g) * group_stride + static_cast<size_t>(tok_idx)];
+      out_v = sum * (w * s2);
+    }
+    esimd::block_store<sycl::half, 16>(
+        out_mat + static_cast<size_t>(pair_id) * out_dim + static_cast<size_t>(nt) * 16u,
+        esimd::simd<sycl::half, 16>(out_v), kStoreProps);
+  };
+
+  moe_detail::moe_grouped_verify_skeleton<SPLIT_K, kIsGateUp, 0u>(
+      item, wgs_per_group, group_slots, group_tok_cnt, group_in_ids, group_pair_ids, group_stride,
+      num_tiles, num_k_blocks, k_dim, x_in, noop_lut, accum_single_gu, accum_branch, emit_gu,
+      emit_single);
+}
+
+template <typename Policy, bool kIsRelu2, int SPLIT_K>
+ESIMD_INLINE void moe_fp4_grouped_gu_verify_dispatch(sycl::nd_item<1> item,
+                                                     const ::xedeek::MoeGroupedGateUpParams& p) {
+  moe_fp4_grouped_verify_body<Policy, !kIsRelu2, kIsRelu2, SPLIT_K>(
+      item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_tiles, p.experts_qw,
+      p.expert_qw_stride, static_cast<const uint8_t*>(p.experts_sc), p.expert_sc_stride,
+      Policy::kHasGlobalScales ? p.experts_global_scales : nullptr, p.num_k_groups, p.group_tok_ids,
+      p.group_stride, p.group_pair_ids, nullptr,
+      (Policy::kHasBias && !kIsRelu2) ? static_cast<const sycl::half*>(p.experts_bias) : nullptr,
+      (Policy::kHasBias && !kIsRelu2) ? p.expert_bias_stride : 0u, p.hidden,
+      static_cast<const sycl::half*>(p.x), p.act_p0, p.act_p1, static_cast<sycl::half*>(p.out_mid),
+      p.inter);
+}
+
+template <typename Policy, int SPLIT_K>
+ESIMD_INLINE void moe_fp4_grouped_dn_verify_dispatch(
+    sycl::nd_item<1> item, const ::xedeek::MoeGroupedDownStage1Params& p) {
+  moe_fp4_grouped_verify_body<Policy, false, false, SPLIT_K>(
       item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_n_tiles, p.experts_qw,
       p.expert_qw_stride, static_cast<const uint8_t*>(p.experts_sc), p.expert_sc_stride,
       Policy::kHasGlobalScales ? p.experts_global_scales : nullptr, p.num_k_groups,
@@ -982,4 +1190,31 @@ ESIMD_INLINE void gpt_oss_router_topk_body(sycl::nd_item<1> item, const sycl::ha
                           [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                           \
                             fp4::moe_fp4_grouped_dn_dispatch<fp4::POLICY>(item, p);                \
                           });                                                                      \
+  }                                                                                                \
+  template <int SPLIT_K>                                                                           \
+  inline sycl::event launch_moe_##PREFIX##_gate_up_swiglu_grouped_verify(                          \
+      sycl::queue& q, const ::xedeek::MoeGroupedGateUpParams& p) {                                 \
+    return q.parallel_for(                                                                         \
+        esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups) * p.wgs_per_group, 16u),          \
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
+          fp4::moe_fp4_grouped_gu_verify_dispatch<fp4::POLICY, false, SPLIT_K>(item, p);           \
+        });                                                                                        \
+  }                                                                                                \
+  template <int SPLIT_K>                                                                           \
+  inline sycl::event launch_moe_##PREFIX##_up_relu2_grouped_verify(                                \
+      sycl::queue& q, const ::xedeek::MoeGroupedGateUpParams& p) {                                 \
+    return q.parallel_for(                                                                         \
+        esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups) * p.wgs_per_group, 16u),          \
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
+          fp4::moe_fp4_grouped_gu_verify_dispatch<fp4::POLICY, true, SPLIT_K>(item, p);            \
+        });                                                                                        \
+  }                                                                                                \
+  template <int SPLIT_K>                                                                           \
+  inline sycl::event launch_moe_##PREFIX##_down_grouped_verify_stage1(                             \
+      sycl::queue& q, const ::xedeek::MoeGroupedDownStage1Params& p) {                             \
+    return q.parallel_for(                                                                         \
+        esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups) * p.wgs_per_group, 16u),          \
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
+          fp4::moe_fp4_grouped_dn_verify_dispatch<fp4::POLICY, SPLIT_K>(item, p);                  \
+        });                                                                                        \
   }

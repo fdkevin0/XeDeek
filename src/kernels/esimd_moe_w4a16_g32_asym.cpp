@@ -4,6 +4,7 @@
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_moe_gemv.hpp"
 #include "kernels/esimd_moe_unpack.hpp"
 #include "kernels/esimd_quant_primitives.hpp"
 
@@ -199,6 +200,87 @@ ESIMD_INLINE void moe_w4a16_g32_asym_m1_gu_body(sycl::nd_item<1> item,
             static_cast<size_t>(nt) * kTileN,
         h_out, kStoreProps);
   }
+}
+
+template <bool kIsGateUp, bool kIsRelu2, int SPLIT_K>
+ESIMD_INLINE void moe_w4_g32_asym_grouped_verify_body(
+    sycl::nd_item<1> item, int wgs_per_group, const int32_t* group_slots,
+    const int32_t* group_tok_cnt, int num_tiles, const uint32_t* experts_qw,
+    size_t expert_qw_stride, const sycl::half* experts_sm, size_t expert_sm_stride, int active_kg,
+    int padded_kg, const int32_t* group_in_ids, int group_stride, const int32_t* group_pair_ids,
+    const float* group_tok_wts, int k_dim, const sycl::half* x_in, float gate_cap, float up_cap,
+    sycl::half* out_mat, int out_dim) {
+  constexpr int kGroup = W4A16G32AsymSpec::kGroupSize;
+  const size_t w_ts = static_cast<size_t>(padded_kg) * 64u;
+  const size_t s_ts = static_cast<size_t>(padded_kg) * 32u;
+
+  auto noop_lut = [](int) XEDEEK_ESIMD_LAMBDA {};
+
+  auto accum_single_gu = [&](int32_t slot, int nt, const sycl::half* x0, int kg_begin, int kg_end,
+                             esimd::simd<float, 16>& g_acc,
+                             esimd::simd<float, 16>& u_acc) XEDEEK_ESIMD_LAMBDA {
+    const uint32_t* slot_qw = moe_detail::expert_plane(experts_qw, slot, expert_qw_stride);
+    const sycl::half* slot_sm = moe_detail::expert_plane(experts_sm, slot, expert_sm_stride);
+    esimd_quant::w4_g32_asym_gate_up_m1_accum(x0, slot_qw, slot_sm, nt,
+                                              static_cast<size_t>(padded_kg), kg_begin, kg_end,
+                                              kWeightUncachedProps, g_acc, u_acc);
+  };
+
+  auto accum_branch = [&](auto bn_c, int32_t slot, int nt, int branch,
+                          const sycl::half* const* x_ptrs, int kg_begin, int kg_end,
+                          esimd::simd<float, 16>* acc) XEDEEK_ESIMD_LAMBDA {
+    constexpr int kBn = bn_c.value;
+    const uint32_t* slot_qw = moe_detail::expert_plane(experts_qw, slot, expert_qw_stride);
+    const sycl::half* slot_sm = moe_detail::expert_plane(experts_sm, slot, expert_sm_stride);
+    const size_t t_idx = kIsGateUp ? (static_cast<size_t>(2 * nt) + static_cast<size_t>(branch))
+                                   : static_cast<size_t>(nt);
+    const uint32_t* tw = slot_qw + t_idx * w_ts;
+    const sycl::half* ts = slot_sm + t_idx * s_ts;
+    for (int kg = kg_begin; kg < kg_end; ++kg) {
+      const size_t k_off = static_cast<size_t>(kg) * kGroup;
+      if constexpr (kBn == 1) {
+        acc[0] += w4_g32_asym_kgroup_dot16(x_ptrs[0] + k_off, tw + static_cast<size_t>(kg) * 64u,
+                                           ts + static_cast<size_t>(kg) * 32u, kWeightUncachedProps,
+                                           kScaleProps);
+      } else {
+        const sycl::half* xp[kBn];
+#pragma unroll
+        for (int r = 0; r < kBn; ++r) xp[r] = x_ptrs[r] + k_off;
+        w4_g32_asym_kgroup_dot16_multi<kBn>(xp, tw + static_cast<size_t>(kg) * 64u,
+                                            ts + static_cast<size_t>(kg) * 32u,
+                                            kWeightUncachedProps, kScaleProps, acc);
+      }
+    }
+  };
+
+  auto emit_gu = [&](int32_t, int nt, int32_t pair_id, esimd::simd<float, 16> g_sum,
+                     esimd::simd<float, 16> u_sum) XEDEEK_ESIMD_LAMBDA {
+    const size_t dst_off =
+        static_cast<size_t>(pair_id) * static_cast<size_t>(out_dim) + static_cast<size_t>(nt) * 16u;
+    esimd::block_store<sycl::half, 16>(
+        out_mat + dst_off, moe_detail::eval_swiglu16(g_sum, u_sum, gate_cap, up_cap), kStoreProps);
+  };
+
+  auto emit_single = [&](int32_t, int nt, int g, int tok_idx, int32_t pair_id,
+                         esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA {
+    const size_t dst_off =
+        static_cast<size_t>(pair_id) * static_cast<size_t>(out_dim) + static_cast<size_t>(nt) * 16u;
+    esimd::simd<float, 16> out_v;
+    if constexpr (kIsRelu2) {
+      out_v = moe_detail::clamped_relu2_16(sum, gate_cap);
+    } else {
+      const float w =
+          group_tok_wts[static_cast<size_t>(g) * group_stride + static_cast<size_t>(tok_idx)];
+      out_v = sum * w;
+    }
+    esimd::block_store<sycl::half, 16>(out_mat + dst_off, esimd::simd<sycl::half, 16>(out_v),
+                                       kStoreProps);
+  };
+
+  moe_detail::moe_grouped_verify_skeleton<SPLIT_K, kIsGateUp, 0u>(
+      item, wgs_per_group, group_slots, group_tok_cnt, group_in_ids, group_pair_ids, group_stride,
+      num_tiles, active_kg, k_dim, x_in, noop_lut, accum_single_gu, accum_branch, emit_gu,
+      emit_single);
 }
 
 template <bool kIsRelu2>
@@ -472,6 +554,51 @@ inline sycl::event launch_moe_w4a16_g32_asym_up_relu2_grouped_xmx(
           SYCL_ESIMD_KERNEL { moe_w4_g32_asym_grouped_gu_dispatch<true>(item, p); });
 }
 
+template <int SPLIT_K>
+inline sycl::event launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_verify(
+    sycl::queue& q, const ::xedeek::MoeGroupedGateUpParams& p) {
+  return q.parallel_for(
+      esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups) * p.wgs_per_group, 16u),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        moe_w4_g32_asym_grouped_verify_body<true, false, SPLIT_K>(
+            item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_tiles, p.experts_qw,
+            p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
+            p.num_k_groups, p.padded_k_groups, p.group_tok_ids, p.group_stride, p.group_pair_ids,
+            nullptr, p.hidden, static_cast<const sycl::half*>(p.x), p.act_p0, p.act_p1,
+            static_cast<sycl::half*>(p.out_mid), p.inter);
+      });
+}
+
+template <int SPLIT_K>
+inline sycl::event launch_moe_w4a16_g32_asym_up_relu2_grouped_verify(
+    sycl::queue& q, const ::xedeek::MoeGroupedGateUpParams& p) {
+  return q.parallel_for(
+      esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups) * p.wgs_per_group, 16u),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        moe_w4_g32_asym_grouped_verify_body<false, true, SPLIT_K>(
+            item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_tiles, p.experts_qw,
+            p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
+            p.num_k_groups, p.padded_k_groups, p.group_tok_ids, p.group_stride, p.group_pair_ids,
+            nullptr, p.hidden, static_cast<const sycl::half*>(p.x), p.act_p0, p.act_p1,
+            static_cast<sycl::half*>(p.out_mid), p.inter);
+      });
+}
+
+template <int SPLIT_K>
+inline sycl::event launch_moe_w4a16_g32_asym_down_grouped_verify_stage1(
+    sycl::queue& q, const ::xedeek::MoeGroupedDownStage1Params& p) {
+  return q.parallel_for(
+      esimd_lsc::nd_range_1d(static_cast<size_t>(p.num_groups) * p.wgs_per_group, 16u),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        moe_w4_g32_asym_grouped_verify_body<false, false, SPLIT_K>(
+            item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_n_tiles, p.experts_qw,
+            p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
+            p.num_k_groups, p.padded_k_groups, p.group_pair_ids, p.group_stride, p.group_pair_ids,
+            p.group_tok_wts, p.inter, static_cast<const sycl::half*>(p.x_mid), 0.0f, 0.0f,
+            static_cast<sycl::half*>(p.pair_out_half), p.hidden);
+      });
+}
+
 void anchor_moe_w4a16_g32_asym_kernels(void (**out)()) {
   for_each_c<1, 8>([&](auto sk) {
     anchor_fns(out, &launch_moe_w4a16_g32_asym_gate_up_swiglu_impl<sk>,
@@ -481,18 +608,10 @@ void anchor_moe_w4a16_g32_asym_kernels(void (**out)()) {
       [&](auto sk) { anchor_fns(out, &launch_moe_w4a16_g32_asym_down_accum_impl<sk>); });
   anchor_fns(out, &launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmx,
              &launch_moe_w4a16_g32_asym_up_relu2_grouped_xmx,
-             &launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1);
-}
-
-template <bool kIsRelu2>
-ESIMD_INLINE void moe_w4_g32_asym_grouped_gu_dispatch(sycl::nd_item<1> item,
-                                                      const ::xedeek::MoeGroupedGateUpParams& p) {
-  moe_w4_g32_asym_grouped_xmx_body<!kIsRelu2, kIsRelu2>(
-      item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_tiles, p.experts_qw,
-      p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
-      p.num_k_groups, p.padded_k_groups, p.group_tok_ids, p.group_stride, p.group_pair_ids, nullptr,
-      p.hidden, static_cast<const sycl::half*>(p.x), p.act_p0, p.act_p1,
-      static_cast<sycl::half*>(p.out_mid), p.inter);
+             &launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1,
+             &launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_verify<8>,
+             &launch_moe_w4a16_g32_asym_up_relu2_grouped_verify<8>,
+             &launch_moe_w4a16_g32_asym_down_grouped_verify_stage1<4>);
 }
 
 }  // namespace xedeek::kernels::moe_slots_v1_abi

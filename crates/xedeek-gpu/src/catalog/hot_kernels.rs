@@ -349,7 +349,7 @@ hot_kernels! {
     SwaAttnVerifyQ8 { sk16: bool } @ SwaAttn [2] => sk16 as usize ;
         |t, u| t.for_sk(u, &SK_1_16, |i| H::SwaAttnVerifyQ8 { sk16: i == 1 }, |sk| format!("launch_inkling_attn_verify_q8_implILi{sk}EE")),
 
-    // Nvfp4 (16)
+    // Nvfp4 (19)
     Nvfp4GemvSlm { sk_idx: usize } @ Nvfp4 [3] => sk_idx ;
         |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::Nvfp4GemvSlm { sk_idx }, |sk| format!("launch_nvfp4_gemv_slmILi{sk}EE")),
     Nvfp4DpasVerify { m8: bool, sk8: bool } @ Nvfp4 [4] => (m8 as usize) * 2 + sk8 as usize ;
@@ -364,19 +364,25 @@ hot_kernels! {
     MoeNvfp4DownSconvRes { sk2: bool } @ Nvfp4 [2] => sk2 as usize ;
         |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeNvfp4DownSconvRes { sk2: i == 1 }, |sk| format!("launch_moe_nvfp4_down_sconv_res_implILi{sk}EE")),
     MoeNvfp4GateUpSwigluGrouped @ Nvfp4 ; sub1!(H::MoeNvfp4GateUpSwigluGrouped, "launch_moe_nvfp4_gate_up_swiglu_grouped_xmxE"),
+    MoeNvfp4GateUpSwigluGroupedVerify @ Nvfp4 ; sub1!(H::MoeNvfp4GateUpSwigluGroupedVerify, "launch_moe_nvfp4_gate_up_swiglu_grouped_verifyILi8EE"),
     MoeNvfp4UpRelu2Grouped @ Nvfp4 ; sub1!(H::MoeNvfp4UpRelu2Grouped, "launch_moe_nvfp4_up_relu2_grouped_xmxE"),
+    MoeNvfp4UpRelu2GroupedVerify @ Nvfp4 ; sub1!(H::MoeNvfp4UpRelu2GroupedVerify, "launch_moe_nvfp4_up_relu2_grouped_verifyILi8EE"),
     MoeNvfp4DownGroupedStage1 @ Nvfp4 ; sub1!(H::MoeNvfp4DownGroupedStage1, "launch_moe_nvfp4_down_grouped_xmx_stage1E"),
+    MoeNvfp4DownGroupedVerifyStage1 @ Nvfp4 ; sub1!(H::MoeNvfp4DownGroupedVerifyStage1, "launch_moe_nvfp4_down_grouped_verify_stage1ILi4EE"),
 
-    // Mxfp4 (10)
+    // Mxfp4 (13)
     MoeMxfp4GateUpSwiglu { sk4: bool } @ Mxfp4 [2] => sk4 as usize ;
         |t, u| t.for_sk(u, &SK_1_4, |i| H::MoeMxfp4GateUpSwiglu { sk4: i == 1 }, |sk| format!("launch_moe_mxfp4_gate_up_swiglu_implILi{sk}EE")),
     MoeMxfp4DownAccum { sk4: bool } @ Mxfp4 [2] => sk4 as usize ;
         |t, u| t.for_sk(u, &SK_1_4, |i| H::MoeMxfp4DownAccum { sk4: i == 1 }, |sk| format!("launch_moe_mxfp4_down_accum_implILi{sk}EE")),
     MoeMxfp4GateUpSwigluGrouped @ Mxfp4 ; sub1!(H::MoeMxfp4GateUpSwigluGrouped, "launch_moe_mxfp4_gate_up_swiglu_grouped_xmxE"),
+    MoeMxfp4GateUpSwigluGroupedVerify @ Mxfp4 ; sub1!(H::MoeMxfp4GateUpSwigluGroupedVerify, "launch_moe_mxfp4_gate_up_swiglu_grouped_verifyILi8EE"),
     MoeMxfp4DownGroupedStage1 @ Mxfp4 ; sub1!(H::MoeMxfp4DownGroupedStage1, "launch_moe_mxfp4_down_grouped_xmx_stage1E"),
+    MoeMxfp4DownGroupedVerifyStage1 @ Mxfp4 ; sub1!(H::MoeMxfp4DownGroupedVerifyStage1, "launch_moe_mxfp4_down_grouped_verify_stage1ILi4EE"),
     MoeMxfp4UpRelu2 { sk4: bool } @ Mxfp4 [2] => sk4 as usize ;
         |t, u| t.for_sk(u, &SK_1_4, |i| H::MoeMxfp4UpRelu2 { sk4: i == 1 }, |sk| format!("launch_moe_mxfp4_up_relu2_implILi{sk}EE")),
     MoeMxfp4UpRelu2Grouped @ Mxfp4 ; sub1!(H::MoeMxfp4UpRelu2Grouped, "launch_moe_mxfp4_up_relu2_grouped_xmxE"),
+    MoeMxfp4UpRelu2GroupedVerify @ Mxfp4 ; sub1!(H::MoeMxfp4UpRelu2GroupedVerify, "launch_moe_mxfp4_up_relu2_grouped_verifyILi8EE"),
     GptOssRouterTopk @ Mxfp4 ; sub1!(H::GptOssRouterTopk, "launch_gpt_oss_router_topkE"),
 
     // Gqa64Sink (5)
@@ -433,7 +439,7 @@ hot_kernels! {
     W4a16G32AsymGateUpSiluPrefillSmall @ W4a16G32Asym ; sub1!(H::W4a16G32AsymGateUpSiluPrefillSmall, "launch_w4a16_g32_asym_gate_up_silu_prefill_smallE"),
     W4a16G32AsymGateUpSiluPrefillSlm @ W4a16G32Asym ; sub1!(H::W4a16G32AsymGateUpSiluPrefillSlm, "launch_w4a16_g32_asym_gate_up_silu_prefill_slmE"),
 
-    // MoeW4a16G32Asym (9)
+    // MoeW4a16G32Asym (12)
     MoeW4a16G32AsymGateUpSwiglu { sk8: bool } @ MoeW4a16G32Asym [2] => sk8 as usize ;
         |t, u| t.for_sk(u, &SK_1_8, |i| H::MoeW4a16G32AsymGateUpSwiglu { sk8: i == 1 }, |sk| format!("launch_moe_w4a16_g32_asym_gate_up_swiglu_implILi{sk}EE")),
     MoeW4a16G32AsymUpRelu2 { sk8: bool } @ MoeW4a16G32Asym [2] => sk8 as usize ;
@@ -441,8 +447,11 @@ hot_kernels! {
     MoeW4a16G32AsymDownAccum { sk2: bool } @ MoeW4a16G32Asym [2] => sk2 as usize ;
         |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW4a16G32AsymDownAccum { sk2: i == 1 }, |sk| format!("launch_moe_w4a16_g32_asym_down_accum_implILi{sk}EE")),
     MoeW4a16G32AsymGateUpSwigluGrouped @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymGateUpSwigluGrouped, "launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxE"),
+    MoeW4a16G32AsymGateUpSwigluGroupedVerify @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymGateUpSwigluGroupedVerify, "launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_verifyILi8EE"),
     MoeW4a16G32AsymUpRelu2Grouped @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymUpRelu2Grouped, "launch_moe_w4a16_g32_asym_up_relu2_grouped_xmxE"),
+    MoeW4a16G32AsymUpRelu2GroupedVerify @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymUpRelu2GroupedVerify, "launch_moe_w4a16_g32_asym_up_relu2_grouped_verifyILi8EE"),
     MoeW4a16G32AsymDownGroupedStage1 @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymDownGroupedStage1, "launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1E"),
+    MoeW4a16G32AsymDownGroupedVerifyStage1 @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymDownGroupedVerifyStage1, "launch_moe_w4a16_g32_asym_down_grouped_verify_stage1ILi4EE"),
 
     // Mamba2 (3)
     Mamba2Conv1dSilu @ Mamba2 ; sub1!(H::Mamba2Conv1dSilu, "launch_mamba2_conv1d_siluERN"),

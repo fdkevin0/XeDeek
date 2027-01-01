@@ -17,7 +17,9 @@ use crate::pack::pod_abi::{
     LowBitLinearParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeLowBitGroupedParams,
     MoeLowBitM1Params, MoeM1DownAccumParams, MoeM1GateUpParams,
 };
-use crate::quant_common::{check_linear_dims, MoeDownReduceArgs};
+use crate::quant_common::{
+    check_linear_dims, classify_moe_regime, resolve_moe_kernel, MoeDownReduceArgs, MoeProjection,
+};
 use crate::{define_kernel_facade, dispatch_pod};
 
 const FLAG_FP32_OUT: u32 = 1;
@@ -302,7 +304,7 @@ impl LowBitKernels<'_> {
         )
     }
 
-    /// Launch grouped multi-token XMX DPAS low-bit MoE Gate+Up+SwiGLU.
+    /// Launch grouped multi-token low-bit MoE Gate+Up+SwiGLU via `classify_moe_regime` + `resolve_moe_kernel`.
     pub fn moe_grouped_gate_up_swiglu<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -311,7 +313,7 @@ impl LowBitKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let (spec, fam, flags, lut_off) = moe_lowbit_meta(fmt)?;
+        let (spec, _fam, flags, lut_off) = moe_lowbit_meta(fmt)?;
         check_moe_grouped_dims(
             spec.format_name,
             p.num_groups,
@@ -322,10 +324,21 @@ impl LowBitKernels<'_> {
         )?;
         let num_tiles = p.inter / 16;
         let num_k_groups = p.hidden / 256;
-        let wgs_no_sk = p.num_groups * ceil_div(num_tiles, 16);
-        let use_verify =
-            num_k_groups >= 8 && (p.group_stride <= 4 || (p.num_groups <= 64 && wgs_no_sk <= 256));
-        let wgs_per_group = ceil_div(num_tiles, if use_verify { 2 } else { 16 });
+        let regime = classify_moe_regime(
+            fmt,
+            MoeProjection::GateUpSwiGlu,
+            None,
+            p.num_groups,
+            p.group_stride,
+            num_k_groups,
+        );
+        let resolved = resolve_moe_kernel(
+            fmt,
+            MoeProjection::GateUpSwiGlu,
+            regime,
+            num_k_groups,
+            num_tiles,
+        )?;
         let lut = self.resolve_lut(lut_off)?;
         let params = MoeLowBitGroupedParams {
             x: p.x,
@@ -341,7 +354,7 @@ impl LowBitKernels<'_> {
             expert_qw_stride: spec.qweight_u32_count(2 * p.inter as usize, p.hidden as usize)
                 as u64,
             expert_sc_stride: spec.scale_bytes(2 * p.inter as usize, p.hidden as usize) as u64,
-            wgs_per_group,
+            wgs_per_group: resolved.wgs_per_group,
             num_groups: p.num_groups,
             group_stride: p.group_stride,
             num_tiles,
@@ -352,14 +365,9 @@ impl LowBitKernels<'_> {
             up_cap: p.act_p1,
             flags,
         };
-        let hot = if use_verify {
-            HotKernel::MoeLowBitGateUpGroupedVerify { fam }
-        } else {
-            HotKernel::MoeLowBitGateUpGrouped { fam }
-        };
         dispatch_pod!(
-            self.0, sink, hot: hot,
-            1d(16, (p.num_groups * wgs_per_group) as u32), &params, signal, wait
+            self.0, sink, hot: resolved.hot,
+            1d(resolved.local_x, (p.num_groups * resolved.wgs_per_group) as u32), &params, signal, wait
         )
     }
 
@@ -372,7 +380,7 @@ impl LowBitKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let (spec, fam, flags, lut_off) = moe_lowbit_meta(fmt)?;
+        let (spec, _fam, flags, lut_off) = moe_lowbit_meta(fmt)?;
         check_moe_grouped_dims(
             spec.format_name,
             p.num_groups,
@@ -383,12 +391,21 @@ impl LowBitKernels<'_> {
         )?;
         let num_tiles = p.hidden / 16;
         let num_k_groups = p.inter / 256;
-        let small_m = match m_hint {
-            Some(m) => m <= 4 || (m <= 8 && p.num_groups <= 64),
-            None => p.group_stride <= 4 || p.num_groups <= 64,
-        };
-        let use_verify = num_k_groups >= 2 && small_m;
-        let wgs_per_group = ceil_div(num_tiles, if use_verify { 8 } else { 16 });
+        let regime = classify_moe_regime(
+            fmt,
+            MoeProjection::DownStage1,
+            m_hint,
+            p.num_groups,
+            p.group_stride,
+            num_k_groups,
+        );
+        let resolved = resolve_moe_kernel(
+            fmt,
+            MoeProjection::DownStage1,
+            regime,
+            num_k_groups,
+            num_tiles,
+        )?;
         let lut = self.resolve_lut(lut_off)?;
         let params = MoeLowBitGroupedParams {
             x: p.x_mid,
@@ -403,7 +420,7 @@ impl LowBitKernels<'_> {
             y: p.pair_out_half,
             expert_qw_stride: spec.qweight_u32_count(p.hidden as usize, p.inter as usize) as u64,
             expert_sc_stride: spec.scale_bytes(p.hidden as usize, p.inter as usize) as u64,
-            wgs_per_group,
+            wgs_per_group: resolved.wgs_per_group,
             num_groups: p.num_groups,
             group_stride: p.group_stride,
             num_tiles,
@@ -414,14 +431,9 @@ impl LowBitKernels<'_> {
             up_cap: 0.0,
             flags,
         };
-        let hot = if use_verify {
-            HotKernel::MoeLowBitDownGroupedVerifyStage1 { fam }
-        } else {
-            HotKernel::MoeLowBitDownGroupedStage1 { fam }
-        };
         dispatch_pod!(
-            self.0, sink, hot: hot,
-            1d(16, (p.num_groups * wgs_per_group) as u32), &params, signal, wait
+            self.0, sink, hot: resolved.hot,
+            1d(resolved.local_x, (p.num_groups * resolved.wgs_per_group) as u32), &params, signal, wait
         )
     }
 

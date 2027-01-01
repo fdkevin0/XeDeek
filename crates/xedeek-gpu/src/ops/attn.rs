@@ -183,6 +183,15 @@ impl AttnKernels<'_> {
         m * n_heads * 16 * (256 + 2) * std::mem::size_of::<f32>()
     }
 
+    #[inline]
+    const fn gqa_split_sub_splits(gqa_ratio: i32, m: i32) -> u32 {
+        if gqa_ratio <= 8 && m == 1 {
+            8
+        } else {
+            4
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal shared 2-stage split launcher"
@@ -204,7 +213,7 @@ impl AttnKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         let gqa_ratio = n_heads / n_kv_heads;
-        let sub_splits = if gqa_ratio <= 8 { 8u32 } else { 4u32 };
+        let sub_splits = Self::gqa_split_sub_splits(gqa_ratio, m);
         let k_s1 = self.0.hot_kernel(hot_s1)?;
         sink.launch_1d(
             k_s1,
@@ -252,7 +261,7 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
-        let sub_splits = if gqa_ratio <= 8 { 8u32 } else { 4u32 };
+        let sub_splits = Self::gqa_split_sub_splits(gqa_ratio, p.m);
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
         params_s1.out = split_scratch;
@@ -305,7 +314,7 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_sparse_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
-        let sub_splits = if gqa_ratio <= 8 { 8u32 } else { 4u32 };
+        let sub_splits = Self::gqa_split_sub_splits(gqa_ratio, p.m);
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
         params_s1.out = split_scratch;
@@ -364,7 +373,7 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_usm_sparse_decode_256(sink, p, gate_type, kv_quant, signal, wait);
         }
-        let sub_splits = if gqa_ratio <= 8 { 8u32 } else { 4u32 };
+        let sub_splits = Self::gqa_split_sub_splits(gqa_ratio, p.m);
         let mut params_s1 = *p;
         params_s1.attn_gate = 0;
         params_s1.out = split_scratch;

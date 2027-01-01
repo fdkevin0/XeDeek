@@ -333,7 +333,7 @@ impl MoeKernels<'_> {
             sink,
             "moe_gate_up_swiglu_grouped",
             p,
-            (false, true),
+            false,
             (None, &[]),
         )
     }

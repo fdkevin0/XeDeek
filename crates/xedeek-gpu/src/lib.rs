@@ -160,6 +160,9 @@ pub use pack::pod_abi::{
     QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams,
     SwaAttnVerifyParams,
 };
+pub use quant_common::{
+    classify_moe_regime, resolve_moe_kernel, MoeExecutionRegime, MoeProjection, ResolvedMoeKernel,
+};
 pub use unit::{
     KernelUnit, BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME, EXPECTED_KERNEL_ABI_SHA256,
     EXPECTED_KERNEL_ABI_SHA256_HEX, SPIRV_PACK_FILENAME,
