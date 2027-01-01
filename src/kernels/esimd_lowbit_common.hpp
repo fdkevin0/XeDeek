@@ -95,8 +95,8 @@ ESIMD_INLINE void accum_signed_oct_f32_multi(esimd::simd<uint32_t, 16> g0,
         signed_u8_to_f32((g1 >> (8 * j)) & uint32_t(0xFFu), (signs >> (j + 4)) & uint32_t(1u));
 #pragma unroll
     for (int r = 0; r < BN; ++r) {
-      acc[r] += w0 * static_cast<float>(xf[r][x_base + j]) +
-                w1 * static_cast<float>(xf[r][x_base + j + 4]);
+      acc[r] += w0 * esimd_quant::simd_elem_f32(xf[r], x_base + j) +
+                w1 * esimd_quant::simd_elem_f32(xf[r], x_base + j + 4);
     }
   }
 }
@@ -199,7 +199,7 @@ struct Iq4XsPolicy {
           const auto wv = esimd::slm_gather<float, 16>(nib * 4u);
 #pragma unroll
           for (int r = 0; r < BN; ++r) {
-            ib_acc[r] += wv * static_cast<float>(xf[r][p * 8 + j]);
+            ib_acc[r] += wv * esimd_quant::simd_elem_f32(xf[r], p * 8 + j);
           }
         }
       }

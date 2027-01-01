@@ -149,6 +149,11 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> w4_g32_asym_unscaled_dot16(
   return acc0 + acc1;
 }
 
+template <typename Elem, int N>
+SYCL_ESIMD_FUNCTION inline float simd_elem_f32(const esimd::simd<Elem, N>& v, int idx) {
+  return static_cast<float>(static_cast<Elem>(v[idx]));
+}
+
 template <int BN>
 struct X32SumBatch {
   using Elem = std::conditional_t<(BN <= 2), float, sycl::half>;
@@ -174,7 +179,7 @@ SYCL_ESIMD_FUNCTION inline void w4_g32_asym_kgroup_dot16_multi(const sycl::half*
                                                                const sycl::half* sm_ptr,
                                                                WProps w_props, SProps s_props,
                                                                esimd::simd<float, 16>* acc) {
-  auto w64 = esimd::block_load<uint32_t, 64>(w_ptr, w_props);
+  esimd::simd<uint32_t, 64> w64 = esimd::block_load<uint32_t, 64>(w_ptr, w_props);
   esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(sm_ptr, s_props);
   const esimd::simd<float, 16> d_f = sm32.select<16, 1>(0);
   const esimd::simd<float, 16> m_f = sm32.select<16, 1>(16);
@@ -185,16 +190,16 @@ SYCL_ESIMD_FUNCTION inline void w4_g32_asym_kgroup_dot16_multi(const sycl::half*
     const esimd::simd<uint32_t, 16> p = w64.select<16, 1>(sub * 16);
     const esimd::simd<uint32_t, 16> p_hi = p >> 16;
     const int xb = sub * 8;
-    auto accum_pair = [&](uint32_t mask, uint32_t exp_bits, float bias,
-                          int off) XEDEEK_ESIMD_LAMBDA {
-      const auto w_lo = u32_unib_mask_to_f32(p, mask, exp_bits, bias);
-      const auto w_hi = u32_unib_mask_to_f32(p_hi, mask, exp_bits, bias);
+    auto accum_pair = [&](uint32_t mask, uint32_t exp_bits, float bias, int off)
+                          SYCL_ESIMD_FUNCTION {
+                            const auto w_lo = u32_unib_mask_to_f32(p, mask, exp_bits, bias);
+                            const auto w_hi = u32_unib_mask_to_f32(p_hi, mask, exp_bits, bias);
 #pragma unroll
-      for (int r = 0; r < BN; ++r) {
-        xb_batch.acc[r] += w_lo * static_cast<float>(xb_batch.xf[r][xb + off]) +
-                           w_hi * static_cast<float>(xb_batch.xf[r][xb + off + 4]);
-      }
-    };
+                            for (int r = 0; r < BN; ++r) {
+                              xb_batch.acc[r] += w_lo * simd_elem_f32(xb_batch.xf[r], xb + off) +
+                                                 w_hi * simd_elem_f32(xb_batch.xf[r], xb + off + 4);
+                            }
+                          };
     accum_pair(0x0000000Fu, 0x4B000000u, 8388608.0f, 0);
     accum_pair(0x000000F0u, 0x49000000u, 524288.0f, 1);
     accum_pair(0x00000F00u, 0x47000000u, 32768.0f, 2);

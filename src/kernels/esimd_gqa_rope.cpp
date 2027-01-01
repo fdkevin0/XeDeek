@@ -634,7 +634,7 @@ ESIMD_INLINE void gqa_split_s1_slm_merge_256(
     split_scratch[ml_stride + ml_idx] = wg_l;
   }
 
-  auto reduce_store_chunk = [&](int chunk_idx) XEDEEK_ESIMD_LAMBDA {
+  auto reduce_store_chunk = [&](int chunk_idx) SYCL_ESIMD_FUNCTION {
     esimd::simd<float, kMergeD> acc = 0.0f;
     for (int ks = 0; ks < kSubSplits; ++ks) {
       acc += esimd::slm_block_load<float, kMergeD>(
@@ -647,7 +647,7 @@ ESIMD_INLINE void gqa_split_s1_slm_merge_256(
 
   reduce_store_chunk(0);
   auto merge_pass = [&](const esimd::simd<float, kChunk>& o_chunk, int chunk_idx)
-                        XEDEEK_ESIMD_LAMBDA {
+                        SYCL_ESIMD_FUNCTION {
                           esimd::barrier();
                           esimd::slm_block_store<float, kChunk>(my_o_slm, o_chunk);
                           esimd::barrier();

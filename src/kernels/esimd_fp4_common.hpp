@@ -64,10 +64,10 @@ ESIMD_INLINE void fp4_g16_unscaled_dot16_multi(esimd::simd<uint32_t, 16> w_sub0,
   esimd_quant::deinterleave_u16_pair(w_sub0, w_sub1, lo_pair, hi_pair);
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const auto w_lo = decode_e2m1_nib32_to_f16(lo_pair);
+    auto w_lo = decode_e2m1_nib32_to_f16(lo_pair);
     const esimd::simd<float, 16> w0 = w_lo.select<16, 1>(0);
     const esimd::simd<float, 16> w1 = w_lo.select<16, 1>(16);
-    const auto w_hi = decode_e2m1_nib32_to_f16(hi_pair);
+    auto w_hi = decode_e2m1_nib32_to_f16(hi_pair);
     const esimd::simd<float, 16> w2 = w_hi.select<16, 1>(0);
     const esimd::simd<float, 16> w3 = w_hi.select<16, 1>(16);
 #pragma unroll

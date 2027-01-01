@@ -136,8 +136,8 @@ ESIMD_INLINE void dense_verify_m4_run(int active_m, int kg_begin, int kg_end, co
     }
 #pragma unroll
     for (int r = 0; r < kBn; ++r) {
-      C0.template select<8, 1>(r * 8) = acc[r].select<8, 1>(0);
-      C1.template select<8, 1>(r * 8) = acc[r].select<8, 1>(8);
+      C0.template select<8, 1>(r * 8) = acc[r].template select<8, 1>(0);
+      C1.template select<8, 1>(r * 8) = acc[r].template select<8, 1>(8);
     }
   };
   if (active_m <= 2) {
@@ -183,9 +183,10 @@ struct MxFp8G32Policy {
         const esimd::simd<float, 16> wf3 = h23.select<16, 1>(16);
 #pragma unroll
         for (int r = 0; r < BN; ++r) {
-          grp[r] +=
-              wf0 * static_cast<float>(xf[r][xb + 0]) + wf1 * static_cast<float>(xf[r][xb + 1]) +
-              wf2 * static_cast<float>(xf[r][xb + 2]) + wf3 * static_cast<float>(xf[r][xb + 3]);
+          grp[r] += wf0 * esimd_quant::simd_elem_f32(xf[r], xb + 0) +
+                    wf1 * esimd_quant::simd_elem_f32(xf[r], xb + 1) +
+                    wf2 * esimd_quant::simd_elem_f32(xf[r], xb + 2) +
+                    wf3 * esimd_quant::simd_elem_f32(xf[r], xb + 3);
         }
       }
     }
@@ -461,7 +462,7 @@ struct Q5KPolicy {
               ((lo >> (4 * j)) & uint32_t(0xFu)) | (((hb >> j) & uint32_t(1u)) << 4);
 #pragma unroll
           for (int r = 0; r < BN; ++r) {
-            batch.acc[r] += q5 * static_cast<float>(batch.xf[r][p * 8 + j]);
+            batch.acc[r] += q5 * esimd_quant::simd_elem_f32(batch.xf[r], p * 8 + j);
           }
         }
       }
