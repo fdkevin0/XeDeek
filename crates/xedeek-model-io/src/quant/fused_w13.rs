@@ -1,12 +1,13 @@
 //! Quantized (`MXFP8`, `NVFP4`, `BF16`) weight loaders and fused `w13`/`w2` MoE expert repacking.
 
+use xedeek_core::quant::mxfp8::{pack_mxfp8_g32_from_raw, Mxfp8G32Spec};
 use xedeek_core::quant::nvfp4::{
     interleave_nvfp4_gate_up, repack_row_major_nvfp4_g16, Nvfp4G16Spec,
 };
 use xedeek_core::TensorDType;
 
 use crate::load::{
-    assemble_expert_bank_nvfp4, load_linear_with_fallback, load_moe_experts_layer,
+    assemble_expert_bank_nvfp4, concat_u32_and, load_linear_with_fallback, load_moe_experts_layer,
     par_collect_experts, PackedExpertBank, PackedLinear,
 };
 use crate::prequant::MoeQuantMode;
@@ -143,7 +144,81 @@ fn load_nvfp4_experts(
     ))
 }
 
-/// Loads one fused MoE expert layer (`w13_weight` + `w2_weight` in native `NVFP4`,
+/// Returns `true` when fused MoE expert weights (`{base}.w13_weight` + `{base}.w2_weight`)
+/// carry native OCP `MXFP8_G32` (`F8_E4M3` + `U8` per-32 UE8M0 scale) tensors.
+#[must_use]
+pub fn loader_has_fused_mxfp8_experts(loader: &SafetensorsLoader, base: &str) -> bool {
+    let (w13_k, w2_k) = (format!("{base}.w13_weight"), format!("{base}.w2_weight"));
+    let is_mxfp8 = |wk: &str| {
+        let sk = format!("{wk}_scale");
+        let (Ok((_, _, wi)), Ok((_, _, si))) = (loader.tensor_info(wk), loader.tensor_info(&sk))
+        else {
+            return false;
+        };
+        wi.dtype == "F8_E4M3"
+            && si.dtype == "U8"
+            && wi.shape.len() == 3
+            && si.shape.len() == 3
+            && wi.shape[..2] == si.shape[..2]
+            && wi.shape[2] == si.shape[2] * Mxfp8G32Spec::GROUP_SIZE
+    };
+    is_mxfp8(&w13_k) && is_mxfp8(&w2_k)
+}
+
+fn load_mxfp8_experts(
+    loader: &SafetensorsLoader,
+    (w13_k, w2_k): (&str, &str),
+    (num_experts, moe_inter, hidden): (usize, usize, usize),
+) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+    let (w13_raw, w13_sc) = load_u8_pair(loader, w13_k, &format!("{w13_k}_scale"))?;
+    let gu_rows = 2 * moe_inter;
+    let (w13_e, s13_e) = (
+        gu_rows * hidden,
+        gu_rows * (hidden / Mxfp8G32Spec::GROUP_SIZE),
+    );
+    let gu_parts = par_collect_experts(num_experts, |e| {
+        Ok(pack_mxfp8_g32_from_raw(
+            chunk(&w13_raw, e, w13_e),
+            chunk(&w13_sc, e, s13_e),
+            gu_rows,
+            hidden,
+        )?)
+    })?;
+    drop((w13_raw, w13_sc));
+
+    let (w2_raw, w2_sc) = load_u8_pair(loader, w2_k, &format!("{w2_k}_scale"))?;
+    let (w2_e, s2_e) = (
+        hidden * moe_inter,
+        hidden * (moe_inter / Mxfp8G32Spec::GROUP_SIZE),
+    );
+    let dn_parts = par_collect_experts(num_experts, |e| {
+        Ok(pack_mxfp8_g32_from_raw(
+            chunk(&w2_raw, e, w2_e),
+            chunk(&w2_sc, e, s2_e),
+            hidden,
+            moe_inter,
+        )?)
+    })?;
+    let ((gu_qw, gu_sc), (dn_qw, dn_sc)) = (concat_u32_and(gu_parts), concat_u32_and(dn_parts));
+    Ok((
+        PackedExpertBank::Mxfp8 {
+            num_experts,
+            rows_per_expert: gu_rows,
+            cols: hidden,
+            qw: gu_qw,
+            sc: gu_sc,
+        },
+        PackedExpertBank::Mxfp8 {
+            num_experts,
+            rows_per_expert: hidden,
+            cols: moe_inter,
+            qw: dn_qw,
+            sc: dn_sc,
+        },
+    ))
+}
+
+/// Loads one fused MoE expert layer (`w13_weight` + `w2_weight` in native `NVFP4` or `MXFP8_G32`,
 /// or standard pre-quantized per-expert HF layout) into `(gate_up_bank, down_bank)`.
 pub fn load_fused_w13_experts_layer(
     loader: &SafetensorsLoader,
@@ -174,8 +249,11 @@ pub fn load_fused_w13_experts_layer(
     {
         return load_nvfp4_experts(loader, (&w13_k, &w2_k), dims);
     }
+    if loader_has_fused_mxfp8_experts(loader, &base) {
+        return load_mxfp8_experts(loader, (&w13_k, &w2_k), dims);
+    }
     Err(HfError::UnsupportedDtype(format!(
-        "fused MoE expert weights {w13_k} require native NVFP4 scales; online lossy W4 quantization is not supported"
+        "fused MoE expert weights {w13_k} require native NVFP4 or MXFP8_G32 scales; online lossy W4 quantization is not supported"
     )))
 }
 

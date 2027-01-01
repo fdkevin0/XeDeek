@@ -53,7 +53,10 @@ pub use config_parse::{
     HfPleScaleSpan, HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
 };
 pub use error::HfError;
-pub use fused_w13::{load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear};
+pub use fused_w13::{
+    load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear,
+    loader_has_fused_mxfp8_experts,
+};
 pub use gguf::{
     compute_gguf_fingerprint, has_gguf_extension, is_external_ple_filename, is_gguf_model_path,
     is_mmproj_filename, parse_split_gguf_name, resolve_gguf_shards, GgmlType, GgufArray,

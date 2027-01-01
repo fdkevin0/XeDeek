@@ -1665,7 +1665,8 @@ pub(crate) fn split_expert_bank(
             global_scales,
             ..
         } => (qw, Vec::new(), sc, global_scales),
-        xedeek_model_io::PackedExpertBank::LowBit { qw, sc, .. } => {
+        xedeek_model_io::PackedExpertBank::Mxfp8 { qw, sc, .. }
+        | xedeek_model_io::PackedExpertBank::LowBit { qw, sc, .. } => {
             (qw, Vec::new(), sc, Vec::new())
         }
     }

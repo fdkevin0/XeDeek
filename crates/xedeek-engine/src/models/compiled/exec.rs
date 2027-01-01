@@ -285,6 +285,7 @@ impl CompiledEngine {
         } else {
             None
         };
+        let mut ar_mxfp8 = self.attn_res.as_mut().and_then(|ar| ar.mxfp8_moe.take());
         let (addrs, ops) = (self.static_addrs(), self.program.ops_for_m(batch.m()));
         let res = {
             let mut dctx = dispatch_ctx!(
@@ -307,10 +308,14 @@ impl CompiledEngine {
                 &mut self.moe.total_layer_tokens,
                 probe_cap,
                 wide_tkv.as_deref_mut(),
+                ar_mxfp8.as_mut(),
             );
             ops.iter()
                 .try_for_each(|&op| dispatch_fused_op(op, &mut dctx, &mut backend))
         };
+        if let (Some(ar), Some(mxfp8)) = (self.attn_res.as_mut(), ar_mxfp8) {
+            ar.mxfp8_moe = Some(mxfp8);
+        }
         if let Some(tkv) = wide_tkv {
             self.kv_store = CompiledKvStore::Tiered(tkv);
         }

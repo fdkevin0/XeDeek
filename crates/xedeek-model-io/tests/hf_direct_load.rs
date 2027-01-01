@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use common::{det_mat, f32_to_bf16_bytes, write_st, StEntry};
 use tempfile::TempDir;
+use xedeek_core::quant::mxfp8::dequantize_unpack_mxfp8_g32;
 use xedeek_core::quant::nvfp4::quantize_pack_nvfp4_g16;
 use xedeek_core::quant::q8::dequantize_unpack_q8_g128;
 use xedeek_core::quant::w4a16::dequantize_unpack_w4a16_g128;
@@ -16,9 +17,10 @@ use xedeek_model_io::{
     dir_has_vision_weights, has_available_draft, inspect_hf_dir, inspect_hf_draft_dir,
     load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up, load_fused_qkv,
     load_fused_w13_experts_layer, load_linear, load_moe_experts_layer, load_norm_f32,
-    load_ple_meta, load_quantized_f32, load_tensor_f16_bytes, pack_ple_ram_table,
-    resolve_tokenizer_path, HfDraftFamily, HfPleDtype, HfPleMeta, HfPleShardSpan, MoeQuantMode,
-    PleRamQuant, SafetensorsLoader, EXPECTED_MTP_TENSORS,
+    load_ple_meta, load_quantized_f32, load_tensor_f16_bytes, loader_has_fused_mxfp8_experts,
+    pack_ple_ram_table, resolve_tokenizer_path, HfDraftFamily, HfPleDtype, HfPleMeta,
+    HfPleShardSpan, MoeQuantMode, PackedExpertBank, PleRamQuant, SafetensorsLoader,
+    EXPECTED_MTP_TENSORS,
 };
 
 fn write_hf_dir(cfg: Option<&str>, entries: &[StEntry]) -> TempDir {
@@ -716,11 +718,19 @@ fn embedded_mtp_requires_prequant_experts_and_ignores_raw_bf16() {
     assert!(dir_has_embedded_mtp(dir.path()));
 }
 
+fn mxfp8_expert_bank_slices(bank: &PackedExpertBank) -> (&[u32], &[u8]) {
+    match bank {
+        PackedExpertBank::Mxfp8 { qw, sc, .. } => (qw, sc),
+        other => panic!("expected PackedExpertBank::Mxfp8, got {:?}", other.dtype()),
+    }
+}
+
 #[test]
 fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
     // FP8 E4M3FN byte 0x38 == +1.0; UE8M0 byte 124 == 0.125, 123 == 0.0625.
     let l20 = "model.llm.layers.20.mlp.experts";
     let l21 = "model.llm.layers.21.mlp.experts";
+    let l22 = "model.llm.layers.22.mlp.experts";
     let dir = write_hf_dir(
         None,
         &[
@@ -739,6 +749,8 @@ fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
                 vec![123u8; 2 * 128 * 4],
             ),
             fp8_1(format!("{l21}.w13_weight"), &[2, 256, 128]),
+            bf16_fill(format!("{l22}.w13_weight"), &[2, 256, 128], 1.0),
+            bf16_fill(format!("{l22}.w2_weight"), &[2, 128, 128], 1.0),
         ],
     );
     let loader = SafetensorsLoader::open(dir.path()).unwrap();
@@ -746,8 +758,30 @@ fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
     assert_eq!(sh13, vec![2, 256, 128]);
     assert!((vals13[0] - 0.125).abs() < 1e-6);
 
-    // MXFP8 fused MoE experts must be rejected cleanly instead of lossy online W4 downgrade.
-    assert!(load_fused_w13_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).is_err());
+    assert!(loader_has_fused_mxfp8_experts(&loader, l20));
+    assert!(!loader_has_fused_mxfp8_experts(&loader, l21));
+    assert!(!loader_has_fused_mxfp8_experts(&loader, l22));
+
+    // Native lossless MXFP8_G32 fused MoE experts must load without W4 downgrade.
+    let (gu_bank, dn_bank) =
+        load_fused_w13_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128).unwrap();
+    assert_eq!(
+        (gu_bank.dtype(), dn_bank.dtype()),
+        (TensorDType::Mxfp8G32, TensorDType::Mxfp8G32)
+    );
+    assert_eq!((gu_bank.num_experts(), dn_bank.num_experts()), (2, 2));
+    let (gq, gs) = mxfp8_expert_bank_slices(&gu_bank);
+    let (dq, ds) = mxfp8_expert_bank_slices(&dn_bank);
+    let g0 =
+        dequantize_unpack_mxfp8_g32(&gq[..gq.len() / 2], &gs[..gs.len() / 2], 256, 128).unwrap();
+    let d0 =
+        dequantize_unpack_mxfp8_g32(&dq[..dq.len() / 2], &ds[..ds.len() / 2], 128, 128).unwrap();
+    assert!((g0[0] - 0.125).abs() < 1e-6 && (g0[256 * 128 - 1] - 0.125).abs() < 1e-6);
+    assert!((d0[0] - 0.0625).abs() < 1e-6 && (d0[128 * 128 - 1] - 0.0625).abs() < 1e-6);
+
+    // Missing scale and unquantized BF16 fused weights must still be rejected cleanly.
+    assert!(load_fused_w13_experts_layer(&loader, "model.llm.layers.", 21, 2, 128, 128).is_err());
+    assert!(load_fused_w13_experts_layer(&loader, "model.llm.layers.", 22, 2, 128, 128).is_err());
     assert!(load_quantized_f32(&loader, &format!("{l21}.w13_weight")).is_err());
 }
 

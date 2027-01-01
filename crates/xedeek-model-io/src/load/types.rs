@@ -332,6 +332,19 @@ pub enum PackedExpertBank {
         /// Per-expert FP32 global scales (`[E, 2]` for gate_up `[g, u]`, `[E]` for down).
         global_scales: Vec<f32>,
     },
+    /// Lossless `MXFP8_G32` expert weights (`[E, rows_per_expert, cols]`, `8.25 bpw`).
+    Mxfp8 {
+        /// Number of experts (`E`).
+        num_experts: usize,
+        /// Output rows per expert (`2*I` for fused `w13`, `H` for `down`).
+        rows_per_expert: usize,
+        /// Input width (`H` for `w13`, `I` for `down`).
+        cols: usize,
+        /// Packed tiled `u32` FP8 E4M3FN words (`E * Mxfp8G32Spec::qweight_u32_count`).
+        qw: Vec<u32>,
+        /// Packed tiled `u8` UE8M0 group-32 scales (`E * Mxfp8G32Spec::scale_u8_count`).
+        sc: Vec<u8>,
+    },
     /// Lossless native low-bit GGUF expert weights (`IQ4_XS`..`IQ2_S`, `[E, rows_per_expert, cols]`).
     LowBit {
         /// Native low-bit [`TensorDType`].
@@ -358,6 +371,7 @@ impl PackedExpertBank {
             Self::W4a16G32Asym { .. } => TensorDType::W4A16G32Asym,
             Self::W3a16 { .. } => TensorDType::W3A16G64,
             Self::Nvfp4 { .. } => TensorDType::Nvfp4G16,
+            Self::Mxfp8 { .. } => TensorDType::Mxfp8G32,
             Self::LowBit { dtype, .. } => *dtype,
         }
     }
@@ -370,6 +384,7 @@ impl PackedExpertBank {
             | Self::W4a16G32Asym { num_experts, .. }
             | Self::W3a16 { num_experts, .. }
             | Self::Nvfp4 { num_experts, .. }
+            | Self::Mxfp8 { num_experts, .. }
             | Self::LowBit { num_experts, .. } => *num_experts,
         }
     }
@@ -382,6 +397,7 @@ impl PackedExpertBank {
             | Self::W4a16G32Asym { qw, .. }
             | Self::W3a16 { qw, .. }
             | Self::Nvfp4 { qw, .. }
+            | Self::Mxfp8 { qw, .. }
             | Self::LowBit { qw, .. } => cast_slice(qw),
         }
     }
@@ -393,7 +409,7 @@ impl PackedExpertBank {
             Self::W4a16 { sc, .. } | Self::W4a16G32Asym { sc, .. } | Self::W3a16 { sc, .. } => {
                 cast_slice(sc)
             }
-            Self::Nvfp4 { sc, .. } | Self::LowBit { sc, .. } => sc,
+            Self::Nvfp4 { sc, .. } | Self::Mxfp8 { sc, .. } | Self::LowBit { sc, .. } => sc,
         }
     }
 

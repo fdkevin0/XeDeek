@@ -30,6 +30,7 @@ use crate::moe::{
 use crate::telemetry::op_profiler::{OP_TAG_ATTN_GQA, OP_TAG_NORM_RESIDUAL};
 use crate::EngineError;
 
+use super::attnres_mxfp8::AttnResMxfp8State;
 use super::{
     args, ws_slot, CompiledDispatchCtx, CompiledLmMode, CompiledMoeAct, FusedOp, MoeLayerWeights,
     NemoChonkBlockProbe, TieredKvDevice, WsSlot,
@@ -92,6 +93,7 @@ pub(crate) enum CompiledBackend<'a, S: ComputeSink + ?Sized = ImmediateList> {
         &'a mut u64,
         Option<WideProbeCapture<'a>>,
         Option<&'a mut TieredKvDevice>,
+        Option<&'a mut AttnResMxfp8State>,
     ),
     Sink(&'a mut S, Option<MockMoeHook<'a, S>>),
 }
@@ -122,7 +124,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         act: CompiledMoeAct,
     ) -> Result<(), EngineError> {
         match self {
-            Self::Live(rt, mx_opt, _, total_lt, _, _) => {
+            Self::Live(rt, mx_opt, _, total_lt, ..) => {
                 **total_lt += step.m as u64;
                 let mx = mx_opt
                     .as_deref_mut()
@@ -168,7 +170,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         step: &SplitRoutedStep<'_>,
     ) -> Result<(DevSlice, Option<RouteProbe>), EngineError> {
         match self {
-            Self::Live(rt, mx_opt, _, total_lt, _, _) => {
+            Self::Live(rt, mx_opt, _, total_lt, ..) => {
                 **total_lt += step.m as u64;
                 let mx = mx_opt
                     .as_deref_mut()
@@ -186,7 +188,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
     }
 
     pub(crate) fn set_last_moe_probe(&mut self, probe: Option<RouteProbe>) {
-        if let Self::Live(_, _, _, _, Some(cap), _) = self {
+        if let Self::Live(_, _, _, _, Some(cap), ..) = self {
             cap.last_moe_probe = probe;
         }
     }
@@ -196,7 +198,7 @@ impl<S: ComputeSink + ?Sized> CompiledBackend<'_, S> {
         ctx: &CompiledDispatchCtx<'_>,
         bid: usize,
     ) -> Result<(), EngineError> {
-        let Self::Live(rt, _, _, _, Some(cap), _) = self else {
+        let Self::Live(rt, _, _, _, Some(cap), ..) = self else {
             return Ok(());
         };
         let (m, dim) = (ctx.batch.m(), ctx.cfg.hidden_size as usize);
@@ -352,6 +354,23 @@ fn dispatch_final_norm<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
+fn dispatch_moe_sconv_backend<S: ComputeSink + ?Sized>(
+    ctx: &mut CompiledDispatchCtx<'_>,
+    backend: &mut CompiledBackend<'_, S>,
+    l: u16,
+    v: u16,
+) -> Result<(), EngineError> {
+    match backend {
+        CompiledBackend::Live(rt, _, _, _, _, _, Some(mxfp8)) if mxfp8.has_layer(l as usize) => {
+            attnres::dispatch_moe_sconv_block_mxfp8(ctx, rt.compute()?, mxfp8, l, v)
+        }
+        CompiledBackend::Live(rt, ..) => {
+            attnres::dispatch_moe_sconv_block(ctx, rt.compute()?, l, v)
+        }
+        CompiledBackend::Sink(sink, _) => attnres::dispatch_moe_sconv_block(ctx, *sink, l, v),
+    }
+}
+
 /// Dispatches a single static [`FusedOp`] instruction onto `backend`.
 pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
     op: FusedOp,
@@ -392,7 +411,7 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
         }
         FusedOp::DhcMoeBlock { layer, .. } => {
             return match backend {
-                CompiledBackend::Live(rt, mx_opt, _, total_lt, _, _) => {
+                CompiledBackend::Live(rt, mx_opt, _, total_lt, ..) => {
                     **total_lt += ctx.batch.m() as u64;
                     let mx = mx_opt
                         .as_deref_mut()
@@ -427,7 +446,7 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
         }
         FusedOp::DsaAttention(l, di, s, d) => {
             return match backend {
-                CompiledBackend::Live(rt, _, _, _, _, Some(tkv)) => {
+                CompiledBackend::Live(rt, _, _, _, _, Some(tkv), _) => {
                     dsa::dispatch_dsa_attention_live(ctx, rt, tkv, (l, di, s, d))
                 }
                 CompiledBackend::Live(rt, ..) => {
@@ -437,6 +456,9 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
                     dsa::dispatch_dsa_attention_sink(ctx, *sink, (l, di, s, d))
                 }
             };
+        }
+        FusedOp::MoeSconvBlock(l, v) => {
+            return dispatch_moe_sconv_backend(ctx, backend, l, v);
         }
         _ => {}
     }
@@ -468,7 +490,8 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         | FusedOp::LatentMoeFinish(..)
         | FusedOp::PleInject { .. }
         | FusedOp::DhcMoeBlock { .. }
-        | FusedOp::DsaAttention(..) => Ok(()),
+        | FusedOp::DsaAttention(..)
+        | FusedOp::MoeSconvBlock(..) => Ok(()),
         FusedOp::DhcInputMix {
             layer,
             is_mlp,
@@ -711,7 +734,6 @@ fn dispatch_non_moe<S: ComputeSink + ?Sized>(
         FusedOp::OProjSconvRes(l, v, ar) => {
             attnres::dispatch_oproj_sconv_res(ctx, sink, (l, v, ar))
         }
-        FusedOp::MoeSconvBlock(l, v) => attnres::dispatch_moe_sconv_block(ctx, sink, l, v),
         FusedOp::FusedAttnResFinalLmHead(bc) => attnres::dispatch_attnres_final_lm(ctx, sink, bc),
         FusedOp::WideResInit(s) => wide_res::dispatch_wide_res_init(ctx, sink, s),
         FusedOp::WideResReadNorm(l, r, d) => {

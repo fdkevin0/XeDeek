@@ -8,15 +8,19 @@ use xedeek_gpu::{DeviceArena, ImmediateList, KernelUnit, L0Context, PinnedHostBu
 use xedeek_model_io::quant_ext::quantize_pack_q8_g128_bf16;
 use xedeek_model_io::{
     f32_slice_to_f16_bits, load_fused_w13_experts_layer, load_quantized_f32, load_quantized_linear,
-    loader_has_nvfp4, pack_f32_linear, CheckpointSource, PackedLinear, SafetensorsLoader,
+    loader_has_fused_mxfp8_experts, loader_has_nvfp4, pack_f32_linear, CheckpointSource,
+    PackedLinear, SafetensorsLoader,
 };
 
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
-use crate::moe::{load_routed_experts_pass, ExpertSeedPolicy, RoutedExpertPassSpec};
+use crate::moe::{
+    load_routed_experts_pass, ExpertSeedPolicy, HotExpertSlices, RoutedExpertPassSpec,
+};
 use crate::EngineError;
 
+use super::attnres_mxfp8::AttnResMxfp8Layer;
 use super::{
     args, AttnResGlobals, AttnResLayerWeights, CompiledAttnWindow, CompiledLayerWeights,
     INKLING_UNPADDED_VOCAB,
@@ -31,6 +35,7 @@ pub(crate) const ATTNRES_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::SwaAttn,
     KernelUnit::LoopOps,
     KernelUnit::Nvfp4,
+    KernelUnit::DenseQuant,
 ];
 
 pub(crate) fn load_attnres_embed_host(
@@ -57,6 +62,7 @@ pub(crate) struct LoadedAttnRes {
     pub(crate) globals: AttnResGlobals,
     pub(crate) layers: Vec<CompiledLayerWeights>,
     pub(crate) ar_layers: Vec<AttnResLayerWeights>,
+    pub(crate) mxfp8_layers: Vec<Option<AttnResMxfp8Layer>>,
     pub(crate) max_qrgs: usize,
 }
 
@@ -142,7 +148,14 @@ impl ArLoad<'_> {
         l: usize,
         win: CompiledAttnWindow,
         max_qrgs: &mut usize,
-    ) -> Result<(CompiledLayerWeights, AttnResLayerWeights), EngineError> {
+    ) -> Result<
+        (
+            CompiledLayerWeights,
+            AttnResLayerWeights,
+            Option<AttnResMxfp8Layer>,
+        ),
+        EngineError,
+    > {
         let (lp, is_g, z) = (
             format!("{}.layers.{l}", self.llm),
             matches!(win, CompiledAttnWindow::Full),
@@ -210,15 +223,28 @@ impl ArLoad<'_> {
             let o_proj = self.linear(p, &lp, "attn.wo_ud", h, self.cfg.q_dim() as usize)?;
             let (mlp_n, rw, rb) = (p.f32("mlp_norm.weight", h)?, p.f16("mlp.gate.weight", ne * h)?, p.f32("mlp.gate.bias", ne)?);
             let eb = format!("{lp}.mlp.experts");
-            let nv = self.ld.has(&format!("{eb}.w13_weight_scale_2"))
-                || (self.ld.has(&format!("{eb}.w13_weight_amax")) && self.ld.has(&format!("{eb}.w13_weight_outer_scale_denominator")))
-                || loader_has_nvfp4(self.ld, &format!("{eb}.0.gate_proj"));
-            let eq = if nv { ExpertQuant::Nvfp4G16 } else { ExpertQuant::W4A16G128 };
-            let spec = RoutedExpertPassSpec::new(ne, h, ne, (eq, eq), ExpertByteLens::compute(eq, eq, h, inter));
-            let ex = load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || Ok(load_fused_w13_experts_layer(self.ld, self.lpfx, l, ne, inter, h)?))?.0;
+            let is_mxfp8 = loader_has_fused_mxfp8_experts(self.ld, &eb);
+            let (eq, ex, mxfp8_layer) = if is_mxfp8 {
+                let bank = if p.is_upload() {
+                    let (gu, dn) = load_fused_w13_experts_layer(self.ld, self.lpfx, l, ne, inter, h)?;
+                    Some(AttnResMxfp8Layer::from_banks(gu, dn, h, inter)?)
+                } else {
+                    None
+                };
+                (ExpertQuant::W4A16G128, HotExpertSlices::default(), bank)
+            } else {
+                let nv = self.ld.has(&format!("{eb}.w13_weight_scale_2"))
+                    || (self.ld.has(&format!("{eb}.w13_weight_amax")) && self.ld.has(&format!("{eb}.w13_weight_outer_scale_denominator")))
+                    || loader_has_nvfp4(self.ld, &format!("{eb}.0.gate_proj"));
+                let eq = if nv { ExpertQuant::Nvfp4G16 } else { ExpertQuant::W4A16G128 };
+                let spec = RoutedExpertPassSpec::new(ne, h, ne, (eq, eq), ExpertByteLens::compute(eq, eq, h, inter));
+                let ex = load_routed_experts_pass(p, &spec, ExpertSeedPolicy::Identity, None, || Ok(load_fused_w13_experts_layer(self.ld, self.lpfx, l, ne, inter, h)?))?.0;
+                (eq, ex, None)
+            };
             Ok((
                 CompiledLayerWeights::gqa_moe(qkv, o_proj, (rw, rb), &(eq, ex), win),
                 args!(AttnResLayerWeights; in_norms: in_norms, sconv: sconv, wk: wk, wv: wv, rel: rel, rel_dims: [rc as i32, d_rel], norms_q: [mlp_n, arq, mq], ctrl: ctrl),
+                mxfp8_layer,
             ))
         })
     }
@@ -271,20 +297,22 @@ pub(crate) fn load_attnres_weights(
                     p.custom_packed(lm_q, av, h, || load_lm_head(ld, &lm_k, &lm_pfx, lm_nv, av))?;
                 Ok(args!(AttnResGlobals; w: w, lm_head: lm_head))
             })?;
-            let (mut ls, mut ex) = (
+            let (mut ls, mut ex, mut mx) = (
+                Vec::with_capacity(windows.len()),
                 Vec::with_capacity(windows.len()),
                 Vec::with_capacity(windows.len()),
             );
             for (l, &win) in windows.iter().enumerate() {
-                let (lw, ar) = loader.layer(p, l, win, &mut max_qrgs)?;
+                let (lw, ar, mxfp8_l) = loader.layer(p, l, win, &mut max_qrgs)?;
                 ls.push(lw);
                 ex.push(ar);
+                mx.push(mxfp8_l);
             }
-            Ok((globals, ls, ex))
+            Ok((globals, ls, ex, mx))
         },
     )?;
     Ok(
-        args!(LoadedAttnRes; arena: tp.arena, globals: tp.value.0, layers: tp.value.1, ar_layers: tp.value.2, max_qrgs: max_qrgs),
+        args!(LoadedAttnRes; arena: tp.arena, globals: tp.value.0, layers: tp.value.1, ar_layers: tp.value.2, mxfp8_layers: tp.value.3, max_qrgs: max_qrgs),
     )
 }
 

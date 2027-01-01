@@ -634,6 +634,7 @@ impl CompiledEngine {
             weights::load_attnres_parts(
                 &lc,
                 list,
+                sb_bytes,
                 (bs, moe_top_p, moe_min_k),
                 (fp_str, arena_nvme_fp),
             )?
@@ -762,7 +763,12 @@ impl CompiledEngine {
                 .as_ref()
                 .map_or(0, DenseNvfp4SeqBuf::vram_bytes)
             + kv_b
-            + parts.lm_head.as_ref().map_or(0, LmHeadDevice::vram_bytes);
+            + parts.lm_head.as_ref().map_or(0, LmHeadDevice::vram_bytes)
+            + parts
+                .attn_res
+                .as_ref()
+                .and_then(|ar| ar.mxfp8_moe.as_ref())
+                .map_or(0, super::attnres_mxfp8::AttnResMxfp8State::vram_bytes);
         let moe_layer_indices = parts
             .layers
             .iter()

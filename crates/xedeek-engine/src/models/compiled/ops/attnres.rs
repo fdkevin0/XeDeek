@@ -2,11 +2,12 @@
 
 use xedeek_core::ModelConfig;
 use xedeek_gpu::{
-    ComputeSink, DeviceArena, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
-    InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams,
-    InklingOProjSconvResParams, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs,
-    KernelCatalog, LoopKernels, MoeDownSconvResParams, MoeM1GateUpParams, Nvfp4Kernels,
-    SwaAttnDecodeParams, SwaAttnVerifyParams, INKLING_CROSS_PASS_RANK,
+    ComputeSink, DeviceArena, ImmediateList, InklingAttnPrepStoreQ8Params,
+    InklingControllerV2Params, InklingDepthNormParams, InklingF16SoftcapArgmaxArgs,
+    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
+    InklingSconvResBatchedArgs, KernelCatalog, LoopKernels, MoeDownSconvResParams,
+    MoeM1GateUpParams, Nvfp4Kernels, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    INKLING_CROSS_PASS_RANK,
 };
 
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
@@ -21,6 +22,7 @@ use crate::telemetry::op_profiler::{
 };
 use crate::EngineError;
 
+use super::super::attnres_mxfp8::AttnResMxfp8State;
 use super::super::{
     args, pod, AttnResExecCtx, AttnResNormKind, CompiledDispatchCtx, CompiledLmMode,
     CompiledWsSlices, ExecBatch, INKLING_MAX_MOE_GROUPS, INKLING_UNPADDED_VOCAB, MISC_ARGMAX_I,
@@ -372,6 +374,53 @@ pub(crate) fn dispatch_oproj_sconv_res<S: ComputeSink + ?Sized>(
     )
 }
 
+fn dispatch_inkling_router<S: ComputeSink + ?Sized>(
+    ctx: &CompiledDispatchCtx<'_>,
+    sink: &mut S,
+    l: u16,
+) -> Result<(), EngineError> {
+    let (ar, cfg, m) = (ar_ctx(ctx)?, ctx.cfg, ctx.batch.m());
+    let (h, ne, tk) = (
+        cfg.hidden_size as usize,
+        cfg.moe.num_experts as usize,
+        cfg.moe.num_experts_per_tok as usize,
+    );
+    let moe_w = ctx.layers[l as usize].moe(l)?;
+    sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
+    let rp = pod!(InklingMoeRouterTopkParams;
+        x = ctx.ws.d_norm.addr(), router_weight = moe_w.router_w.addr(), router_bias = moe_w.router_bias.addr(),
+        logits_scratch = ctx.ws.d_router_logits.addr(), out_expert_ids = ctx.ws.d_router_ids.addr(),
+        out_expert_weights = ctx.ws.d_router_wts.addr(),
+        k_eff_accum = opt(ar.moe_top_p < 1.0 && ar.moe_min_k < tk, ctx.ws.d_misc.offset_bytes(MISC_KEFF).addr()),
+        num_experts = ne as i32, hidden = h as i32, top_k = tk as i32, min_k = ar.moe_min_k as i32,
+        top_p = ar.moe_top_p, route_scale = cfg.moe.route_scale);
+    LoopKernels::new(ctx.catalog).inkling_moe_router_topk(sink, &rp, m as i32)?;
+    Ok(sink.append_barrier()?)
+}
+
+pub(crate) fn dispatch_moe_sconv_block_mxfp8(
+    ctx: &mut CompiledDispatchCtx<'_>,
+    list: &mut ImmediateList,
+    mxfp8: &mut AttnResMxfp8State,
+    l: u16,
+    v: u16,
+) -> Result<(), EngineError> {
+    let (m, post, gate_cap, up_cap, sconv_w) = {
+        let ar = ar_ctx(ctx)?;
+        (
+            ctx.batch.m(),
+            h_slot(ctx, H_POST_ATTN),
+            ctx.cfg.moe.swiglu_gate_cap,
+            ctx.cfg.moe.swiglu_up_cap,
+            ar.layers[l as usize].sconv[5].addr(),
+        )
+    };
+    dispatch_inkling_router(ctx, list, l)?;
+    mxfp8.exec_layer(ctx, list, l as usize, m, (gate_cap, up_cap))?;
+    let io = (ctx.ws.d_mlp_out, Some(post), ctx.ws.d_residual);
+    sconv_batch(ctx, list, (v, 1, sconv_w), io)
+}
+
 pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
     ctx: &CompiledDispatchCtx<'_>,
     sink: &mut S,
@@ -391,16 +440,7 @@ pub(crate) fn dispatch_moe_sconv_block<S: ComputeSink + ?Sized>(
         cfg.moe.moe_intermediate_size as usize,
     );
     let (moe_w, alw) = (ctx.layers[l as usize].moe(l)?, &ar.layers[l as usize]);
-    sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
-    let rp = pod!(InklingMoeRouterTopkParams;
-        x = ctx.ws.d_norm.addr(), router_weight = moe_w.router_w.addr(), router_bias = moe_w.router_bias.addr(),
-        logits_scratch = ctx.ws.d_router_logits.addr(), out_expert_ids = ctx.ws.d_router_ids.addr(),
-        out_expert_weights = ctx.ws.d_router_wts.addr(),
-        k_eff_accum = opt(ar.moe_top_p < 1.0 && ar.moe_min_k < tk, ctx.ws.d_misc.offset_bytes(MISC_KEFF).addr()),
-        num_experts = ne as i32, hidden = h as i32, top_k = tk as i32, min_k = ar.moe_min_k as i32,
-        top_p = ar.moe_top_p, route_scale = cfg.moe.route_scale);
-    LoopKernels::new(ctx.catalog).inkling_moe_router_topk(sink, &rp, m as i32)?;
-    sink.append_barrier()?;
+    dispatch_inkling_router(ctx, sink, l)?;
     if let ExecBatch::Single {
         slot,
         m: 1,

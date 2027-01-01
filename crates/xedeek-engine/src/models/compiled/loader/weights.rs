@@ -26,6 +26,7 @@ use crate::prefix_cache::state_l1::{StateArenaFingerprint, StateArenaL1Cache};
 use crate::EngineError;
 
 use super::super::attnres::{load_attnres_embed_host, load_attnres_weights};
+use super::super::attnres_mxfp8::AttnResMxfp8State;
 use super::super::{
     args, compiled_ws_spec_full, AttnResRuntime, ChannelMixerWeights, CompiledAttnWindow,
     CompiledLayerWeights, CompiledWsSlices, DenseMlpWeights, GqaLayerWeights, MlaAttnWeights,
@@ -605,9 +606,49 @@ pub(super) fn load_mla_parts(
     ))
 }
 
+fn init_attnres_mxfp8(
+    lc: &LoadCtx<'_>,
+    layers: Vec<Option<super::super::attnres_mxfp8::AttnResMxfp8Layer>>,
+    weight_bytes: usize,
+    state_arena_bytes: usize,
+    max_qrgs: usize,
+) -> Result<(Option<AttnResMxfp8State>, u64), EngineError> {
+    if !layers.iter().any(Option::is_some) {
+        return Ok((None, 0));
+    }
+    let mut ws_p = ArenaPlanner::default_arena();
+    let _ = ws_p.reserve_layout::<CompiledWsSlices>(compiled_ws_spec_full(
+        lc.cfg, 0, lc.chunk_m, max_qrgs, true,
+    ))?;
+    let fixed = (weight_bytes + state_arena_bytes + ws_p.total_reserved_bytes()) as u64;
+    let vram_cap = crate::policy::device_vram_cap(
+        lc.ctx.device_info().total_vram_bytes,
+        lc.opts.vram_headroom_bytes,
+        lc.opts.vram_cap_bytes,
+        lc.opts.vram_extra_reserve_bytes,
+    );
+    let state = AttnResMxfp8State::new(
+        lc.ctx,
+        layers,
+        lc.cfg.hidden_size as usize,
+        lc.cfg.moe.moe_intermediate_size as usize,
+        lc.cfg.moe.num_experts_per_tok as usize,
+        lc.chunk_m,
+        vram_cap,
+        fixed,
+    )?;
+    tracing::info!(
+        mxfp8_cache_slots = state.cache_slot_cap(),
+        mxfp8_vram_mib = format_args!("{:.1}", state.vram_bytes() as f64 / 1_048_576.0),
+        "AttnRes native MXFP8_G32 MoE staging initialized"
+    );
+    Ok((Some(state), vram_cap))
+}
+
 pub(super) fn load_attnres_parts(
     lc: &LoadCtx<'_>,
     list: &mut ImmediateList,
+    state_arena_bytes: usize,
     (block_size, moe_top_p, moe_min_k): (usize, f32, usize),
     fps: (String, String),
 ) -> Result<BackendParts, EngineError> {
@@ -631,6 +672,15 @@ pub(super) fn load_attnres_parts(
         (llm, lc.layer_prefix, ek),
         &lc.sb.windows,
     )?;
+    let max_qrgs = loaded.max_qrgs.max(6560);
+    let (mxfp8_moe, vram_cap) = init_attnres_mxfp8(
+        lc,
+        loaded.mxfp8_layers,
+        loaded.arena.total_allocated_bytes(),
+        state_arena_bytes,
+        max_qrgs,
+    )?;
+    let has_mxfp8 = mxfp8_moe.is_some();
     let dims = (
         lc.max_ctx,
         lc.sb.ring_planes.len(),
@@ -650,34 +700,38 @@ pub(super) fn load_attnres_parts(
         PinnedHostBuffer::alloc_aligned(lc.ctx, (lc.cfg.active_lm_head_vocab as usize) * 4)?;
     let ar = args!(AttnResRuntime; schedule: lc.plan.schedule, block_size: block_size, globals: loaded.globals, layers: loaded.ar_layers,
         ring_planes: lc.sb.ring_planes.clone(), visit_kv_slots: lc.sb.visit_kv_slots.clone(), h_embed_tokens: h_embed_tokens, h_logits_f32: h_logits_f32,
-        h_l1_stage: None, moe_top_p: moe_top_p, moe_min_k: moe_min_k, moe_k_eff_calls: 0, l1_slots: l1_slots);
+        h_l1_stage: None, moe_top_p: moe_top_p, moe_min_k: moe_min_k, moe_k_eff_calls: 0, l1_slots: l1_slots, mxfp8_moe: mxfp8_moe);
     let (nl, ne) = (
         lc.cfg.num_hidden_layers as usize,
         lc.cfg.moe.num_experts as usize,
     );
-    let mq = if loaded.layers.iter().any(|l| {
+    let has_nvfp4 = loaded.layers.iter().any(|l| {
         matches!(l.channel_mixer, ChannelMixerWeights::Moe(ref m) if m.quants.0 == ExpertQuant::Nvfp4G16)
-    }) {
+    });
+    let mq = if has_nvfp4 {
         ExpertQuant::Nvfp4G16
     } else {
         ExpertQuant::W4A16G128
     };
     let act = args!(MoeActivation::SwiGlu; gate_cap: lc.cfg.moe.swiglu_gate_cap, up_cap: lc.cfg.moe.swiglu_up_cap);
     let mx = init_moe_exec(lc, list, (nl, ne, (mq, mq), act, 0, false), Vec::new())?;
-    let effective_wp = match mq {
-        ExpertQuant::Nvfp4G16 => "native (NVFP4_G16)".into(),
-        _ => "native (W4A16_G128)".into(),
-    };
+    let effective_wp = match (has_nvfp4, has_mxfp8) {
+        (true, true) => "native (NVFP4_G16+MXFP8)",
+        (false, true) => "native (MXFP8_G32)",
+        (true, false) => "native (NVFP4_G16)",
+        (false, false) => "native (W4A16_G128)",
+    }
+    .into();
     Ok(arena_parts(
         lc,
         (loaded.arena, Vec::new(), loaded.layers, None, Vec::new()),
         (
             Vec::new(),
             Vec::new(),
-            loaded.max_qrgs.max(6560),
+            max_qrgs,
             Some(ar),
             Some(mx),
-            0,
+            vram_cap,
         ),
         (fps.0, fps.1, effective_wp),
     ))
