@@ -947,41 +947,52 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_body(
   }
 }
 
-#define XEDEEK_DHC4_LAUNCH_UP(FN_NAME, SPEC, IS_Q8)                                               \
-  template <int M_TILE, int SPLIT_K>                                                              \
-  sycl::event FN_NAME(sycl::queue& q, const sycl::half* mid_pad, const sycl::half* hc_normed,     \
-                      const uint32_t* up_w, const sycl::half* up_s, sycl::half* out_mixed,        \
-                      int hidden, int up_k_pad, int m) {                                          \
-    constexpr int kWgHTiles = (SPLIT_K == 1 || (M_TILE == 1 && SPLIT_K == 2)) ? 2 : 1;            \
-    constexpr int kLocal = kWgHTiles * 4 * SPLIT_K;                                               \
-    const int num_h_tiles = hidden / SPEC::kTileN;                                                \
-    const int num_wgs = num_h_tiles / kWgHTiles;                                                  \
-    const int num_k_groups = up_k_pad / SPEC::kGroupSize;                                         \
-    return q.parallel_for(                                                                        \
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                  \
-                          sycl::range<1>(kLocal)),                                                \
-        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                            \
-          if constexpr (M_TILE == 1) {                                                            \
-            dhc4_fused_up_gated_mix_body<1, SPLIT_K, IS_Q8>(item, num_h_tiles, num_k_groups,      \
-                                                            hidden, mid_pad, up_w, 0, up_s,       \
-                                                            hc_normed, out_mixed, 1);             \
-          } else if constexpr (M_TILE == 4) {                                                     \
-            esimd::slm_init<static_cast<uint32_t>(4 * kLocal * 16) * sizeof(float)>();            \
-            if (m <= 2) {                                                                         \
-              dhc4_fused_up_gated_mix_body<2, SPLIT_K, IS_Q8, 4>(item, num_h_tiles, num_k_groups, \
-                                                                 hidden, mid_pad, up_w, up_k_pad, \
-                                                                 up_s, hc_normed, out_mixed, m);  \
-            } else {                                                                              \
-              dhc4_fused_up_gated_mix_body<4, SPLIT_K, IS_Q8, 8>(item, num_h_tiles, num_k_groups, \
-                                                                 hidden, mid_pad, up_w, up_k_pad, \
-                                                                 up_s, hc_normed, out_mixed, m);  \
-            }                                                                                     \
-          } else {                                                                                \
-            dhc4_fused_up_gated_mix_body<M_TILE, SPLIT_K, IS_Q8>(item, num_h_tiles, num_k_groups, \
-                                                                 hidden, mid_pad, up_w, up_k_pad, \
-                                                                 up_s, hc_normed, out_mixed, m);  \
-          }                                                                                       \
-        });                                                                                       \
+template <int SPLIT_K, bool IS_Q8>
+SYCL_ESIMD_FUNCTION inline void dhc4_fused_up_gated_mix_m4(
+    sycl::nd_item<1> item, int num_h_tiles, int num_k_groups, int hidden, const sycl::half* mid_pad,
+    const uint32_t* up_w, int up_k_pad, const sycl::half* up_s, const sycl::half* hc_normed,
+    sycl::half* out_mixed, int m) {
+  constexpr int kWgHTiles = (SPLIT_K == 1) ? 2 : 1;
+  constexpr int kLocal = kWgHTiles * 4 * SPLIT_K;
+  esimd::slm_init<static_cast<uint32_t>(4 * kLocal * 16) * sizeof(float)>();
+  if (m <= 2) {
+    dhc4_fused_up_gated_mix_body<2, SPLIT_K, IS_Q8, 4>(item, num_h_tiles, num_k_groups, hidden,
+                                                       mid_pad, up_w, up_k_pad, up_s, hc_normed,
+                                                       out_mixed, m);
+  } else {
+    dhc4_fused_up_gated_mix_body<4, SPLIT_K, IS_Q8, 8>(item, num_h_tiles, num_k_groups, hidden,
+                                                       mid_pad, up_w, up_k_pad, up_s, hc_normed,
+                                                       out_mixed, m);
+  }
+}
+
+#define XEDEEK_DHC4_LAUNCH_UP(FN_NAME, SPEC, IS_Q8)                                                \
+  template <int M_TILE, int SPLIT_K>                                                               \
+  sycl::event FN_NAME(sycl::queue& q, const sycl::half* mid_pad, const sycl::half* hc_normed,      \
+                      const uint32_t* up_w, const sycl::half* up_s, sycl::half* out_mixed,         \
+                      int hidden, int up_k_pad, int m) {                                           \
+    constexpr int kWgHTiles = (SPLIT_K == 1 || (M_TILE == 1 && SPLIT_K == 2)) ? 2 : 1;             \
+    constexpr int kLocal = kWgHTiles * 4 * SPLIT_K;                                                \
+    const int num_h_tiles = hidden / SPEC::kTileN;                                                 \
+    const int num_wgs = num_h_tiles / kWgHTiles;                                                   \
+    const int num_k_groups = up_k_pad / SPEC::kGroupSize;                                          \
+    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal), \
+                                            sycl::range<1>(kLocal)),                               \
+                          [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                           \
+                            if constexpr (M_TILE == 1) {                                           \
+                              dhc4_fused_up_gated_mix_body<1, SPLIT_K, IS_Q8>(                     \
+                                  item, num_h_tiles, num_k_groups, hidden, mid_pad, up_w, 0, up_s, \
+                                  hc_normed, out_mixed, 1);                                        \
+                            } else if constexpr (M_TILE == 4) {                                    \
+                              dhc4_fused_up_gated_mix_m4<SPLIT_K, IS_Q8>(                          \
+                                  item, num_h_tiles, num_k_groups, hidden, mid_pad, up_w,          \
+                                  up_k_pad, up_s, hc_normed, out_mixed, m);                        \
+                            } else {                                                               \
+                              dhc4_fused_up_gated_mix_body<M_TILE, SPLIT_K, IS_Q8>(                \
+                                  item, num_h_tiles, num_k_groups, hidden, mid_pad, up_w,          \
+                                  up_k_pad, up_s, hc_normed, out_mixed, m);                        \
+                            }                                                                      \
+                          });                                                                      \
   }
 
 XEDEEK_DHC4_LAUNCH_UP(launch_dhc4_fused_up_gated_mix_impl, W4A16G128Spec, false)

@@ -165,7 +165,9 @@ XEDEEK_ESIMD_INLINE void moe_grouped_verify_skeleton(
   static_assert(SPLIT_K > 1 && (16 % SPLIT_K) == 0);
   if constexpr (kIsGateUp) static_assert(SPLIT_K >= 4);
   constexpr int kWgTiles = 16 / SPLIT_K;
-  constexpr uint32_t kThreadBytes = 256u;
+  // Cap per-pass row batching at BN=2 so complex dequant policies (IQ3_S/IQ2) stay
+  // strictly spill-free (0 B scratch) within 128 GRFs on ACM-G10 while halving SLM.
+  constexpr uint32_t kThreadBytes = 128u;
   esimd::slm_init<kLutBytes + 16u * kThreadBytes>();
 
   const int wg_id = static_cast<int>(item.get_group(0));
@@ -225,20 +227,12 @@ XEDEEK_ESIMD_INLINE void moe_grouped_verify_skeleton(
     return;
   }
 
-  for (int tok_base = 0; tok_base < cnt; tok_base += 4) {
-    const int valid_m = ((cnt - tok_base) < 4) ? (cnt - tok_base) : 4;
+  for (int tok_base = 0; tok_base < cnt; tok_base += 2) {
+    const int valid_m = ((cnt - tok_base) < 2) ? (cnt - tok_base) : 2;
     const sycl::half* r0 = x_in + static_cast<size_t>(g_in[tok_base]) * static_cast<size_t>(k_dim);
     const sycl::half* r1 =
         (valid_m > 1)
             ? (x_in + static_cast<size_t>(g_in[tok_base + 1]) * static_cast<size_t>(k_dim))
-            : r0;
-    const sycl::half* r2 =
-        (valid_m > 2)
-            ? (x_in + static_cast<size_t>(g_in[tok_base + 2]) * static_cast<size_t>(k_dim))
-            : r0;
-    const sycl::half* r3 =
-        (valid_m > 3)
-            ? (x_in + static_cast<size_t>(g_in[tok_base + 3]) * static_cast<size_t>(k_dim))
             : r0;
 
     auto run_branch = [&](int branch) XEDEEK_ESIMD_LAMBDA {
@@ -250,7 +244,7 @@ XEDEEK_ESIMD_INLINE void moe_grouped_verify_skeleton(
                        acc);
         }
         if (valid_nt) esimd::slm_block_store<float, 16>(my_slm, acc[0]);
-      } else if (valid_m <= 2) {
+      } else {
         esimd::simd<float, 16> acc[2] = {0.0f, 0.0f};
         const sycl::half* xp[2] = {r0, r1};
         if (valid_nt && kg_begin < kg_end) {
@@ -260,21 +254,6 @@ XEDEEK_ESIMD_INLINE void moe_grouped_verify_skeleton(
         if (valid_nt) {
           esimd::slm_block_store<float, 16>(my_slm, acc[0]);
           esimd::slm_block_store<float, 16>(my_slm + 64u, acc[1]);
-        }
-      } else {
-        esimd::simd<float, 16> acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const sycl::half* xp[4] = {r0, r1, r2, r3};
-        if (valid_nt && kg_begin < kg_end) {
-          accum_branch(std::integral_constant<int, 4>{}, slot, nt, branch, xp, kg_begin, kg_end,
-                       acc);
-        }
-        if (valid_nt) {
-#pragma unroll
-          for (int r = 0; r < 4; ++r) {
-            if (r < valid_m) {
-              esimd::slm_block_store<float, 16>(my_slm + static_cast<uint32_t>(r) * 64u, acc[r]);
-            }
-          }
         }
       }
     };
@@ -306,7 +285,7 @@ XEDEEK_ESIMD_INLINE void moe_grouped_verify_skeleton(
         }
       }
     }
-    if (tok_base + 4 < cnt) esimd::barrier();
+    if (tok_base + 2 < cnt) esimd::barrier();
   }
 }
 
