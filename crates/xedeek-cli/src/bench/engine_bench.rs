@@ -40,10 +40,28 @@ pub struct BenchConfig {
     pub eos_id: i32,
     pub verify_golden: bool,
     pub profile_ops: bool,
+    pub profile_verify_ms: Vec<usize>,
     pub d2d_bandwidth: Option<D2dBandwidthReport>,
     pub model_name: String,
     pub provenance: BenchProvenance,
     pub track_process_memory: bool,
+}
+
+/// Parses comma-separated speculative verify batch sizes (`2..=8`) from `XEDEEK_PROFILE_VERIFY_M`.
+#[must_use]
+pub fn parse_profile_verify_ms(raw: Option<&str>) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(s) = raw else {
+        return out;
+    };
+    for part in s.split(',') {
+        if let Ok(m) = part.trim().parse::<usize>() {
+            if (2..=xedeek_engine::MAX_VERIFY_M).contains(&m) && !out.contains(&m) {
+                out.push(m);
+            }
+        }
+    }
+    out
 }
 
 impl BenchConfig {
@@ -51,6 +69,8 @@ impl BenchConfig {
     pub fn from_args(args: &BenchArgs, max_ctx: usize, eos_id: i32) -> Self {
         let effective_ctx = if max_ctx > 0 { max_ctx } else { 32_768 };
         let model_name = args.model.clone().unwrap_or_default();
+        let profile_verify_ms =
+            parse_profile_verify_ms(std::env::var("XEDEEK_PROFILE_VERIFY_M").ok().as_deref());
         Self {
             prefill_lengths: args.effective_prefill(),
             decode_steps: args.effective_gen(),
@@ -63,6 +83,7 @@ impl BenchConfig {
             eos_id,
             verify_golden: args.verify_golden,
             profile_ops: args.profile_ops,
+            profile_verify_ms,
             d2d_bandwidth: None,
             provenance: BenchProvenance {
                 xedeek_version: crate::XEDEEK_VERSION.to_owned(),
@@ -236,6 +257,8 @@ pub struct BenchReport {
     pub d2d_bandwidth: Option<D2dBandwidthReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_profile: Option<OpProfileReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_op_profiles: Vec<OpProfileReport>,
 }
 
 impl BenchReport {
@@ -585,16 +608,30 @@ async fn run_bench_inner(
         None
     };
 
-    let op_profile = if cfg.profile_ops {
+    let (op_profile, verify_op_profiles) = if cfg.profile_ops {
         let ids = salted_prompt_ids(cfg.decode_prompt_len, cfg.seed, 0, 0, CacheMode::Warm);
         let d2d_bw = cfg.d2d_bandwidth.map_or(0.0, |b| b.total_rw_gb_s);
+        let verify_ms = cfg.profile_verify_ms.clone();
         let eng = Arc::clone(&engine);
-        tokio::task::spawn_blocking(move || eng.profile_decode_ops(&ids, 2, 16, d2d_bw))
-            .await
-            .context("profile_decode_ops task panicked")?
-            .context("profile_decode_ops failed")?
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let m1 = eng
+                .profile_decode_ops(&ids, 1, 2, 16, d2d_bw)
+                .context("profile_decode_ops(M=1) failed")?;
+            let mut verify = Vec::with_capacity(verify_ms.len());
+            for m in verify_ms {
+                if let Some(rep) = eng
+                    .profile_decode_ops(&ids, m, 2, 16, d2d_bw)
+                    .with_context(|| format!("profile_decode_ops(M={m}) failed"))?
+                {
+                    verify.push(rep);
+                }
+            }
+            Ok((m1, verify))
+        })
+        .await
+        .context("profile_decode_ops task panicked")??
     } else {
-        None
+        (None, Vec::new())
     };
 
     let peak_memory = match memory_monitor {
@@ -618,6 +655,7 @@ async fn run_bench_inner(
         golden_tokens,
         d2d_bandwidth: cfg.d2d_bandwidth,
         op_profile,
+        verify_op_profiles,
     })
 }
 
@@ -645,17 +683,19 @@ mod tests {
         fn profile_decode_ops(
             &self,
             prompt_ids: &[i32],
+            batch_m: usize,
             warmup_steps: usize,
             measure_steps: usize,
             measured_d2d_bw_gb_s: f64,
         ) -> std::result::Result<Option<OpProfileReport>, InferenceError> {
             Ok(Some(OpProfileReport {
+                batch_m,
                 warmup_steps,
                 measured_steps: measure_steps,
                 prompt_tokens: prompt_ids.len(),
-                mean_step_wall_ms: 2.5,
-                mean_gpu_span_ms: 2.2,
-                mean_kernel_sum_ms: 2.0,
+                mean_step_wall_ms: 2.5 * batch_m as f64,
+                mean_gpu_span_ms: 2.2 * batch_m as f64,
+                mean_kernel_sum_ms: 2.0 * batch_m as f64,
                 gpu_inter_kernel_bubbles_ms: 0.2,
                 gpu_inter_kernel_bubbles_pct: 8.0,
                 host_and_sync_overhead_ms: 0.3,
@@ -904,6 +944,8 @@ mod tests {
         cfg.warmup = 0;
         cfg.repetitions = 1;
         cfg.profile_ops = true;
+        cfg.profile_verify_ms = parse_profile_verify_ms(Some("1, 2, 4, 2, 9, bad"));
+        assert_eq!(cfg.profile_verify_ms, vec![2, 4]);
         let report = run_bench(
             Arc::new(RecordingPromptEngine(Mutex::new(Vec::new()))),
             &cfg,
@@ -914,9 +956,23 @@ mod tests {
         .expect("bench with profile_ops");
         let prof = report.op_profile.expect("op_profile populated");
         assert_eq!(
-            (prof.warmup_steps, prof.measured_steps, prof.prompt_tokens),
-            (2, 16, 32)
+            (
+                prof.batch_m,
+                prof.warmup_steps,
+                prof.measured_steps,
+                prof.prompt_tokens
+            ),
+            (1, 2, 16, 32)
         );
         assert!((prof.effective_step_gb_s - 200.0).abs() < 1e-6);
+        assert_eq!(report.verify_op_profiles.len(), 2);
+        assert_eq!(
+            (
+                report.verify_op_profiles[0].batch_m,
+                report.verify_op_profiles[1].batch_m
+            ),
+            (2, 4)
+        );
+        assert!((report.verify_op_profiles[1].mean_step_wall_ms - 10.0).abs() < 1e-6);
     }
 }

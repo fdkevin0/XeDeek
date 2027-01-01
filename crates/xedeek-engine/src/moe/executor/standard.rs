@@ -89,6 +89,7 @@ impl MoeExecutor {
         self.enqueue_std_d2h(gpu, s, true)?;
         if lcap > 0 {
             let (sr, list) = (self.slot_row_addr(s.moe_idx)?, gpu.runtime.compute()?);
+            list.set_profile_tag(crate::telemetry::op_profiler::OP_TAG_MOE_ROUTER_PACK);
             MoeKernels::new(gpu.catalog).moe_build_hot_pack_dev(
                 list,
                 sc.d_router_ids.addr(),
@@ -176,6 +177,7 @@ impl MoeExecutor {
         if lcap > 0 {
             let dm = dev_addr(self.d_dev_hot_batch_meta.as_ref(), "batch_meta")?;
             let (sr, list) = (self.slot_row_addr(s.moe_idx)?, gpu.runtime.compute()?);
+            list.set_profile_tag(crate::telemetry::op_profiler::OP_TAG_MOE_ROUTER_PACK);
             let r = (
                 s.sc.d_router_ids.addr(),
                 s.sc.d_router_wts.addr(),

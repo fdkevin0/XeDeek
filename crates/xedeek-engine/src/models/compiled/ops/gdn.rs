@@ -12,7 +12,7 @@ use crate::gdn::{
     dispatch_gdn_core, gdn_layer_state_bytes, GdnDispatchEnv, GdnRecurrentMode, GdnStepArgs,
 };
 use crate::telemetry::op_profiler::{
-    OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT,
+    OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT, OP_TAG_GDN_SNAPSHOT,
 };
 use crate::EngineError;
 
@@ -248,6 +248,7 @@ pub(crate) fn dispatch_snapshot_gdn_slot0<S: ComputeSink + ?Sized>(
     (conv_src, rec_src): (u64, u64),
     (conv_snap, rec_snap): (u64, u64),
 ) -> Result<(), EngineError> {
+    sink.set_profile_tag(OP_TAG_GDN_SNAPSHOT);
     let nl = num_gdn_layers as i32;
     Ok(GdnKernels::new(catalog).gdn_state_copy(
         sink,

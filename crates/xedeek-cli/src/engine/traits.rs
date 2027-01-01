@@ -29,12 +29,14 @@ pub trait ManagedEngine: InferenceEngine {
         Ok(())
     }
 
-    /// Run a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode steps.
+    /// Run a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode
+    /// (`batch_m == 1`) or `M=2..=8` speculative verify (`batch_m > 1`) steps.
     ///
     /// Returns `Ok(None)` for engine families that do not implement per-op GPU profiling.
     fn profile_decode_ops(
         &self,
         _prompt_ids: &[i32],
+        _batch_m: usize,
         _warmup_steps: usize,
         _measure_steps: usize,
         _measured_d2d_bw_gb_s: f64,

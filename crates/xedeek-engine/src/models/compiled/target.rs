@@ -572,13 +572,18 @@ impl CausalTarget for CompiledEngine {
     fn profile_decode_ops(
         &mut self,
         prompt_ids: &[i32],
+        batch_m: usize,
         warmup_steps: usize,
         measure_steps: usize,
         measured_d2d_bw_gb_s: f64,
     ) -> Result<Option<crate::telemetry::op_profiler::OpProfileReport>, EngineError> {
+        if batch_m > 1 && (self.is_dhc() || self.is_wide_res()) {
+            return Ok(None);
+        }
         crate::causal_target::profile_causal_target_ops(
             self,
             prompt_ids,
+            batch_m,
             warmup_steps,
             measure_steps,
             measured_d2d_bw_gb_s,

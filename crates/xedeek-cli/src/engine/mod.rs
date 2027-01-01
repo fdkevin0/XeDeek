@@ -46,6 +46,7 @@ impl<T: CausalTarget + 'static> ManagedEngine for ManagedCausalEngine<T> {
     fn profile_decode_ops(
         &self,
         prompt_ids: &[i32],
+        batch_m: usize,
         warmup_steps: usize,
         measure_steps: usize,
         measured_d2d_bw_gb_s: f64,
@@ -53,6 +54,7 @@ impl<T: CausalTarget + 'static> ManagedEngine for ManagedCausalEngine<T> {
         Self::profile_decode_ops(
             self,
             prompt_ids,
+            batch_m,
             warmup_steps,
             measure_steps,
             measured_d2d_bw_gb_s,

@@ -961,7 +961,11 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
     if let Some(ref prof) = report.op_profile {
         eprint!(
             "{}",
-            format_op_profile_summary(report.d2d_bandwidth.as_ref(), prof)
+            format_op_profile_summary(
+                report.d2d_bandwidth.as_ref(),
+                prof,
+                &report.verify_op_profiles,
+            )
         );
     }
     emit_bench_report(

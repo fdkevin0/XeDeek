@@ -75,6 +75,7 @@ enum ActorCmd<T: CausalTarget> {
     },
     ProfileDecodeOps {
         prompt_ids: Vec<i32>,
+        batch_m: usize,
         warmup_steps: usize,
         measure_steps: usize,
         measured_d2d_bw_gb_s: f64,
@@ -165,6 +166,7 @@ fn handle_actor_control<T: CausalTarget>(
         }
         ActorCmd::ProfileDecodeOps {
             prompt_ids,
+            batch_m,
             warmup_steps,
             measure_steps,
             measured_d2d_bw_gb_s,
@@ -175,6 +177,7 @@ fn handle_actor_control<T: CausalTarget>(
                 .target
                 .profile_decode_ops(
                     &prompt_ids,
+                    batch_m,
                     warmup_steps,
                     measure_steps,
                     measured_d2d_bw_gb_s,
@@ -1003,10 +1006,12 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
         })
     }
 
-    /// Runs a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode steps.
+    /// Runs a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode
+    /// (`batch_m == 1`) or `M=2..=8` speculative verify (`batch_m > 1`) steps.
     pub fn profile_decode_ops(
         &self,
         prompt_ids: &[i32],
+        batch_m: usize,
         warmup_steps: usize,
         measure_steps: usize,
         measured_d2d_bw_gb_s: f64,
@@ -1016,9 +1021,15 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
                 "prompt_ids cannot be empty".into(),
             ));
         }
+        if !(1..=MAX_VERIFY_M).contains(&batch_m) {
+            return Err(EngineError::InvalidInput(format!(
+                "batch_m must be in 1..={MAX_VERIFY_M}, got {batch_m}"
+            )));
+        }
         let (guard, ids) = (InFlightGuard::acquire(&self.in_flight), prompt_ids.to_vec());
         self.rpc(|reply| ActorCmd::ProfileDecodeOps {
             prompt_ids: ids,
+            batch_m,
             warmup_steps,
             measure_steps,
             measured_d2d_bw_gb_s,

@@ -49,8 +49,14 @@ pub const OP_TAG_DSA_ATTN: u8 = 19;
 pub const OP_TAG_LOOP_ATTN_RES: u8 = 20;
 /// Short-convolution (`SConv`) ring update kernels.
 pub const OP_TAG_SCONV: u8 = 21;
+/// Speculative GDN state snapshot copy (`gdn_state_copy`).
+pub const OP_TAG_GDN_SNAPSHOT: u8 = 22;
 
 const TIMESTAMP_POOL_CAPACITY: u32 = 2048;
+
+const fn default_batch_m() -> usize {
+    1
+}
 
 macro_rules! define_op_classes {
     ($($(#[$doc:meta])* $var:ident = $idx:expr => ($name:literal $(, $tag:ident)?)),+ $(,)?) => {
@@ -72,8 +78,8 @@ macro_rules! define_op_classes {
             }
         }
 
-        const OP_TAG_TO_CLASS: [OpClass; 22] = {
-            let mut t = [OpClass::Other; 22];
+        const OP_TAG_TO_CLASS: [OpClass; 23] = {
+            let mut t = [OpClass::Other; 23];
             $($(t[$tag as usize] = OpClass::$var;)?)+
             t
         };
@@ -125,8 +131,10 @@ define_op_classes! {
     LoopAttnRes = 20 => ("loop_attn_res", OP_TAG_LOOP_ATTN_RES),
     /// Short-convolution (SConv) ring kernels.
     Sconv = 21 => ("sconv", OP_TAG_SCONV),
+    /// Speculative GDN state snapshot copy.
+    GdnSnapshot = 22 => ("gdn_snapshot", OP_TAG_GDN_SNAPSHOT),
     /// Any other unclassified kernel launch.
-    Other = 22 => ("other"),
+    Other = 23 => ("other"),
 }
 
 /// Classifies a `(profile_tag, kernel_name)` pair into its [`OpClass`] bucket.
@@ -161,9 +169,12 @@ pub struct OpProfileEntry {
     pub pct_of_measured_bw: f64,
 }
 
-/// Complete per-op GPU hardware timestamp waterfall report across warm `M=1` decode steps.
+/// Complete per-op GPU hardware timestamp waterfall report across warm decode or verify steps.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpProfileReport {
+    /// Batch size profiled per step (`1` for `decode_one`, `2..=8` for `verify_batch_topk64`).
+    #[serde(default = "default_batch_m")]
+    pub batch_m: usize,
     /// Number of unmeasured warmup decode steps executed before profiling.
     pub warmup_steps: usize,
     /// Number of warm decode steps averaged.
@@ -216,8 +227,7 @@ fn gb_per_s(bytes: u64, ms: f64) -> f64 {
 pub fn aggregate_op_profile(
     steps: &[(f64, StepGpuTimestamps)],
     bytes_per_op: &[u64; NUM_OP_CLASSES],
-    warmup_steps: usize,
-    prompt_tokens: usize,
+    [batch_m, warmup_steps, prompt_tokens]: [usize; 3],
     measured_d2d_bw_gb_s: f64,
 ) -> OpProfileReport {
     let n = steps.len().max(1) as f64;
@@ -277,6 +287,7 @@ pub fn aggregate_op_profile(
     }
 
     OpProfileReport {
+        batch_m: batch_m.max(1),
         warmup_steps,
         measured_steps: steps.len(),
         prompt_tokens,
@@ -320,7 +331,7 @@ pub(crate) fn record_sample(
 pub(crate) fn run_op_profile_loop<T, S>(
     target: &mut T,
     state: &mut S,
-    [warmup, measure, prompt_tokens]: [usize; 3],
+    [batch_m, warmup, measure, prompt_tokens]: [usize; 4],
     bw: f64,
     mut runtime_of: impl FnMut(&mut T) -> &mut L0Runtime,
     compute_bytes: impl FnOnce(&T, &S) -> [u64; NUM_OP_CLASSES],
@@ -349,8 +360,7 @@ pub(crate) fn run_op_profile_loop<T, S>(
     Ok(aggregate_op_profile(
         &samples,
         &bytes,
-        warmup,
-        prompt_tokens,
+        [batch_m, warmup, prompt_tokens],
         bw,
     ))
 }
@@ -393,7 +403,8 @@ mod tests {
         bytes[MoeW3Gu as usize] = 400_000_000;
         bytes[LmHeadArgmax as usize] = 200_000_000;
 
-        let r = aggregate_op_profile(&[(4e6, ts)], &bytes, 4, 128, 400.0);
+        let r = aggregate_op_profile(&[(4e6, ts)], &bytes, [1, 4, 128], 400.0);
+        assert_eq!(r.batch_m, 1);
         assert!((r.mean_step_wall_ms - 4.0).abs() < 1e-6);
         assert!((r.mean_kernel_sum_ms - 3.0).abs() < 1e-6);
         assert!((r.gpu_inter_kernel_bubbles_ms - 0.5).abs() < 1e-6);
@@ -401,5 +412,9 @@ mod tests {
         let moe = r.ops.iter().find(|e| e.op_class == "moe_w3_gu").unwrap();
         assert!((moe.achieved_gb_s - 200.0).abs() < 1e-6);
         assert!((moe.pct_of_measured_bw - 50.0).abs() < 1e-6);
+        assert_eq!(
+            cls(OP_TAG_GDN_SNAPSHOT, "gdn_state_copy"),
+            OpClass::GdnSnapshot
+        );
     }
 }

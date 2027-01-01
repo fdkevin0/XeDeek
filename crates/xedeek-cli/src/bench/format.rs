@@ -375,7 +375,17 @@ pub fn format_bench_serve_markdown(report: &BenchServeReport) -> String {
 pub fn format_op_profile_summary(
     d2d: Option<&D2dBandwidthReport>,
     prof: &OpProfileReport,
+    verify: &[OpProfileReport],
 ) -> String {
+    let mut out = format_single_op_profile(d2d, prof);
+    for vp in verify {
+        out.push_str(&format_single_op_profile(None, vp));
+    }
+    out.push_str(&format_op_profile_comparison(prof, verify));
+    out
+}
+
+fn format_single_op_profile(d2d: Option<&D2dBandwidthReport>, prof: &OpProfileReport) -> String {
     let mut out = String::new();
     if let Some(b) = d2d {
         let _ = writeln!(
@@ -384,9 +394,15 @@ pub fn format_op_profile_summary(
             (b.copy_bytes as f64) / (1024.0 * 1024.0), b.measure_iters, b.median_ms, b.total_rw_gb_s, b.unidirectional_gb_s, b.gpu_ts_median_ms, b.gpu_ts_total_rw_gb_s, b.timer_resolution, b.kernel_timestamp_valid_bits,
         );
     }
+    let m = prof.batch_m.max(1);
+    let mode_tag = if m > 1 {
+        format!("Verify M={m}, ")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "\n=== GPU Hardware Timestamp Waterfall (prompt={}, warmup={}, steps={}) ===",
+        "\n=== GPU Hardware Timestamp Waterfall ({mode_tag}prompt={}, warmup={}, steps={}) ===",
         prof.prompt_tokens, prof.warmup_steps, prof.measured_steps
     );
     let mut rows: Vec<_> = prof
@@ -426,18 +442,95 @@ pub fn format_op_profile_summary(
             String::new(),
         ]);
     }
-    render_table(
-        &mut out,
-        "OP_CLASS|LAUNCHES|MS/TOK|%STEP|BYTES/TOK|GB/S|%BW",
-        1,
-        &rows,
-        TableStyle::Plain,
-    );
+    let headers = if m > 1 {
+        "OP_CLASS|LAUNCHES|MS/STEP|%STEP|REF_BYTES|GB/S|%BW"
+    } else {
+        "OP_CLASS|LAUNCHES|MS/TOK|%STEP|BYTES/TOK|GB/S|%BW"
+    };
+    render_table(&mut out, headers, 1, &rows, TableStyle::Plain);
+    let tok_s = if prof.mean_step_wall_ms > 0.0 {
+        (1000.0 * m as f64) / prof.mean_step_wall_ms
+    } else {
+        0.0
+    };
     let _ = writeln!(
         out,
-        "TOTAL: step_wall={:.3} ms ({:.2} tok/s) | gpu_span={:.3} ms | kernel_sum={:.3} ms | launches={:.1} (dropped={}) | bytes={} ({:.1} GB/s)",
-        prof.mean_step_wall_ms, if prof.mean_step_wall_ms > 0.0 { 1000.0 / prof.mean_step_wall_ms } else { 0.0 },
-        prof.mean_gpu_span_ms, prof.mean_kernel_sum_ms, prof.total_launches_per_tok, prof.dropped_launches, prof.total_bytes_per_tok, prof.effective_step_gb_s,
+        "TOTAL (M={m}): step_wall={:.3} ms ({:.3} ms/tok, {:.2} tok/s) | gpu_span={:.3} ms | kernel_sum={:.3} ms | host_sync={:.3} ms | launches={:.1} (dropped={}) | bytes={} ({:.1} GB/s)",
+        prof.mean_step_wall_ms,
+        prof.mean_step_wall_ms / (m as f64),
+        tok_s,
+        prof.mean_gpu_span_ms,
+        prof.mean_kernel_sum_ms,
+        prof.host_and_sync_overhead_ms,
+        prof.total_launches_per_tok,
+        prof.dropped_launches,
+        prof.total_bytes_per_tok,
+        prof.effective_step_gb_s,
     );
+    out
+}
+
+pub fn format_op_profile_comparison(m1: &OpProfileReport, verify: &[OpProfileReport]) -> String {
+    if verify.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n=== Multi-M Verify vs M=1 OpProfiler Comparison (ms/step) ===\n");
+    let mut headers = String::from("OP_CLASS|M=1 (ms)");
+    for vp in verify {
+        let _ = write!(headers, "|M={} (ms)|M{}/M1", vp.batch_m, vp.batch_m);
+    }
+    let mut op_names: Vec<&str> = m1.ops.iter().map(|e| e.op_class.as_str()).collect();
+    for vp in verify {
+        for e in &vp.ops {
+            if !op_names.contains(&e.op_class.as_str()) {
+                op_names.push(e.op_class.as_str());
+            }
+        }
+    }
+    let op_ms = |r: &OpProfileReport, name: &str| {
+        r.ops
+            .iter()
+            .find(|e| e.op_class == name)
+            .map_or(0.0, |e| e.ms_per_tok)
+    };
+    let fmt_ratio = |base: f64, val: f64| {
+        if base > 1e-6 {
+            format!("{:.2}x", val / base)
+        } else {
+            "-".into()
+        }
+    };
+    let mut rows: Vec<Vec<String>> = op_names
+        .into_iter()
+        .map(|name| {
+            let b = op_ms(m1, name);
+            let mut row = vec![name.to_owned(), format!("{b:.3}")];
+            for vp in verify {
+                let v = op_ms(vp, name);
+                row.push(format!("{v:.3}"));
+                row.push(fmt_ratio(b, v));
+            }
+            row
+        })
+        .collect();
+    for (label, extract) in [
+        (
+            "gpu_inter_kernel_bubbles",
+            (|r: &OpProfileReport| r.gpu_inter_kernel_bubbles_ms) as fn(&OpProfileReport) -> f64,
+        ),
+        ("host_and_sync_overhead", |r| r.host_and_sync_overhead_ms),
+        ("TOTAL_GPU_SPAN", |r| r.mean_gpu_span_ms),
+        ("TOTAL_WALL", |r| r.mean_step_wall_ms),
+    ] {
+        let b = extract(m1);
+        let mut row = vec![label.to_owned(), format!("{b:.3}")];
+        for vp in verify {
+            let v = extract(vp);
+            row.push(format!("{v:.3}"));
+            row.push(fmt_ratio(b, v));
+        }
+        rows.push(row);
+    }
+    render_table(&mut out, &headers, 1, &rows, TableStyle::Plain);
     out
 }

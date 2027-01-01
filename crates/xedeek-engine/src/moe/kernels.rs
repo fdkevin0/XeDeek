@@ -654,6 +654,7 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
     sink: &mut S,
     d: &M1MoeDispatch,
 ) -> L0Result<()> {
+    sink.set_profile_tag(OP_TAG_MOE_W3_GU);
     let (p0, p1) = d.activation.params();
     let (p, na, h) = (d.gu_params(p0, p1), d.num_active, d.hidden);
     let (mk, nk, xk) = (
@@ -704,6 +705,7 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
     d: &M1MoeDispatch,
     signal: Option<&Event>,
 ) -> L0Result<()> {
+    sink.set_profile_tag(OP_TAG_MOE_W4_DN);
     let p = d.dn_params();
     if is_moe_lowbit(d.quants.1) {
         return LowBitKernels::new(cat).moe_m1_down_accum(sink, d.quants.1, &p, signal, &[]);
@@ -732,6 +734,7 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
     sink: &mut S,
     d: &GroupedMoeDispatch,
 ) -> L0Result<()> {
+    sink.set_profile_tag(OP_TAG_MOE_W3_GU);
     let (p0, p1) = d.activation.params();
     let p = d.gu_params(p0, p1);
     let (mk, nk, xk) = (
@@ -770,6 +773,7 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
     d: &GroupedMoeDispatch,
     signal: Option<&Event>,
 ) -> L0Result<()> {
+    sink.set_profile_tag(OP_TAG_MOE_W4_DN);
     let s1 = d.dn_params();
     let r = MoeDownReduceArgs {
         pair_out_half: d.io.pair_out,

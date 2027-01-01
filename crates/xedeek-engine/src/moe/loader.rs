@@ -900,6 +900,7 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
         s.sc.d_router_wts.addr(),
         s.sc.d_router_keff.opt_addr(),
     );
+    sink.set_profile_tag(crate::telemetry::op_profiler::OP_TAG_MOE_ROUTER_PACK);
     let meta = if let (true, Some(dm)) = (s.m <= MAX_VERIFY_M, bufs.d_batch_meta) {
         build_batch_hot_meta_dev(cat, sink, r, bufs.d_slot_row, dm, (s.m, cfg.top_k))?
     } else if let Some(m) = try_build_resident_prefill_meta_dev(

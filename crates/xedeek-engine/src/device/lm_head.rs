@@ -228,6 +228,7 @@ impl LmHeadDevice {
         norm_hidden: DevBufRef<'_, u16>,
         m: i32,
     ) -> Result<Option<u64>, EngineError> {
+        list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
         debug_assert!(self.active_vocab == self.vocab || self.d_pad_neg_inf.is_some());
         let (v_i32, h_i32, m_u) = (self.vocab as i32, self.hidden as i32, m as usize);
         match self.dtype {

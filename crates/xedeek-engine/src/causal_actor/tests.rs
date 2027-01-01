@@ -204,6 +204,7 @@ impl CausalTarget for MockTarget {
     fn profile_decode_ops(
         &mut self,
         prompt_ids: &[i32],
+        batch_m: usize,
         warmup_steps: usize,
         measure_steps: usize,
         measured_d2d_bw_gb_s: f64,
@@ -229,8 +230,11 @@ impl CausalTarget for MockTarget {
         Ok(Some(crate::telemetry::op_profiler::aggregate_op_profile(
             &[(1_200_000.0, ts)],
             &bytes,
-            warmup_steps,
-            prompt_ids.len() + measure_steps.saturating_sub(measure_steps),
+            [
+                batch_m,
+                warmup_steps,
+                prompt_ids.len() + measure_steps.saturating_sub(measure_steps),
+            ],
             measured_d2d_bw_gb_s,
         )))
     }
@@ -591,19 +595,34 @@ fn managed_causal_engine_routes_profile_decode_ops_on_gpu_thread() {
     target.events = Some(Arc::clone(&events));
     let eng = ManagedCausalEngine::new(target);
 
-    assert!(eng.profile_decode_ops(&[], 2, 4, 400.0).is_err());
+    assert!(eng.profile_decode_ops(&[], 1, 2, 4, 400.0).is_err());
+    assert!(eng.profile_decode_ops(&[10, 20], 0, 2, 4, 400.0).is_err());
+    assert!(eng.profile_decode_ops(&[10, 20], 9, 2, 4, 400.0).is_err());
     let report = eng
-        .profile_decode_ops(&[10, 20, 30], 2, 8, 400.0)
+        .profile_decode_ops(&[10, 20, 30], 1, 2, 8, 400.0)
         .expect("profile rpc")
         .expect("some report");
-    assert_eq!((report.warmup_steps, report.prompt_tokens), (2, 3));
+    assert_eq!(
+        (report.batch_m, report.warmup_steps, report.prompt_tokens),
+        (1, 2, 3)
+    );
+    let verify = eng
+        .profile_decode_ops(&[10, 20, 30], 4, 2, 8, 400.0)
+        .expect("verify profile rpc")
+        .expect("some verify report");
+    assert_eq!(verify.batch_m, 4);
     assert_eq!(report.ops.len(), 1);
     assert_eq!(report.ops[0].op_class, "attn_gqa");
     assert!((report.ops[0].achieved_gb_s - 64.0).abs() < 1e-6);
     let log = events.lock().unwrap();
     assert_eq!(
         log.iter().map(|(op, ..)| *op).collect::<Vec<_>>(),
-        vec!["profile_decode_ops", "enter_idle"]
+        vec![
+            "profile_decode_ops",
+            "enter_idle",
+            "profile_decode_ops",
+            "enter_idle"
+        ]
     );
     assert_eq!(log[0].2.as_deref(), Some("xedeek-gpu"));
 }

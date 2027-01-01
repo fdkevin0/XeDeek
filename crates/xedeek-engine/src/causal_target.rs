@@ -1162,10 +1162,12 @@ pub trait CausalTarget: Send + 'static {
         }
     }
 
-    /// Runs a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode steps.
+    /// Runs a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode
+    /// (`batch_m == 1`) or `M=2..=8` speculative verify (`batch_m > 1`) steps.
     fn profile_decode_ops(
         &mut self,
         _prompt_ids: &[i32],
+        _batch_m: usize,
         _warmup_steps: usize,
         _measure_steps: usize,
         _measured_d2d_bw_gb_s: f64,
@@ -1289,9 +1291,14 @@ pub trait CausalTarget: Send + 'static {
 }
 
 /// Generic per-op GPU timestamp profiling driver shared by all [`CausalTarget`] runners.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "profiling driver parameters shared across M=1 decode and M=2..=8 verify"
+)]
 pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
     target: &mut T,
     prompt_ids: &[i32],
+    batch_m: usize,
     warmup_steps: usize,
     measure_steps: usize,
     measured_d2d_bw_gb_s: f64,
@@ -1303,22 +1310,50 @@ pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
             "profile_decode_ops requires non-empty prompt_ids".into(),
         ));
     }
+    if !(1..=MAX_VERIFY_M).contains(&batch_m) {
+        return Err(EngineError::InvalidInput(format!(
+            "profile_decode_ops requires batch_m in 1..={MAX_VERIFY_M}, got {batch_m}"
+        )));
+    }
     target.reset_state()?;
     let (first_tok, _) = target.prefill(prompt_ids, 0, true, false)?;
     let s = measure_steps.max(1);
     let mut state = (first_tok, prompt_ids.len());
+    let mut topk_vals = vec![0.0f32; batch_m * crate::lm_head::LM_VERIFY_TOPK];
+    let mut topk_ids = vec![0i32; batch_m * crate::lm_head::LM_VERIFY_TOPK];
+    let mut batch_toks = [0i32; MAX_VERIFY_M];
     run_op_profile_loop(
         target,
         &mut state,
-        [warmup_steps, s, prompt_ids.len()],
+        [batch_m, warmup_steps, s, prompt_ids.len()],
         measured_d2d_bw_gb_s,
         runtime_of,
-        |t, &(_, pos)| compute_bytes(t, pos + s / 2),
+        |t, &(_, pos)| compute_bytes(t, pos + (s * batch_m) / 2),
         |t, (tok, pos), out| {
+            if batch_m == 1 {
+                let t0 = std::time::Instant::now();
+                let (next, _) = t.decode_one(*tok, *pos, false)?;
+                record_sample(runtime_of(t), t0, out)?;
+                (*tok, *pos) = (next, *pos + 1);
+                return Ok(());
+            }
+            batch_toks[0] = *tok;
+            for (j, slot) in batch_toks[1..batch_m].iter_mut().enumerate() {
+                *slot = prompt_ids[(*pos + j + 1) % prompt_ids.len()];
+            }
             let t0 = std::time::Instant::now();
-            let (next, _) = t.decode_one(*tok, *pos, false)?;
+            t.verify_batch_topk64(
+                &batch_toks[..batch_m],
+                *pos,
+                &[],
+                false,
+                &mut topk_vals,
+                &mut topk_ids,
+            )?;
             record_sample(runtime_of(t), t0, out)?;
-            (*tok, *pos) = (next, *pos + 1);
+            t.commit_verify(batch_m)?;
+            let next = topk_ids[(batch_m - 1) * crate::lm_head::LM_VERIFY_TOPK];
+            (*tok, *pos) = (next, *pos + batch_m);
             Ok(())
         },
     )
