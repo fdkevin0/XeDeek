@@ -58,6 +58,8 @@ struct MockTarget {
     decline_spec_once: Option<bool>,
     prefill_logits: Option<Vec<f32>>,
     decode_script: Vec<Vec<f32>>,
+    masked_topk_enabled: bool,
+    force_empty_topk_at: Option<usize>,
 }
 
 impl MockTarget {
@@ -74,6 +76,8 @@ impl MockTarget {
             decline_spec_once: None,
             prefill_logits: Some(vec![0.0; 16]),
             decode_script: Vec::new(),
+            masked_topk_enabled: false,
+            force_empty_topk_at: None,
         }
     }
     fn record(&self, op: &'static str) {
@@ -151,6 +155,41 @@ impl CausalTarget for MockTarget {
             return Ok((argmax_id(&logits), want.then_some(logits)));
         }
         Ok((tok + 1, None))
+    }
+    fn decode_one_masked_topk64(
+        &mut self,
+        _tok: i32,
+        _pos: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        if !self.masked_topk_enabled {
+            return Ok(false);
+        }
+        self.record("decode_one_masked_topk64");
+        out_vals[..LM_VERIFY_TOPK].fill(f32::NEG_INFINITY);
+        out_ids[..LM_VERIFY_TOPK].fill(-1);
+        let mut mask_words = Vec::new();
+        let stride = prepare_mask(&mut mask_words);
+        let step = self.step;
+        self.step += 1;
+        if self.force_empty_topk_at == Some(step) {
+            return Ok(true);
+        }
+        let logits = &self.decode_script[step.min(self.decode_script.len() - 1)];
+        let mut cands: Vec<(f32, i32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| stride.is_none_or(|_| ((mask_words[i >> 5] >> (i & 31)) & 1) != 0))
+            .map(|(i, &v)| (v, i as i32))
+            .collect();
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (k, &(v, id)) in cands.iter().take(LM_VERIFY_TOPK).enumerate() {
+            out_vals[k] = v;
+            out_ids[k] = id;
+        }
+        Ok(true)
     }
     fn has_custom_speculative(&self) -> bool {
         self.decline_spec_once.is_some()
@@ -741,4 +780,98 @@ mod step_metrics_tests {
         st.finish_into_metrics(&mut m2, &b, snap2, c2, ple1, 0, 0, 0.0);
         assert_eq!((m2.decode_promotions, m2.hw.pcie_h2d_bytes), (0, 0));
     }
+}
+
+#[test]
+fn requires_full_logits_lifts_constrained_format_but_keeps_logprobs_and_bias() {
+    use crate::causal_target::requires_full_logits;
+    use xedeek_runtime::sampler::ThinkFence;
+
+    assert!(!requires_full_logits(&SamplingParams::default()));
+    assert!(!requires_full_logits(&SamplingParams {
+        response_format: ResponseFormatMode::JsonObject,
+        ..SamplingParams::greedy()
+    }));
+    assert!(!requires_full_logits(&SamplingParams {
+        response_format: ResponseFormatMode::JsonSchema(serde_json::json!({"type": "object"})),
+        ..SamplingParams::greedy()
+    }));
+    assert!(!requires_full_logits(&SamplingParams {
+        response_format: ResponseFormatMode::LarkGrammar("start: \"ok\"".into()),
+        ..SamplingParams::greedy()
+    }));
+    assert!(!requires_full_logits(&SamplingParams {
+        response_format: ResponseFormatMode::JsonObject
+            .with_think_fence(ThinkFence::inside(Some(1), 2).with_budget(4)),
+        ..SamplingParams::greedy()
+    }));
+    assert!(requires_full_logits(&SamplingParams {
+        logprobs: Some(0),
+        ..SamplingParams::greedy()
+    }));
+    let mut biased = SamplingParams::greedy();
+    biased.logit_bias.insert(42, 1.5);
+    assert!(requires_full_logits(&biased));
+}
+
+#[test]
+fn managed_causal_engine_runs_constrained_json_via_masked_topk64_with_penalties_and_fallback() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut target = MockTarget::simple();
+    target.events = Some(Arc::clone(&events));
+    target.masked_topk_enabled = true;
+    target.prefill_logits = Some(vec![4.0, 1.0, 2.0, 0.5, 0.2, 9.0, -1.0]);
+    target.decode_script = vec![
+        vec![0.0, 0.1, 5.0, 0.2, 0.0, 9.0, -1.0],
+        vec![0.0, 0.1, 0.2, 5.0, 0.0, 9.0, -1.0],
+        vec![0.0, 0.1, 0.2, 0.0, 5.0, 9.0, -1.0],
+        vec![0.0, 5.0, 0.1, 0.0, 0.0, 9.0, 2.0],
+    ];
+    let eng = ManagedCausalEngine::new(target);
+    let vocab = Arc::new(vec![
+        b"{".to_vec(),
+        b"}".to_vec(),
+        b"\"a\"".to_vec(),
+        b":".to_vec(),
+        b"1".to_vec(),
+        b"JUNK".to_vec(),
+        Vec::new(),
+    ]);
+    eng.set_vocab_pieces(Arc::clone(&vocab)).unwrap();
+
+    let (tx, _rx) = mpsc::channel(16);
+    let mut req = test_req(vec![1, 2], 8, 6);
+    req.sampling = SamplingParams {
+        temperature: 0.0,
+        repetition_penalty: 1.2,
+        presence_penalty: 0.1,
+        frequency_penalty: 0.1,
+        top_p: 0.9,
+        min_p: 0.05,
+        response_format: ResponseFormatMode::JsonObject,
+        ..SamplingParams::greedy()
+    };
+    let metrics = test_rt()
+        .block_on(eng.generate(req, tx, CancellationToken::new()))
+        .unwrap();
+    assert_eq!(metrics.generated, vec![0, 2, 3, 4, 1, 6]);
+    let ops: Vec<&str> = events.lock().unwrap().iter().map(|(op, ..)| *op).collect();
+    assert!(!ops.contains(&"decode_one"));
+    assert!(ops.contains(&"decode_one_masked_topk64"));
+
+    // All `-1` Top-64 fallback safely selects first allowed token (EOS=6) when grammar is complete.
+    let mut fallback_target = MockTarget::simple();
+    fallback_target.masked_topk_enabled = true;
+    fallback_target.force_empty_topk_at = Some(1);
+    fallback_target.prefill_logits = Some(vec![4.0, 1.0, 2.0, 0.5, 0.2, 9.0, -1.0]);
+    fallback_target.decode_script = vec![vec![0.0, 5.0, 0.0, 0.0, 0.0, 9.0, 2.0]];
+    let eng_fb = ManagedCausalEngine::new(fallback_target);
+    eng_fb.set_vocab_pieces(vocab).unwrap();
+    let (tx2, _rx2) = mpsc::channel(16);
+    let mut req2 = test_req(vec![1, 2], 4, 6);
+    req2.sampling.response_format = ResponseFormatMode::JsonObject;
+    let m2 = test_rt()
+        .block_on(eng_fb.generate(req2, tx2, CancellationToken::new()))
+        .unwrap();
+    assert_eq!(m2.generated, vec![0, 1, 6]);
 }

@@ -207,16 +207,55 @@ fn slot_pool_uses_full_chunk_when_idle_and_256_when_decoding() {
 }
 
 #[test]
-fn grammar_waits_even_when_a_slot_is_free() {
+fn logprobs_and_logit_bias_wait_while_grammar_batches_concurrently() {
     let mut backend = FakeBatchBackend::new(16, 8, 2);
+    backend.slot_policies = vec![
+        DraftPolicy::None,
+        DraftPolicy::PromptLookup { max_draft_k: 2 },
+    ];
+    let vocab = vec![
+        b"{".to_vec(),
+        b"}".to_vec(),
+        b"JUNK".to_vec(),
+        Vec::new(), // 3: EOS
+    ];
+    // Raw logit favors JUNK (2) over `{` (0), `}` (1), and EOS (3).
+    backend.set_vocab(vocab, vec![2.0, 3.0, 9.0, 1.0]);
     let mut pool = SlotPool::new(2);
-    let (text, _rx0, _, _rep0) = make_pending_req(vec![1], 3);
-    let (mut grammar, _rx1, _, _rep1) = make_pending_req(vec![2], 4);
+
+    let (text, _rx0, _, mut rep0) = make_pending_req(vec![1], 3);
+    let (mut grammar, _rx1, _, mut rep1) = make_pending_req(vec![2], 4);
+    grammar.req.eos_id = 3;
     grammar.req.sampling.response_format = xedeek_runtime::api::ResponseFormatMode::JsonObject;
-    let mut pending = VecDeque::from([text, grammar]);
+    let (mut logprobs_req, _rx2, _, _rep2) = make_pending_req(vec![3], 2);
+    logprobs_req.req.sampling.logprobs = Some(1);
+    let (mut bias_req, _rx3, _, _rep3) = make_pending_req(vec![4], 2);
+    bias_req.req.sampling.logit_bias.insert(1, 0.5);
+
+    assert!(!grammar.requires_exclusive_slot());
+    assert!(logprobs_req.requires_exclusive_slot());
+    assert!(bias_req.requires_exclusive_slot());
+
+    let mut pending = VecDeque::from([text, grammar, logprobs_req, bias_req]);
     pool.admit_from_pending(&mut backend, &mut pending);
-    assert_eq!(pool.active_count(), 1);
-    assert_eq!(pending.front().unwrap().req.prompt_ids, [2]);
+    assert_eq!(pool.active_count(), 2);
+    assert_eq!(pending.front().unwrap().req.prompt_ids, [3]);
+
+    // Step 1: slot 0 prefills -> decodes; Step 2: slot 1 prefills `{` -> mixed batch decode!
+    pool.step_once(&mut backend);
+    pool.step_once(&mut backend);
+    pool.step_once(&mut backend);
+    assert_eq!(pool.active_count(), 0);
+    assert_eq!(backend.verify_calls.len(), 0);
+    assert_ne!(backend.masked_batches.len(), 0);
+    // First mixed batch has slot 0 unconstrained (all-1s) and slot 1 constrained (bitmask for `}`).
+    assert_eq!(backend.masked_batches[0].0, 1);
+    assert_eq!(backend.masked_batches[0].1[0], u32::MAX);
+    assert_eq!(
+        rep0.try_recv().unwrap().unwrap().generated,
+        vec![100, 101, 102]
+    );
+    assert_eq!(rep1.try_recv().unwrap().unwrap().generated, vec![0, 1, 3]);
 }
 
 #[test]

@@ -63,6 +63,26 @@ define_args! {
 }
 
 #[inline]
+fn validate_topk64_bitmask(
+    name: &str,
+    m: i32,
+    vocab: i32,
+    bitmask: Option<(u64, i32)>,
+) -> L0Result<(Option<u64>, i32, u64)> {
+    match bitmask {
+        Some((addr, stride_u32)) => {
+            let min_stride = ceil_div(vocab, 32);
+            ensure_l0_arg!(
+                addr != 0 && addr.is_multiple_of(4) && stride_u32 >= min_stride,
+                "{name} invalid bitmask: addr=0x{addr:x}, stride_u32={stride_u32} (need non-null, 4B-aligned, stride>={min_stride})"
+            );
+            Ok((Some(addr), stride_u32, bytes_2d_i32(m, stride_u32, 4)))
+        }
+        None => Ok((None, 0, 1)),
+    }
+}
+
+#[inline]
 fn check_hc_dims(name: &str, h: i32, m: i32) -> L0Result<()> {
     ensure_l0_arg!(
         h > 0 && (h % 32) == 0 && m > 0,
@@ -598,10 +618,11 @@ impl MiscKernels<'_> {
         )
     }
 
-    /// Launch ESIMD Top-64 FP16 logit extraction (`d_topk_vals[m, 64]`, `d_topk_ids[m, 64]`).
+    /// Launch ESIMD Top-64 FP16 logit extraction (`d_topk_vals[m, 64]`, `d_topk_ids[m, 64]`)
+    /// with optional GPU-fused bitmask filtering (`bitmask = Some((mask_u32_ptr, row_stride_u32))`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "ergonomic universal primitive launcher with tensors, dims, and event sync"
+        reason = "ergonomic universal primitive launcher with tensors, optional bitmask, dims, and event sync"
     )]
     pub fn gpu_topk64_logits_f16<S: ComputeSink + ?Sized>(
         &self,
@@ -611,6 +632,7 @@ impl MiscKernels<'_> {
         d_topk_ids: u64,
         m: i32,
         vocab: i32,
+        bitmask: Option<(u64, i32)>,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -618,16 +640,20 @@ impl MiscKernels<'_> {
             (1..=16).contains(&m) && vocab >= 64 && (vocab % 64) == 0,
             "gpu_topk64_logits_f16 requires 1<=m<=16, vocab>=64 && %64==0 (got m={m}, vocab={vocab})"
         );
+        let (mask_ptr, mask_stride, mask_b) =
+            validate_topk64_bitmask("gpu_topk64_logits_f16", m, vocab, bitmask)?;
         let tk_b = bytes_2d_i32(m, 64, 4);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuTopk64LogitsF16, 2d((64, 1), (1, m as u32)),
             [r_ptr: (d_logits_f16, bytes_2d_i32(m, vocab, 2)), i32: vocab,
-             w_ptr: (d_topk_vals, tk_b), w_ptr: (d_topk_ids, tk_b)],
+             w_ptr: (d_topk_vals, tk_b), w_ptr: (d_topk_ids, tk_b),
+             r_opt: (mask_ptr, mask_b), i32: mask_stride],
             signal, wait
         )
     }
 
-    /// Launch ESIMD Top-64 FP32 logit extraction (`d_topk_vals[m, 64]`, `d_topk_ids[m, 64]`).
+    /// Launch ESIMD Top-64 FP32 logit extraction (`d_topk_vals[m, 64]`, `d_topk_ids[m, 64]`)
+    /// with optional GPU-fused bitmask filtering (`bitmask = Some((mask_u32_ptr, row_stride_u32))`).
     #[expect(
         clippy::too_many_arguments,
         reason = "ergonomic universal primitive launcher matching gpu_topk64_logits_f16"
@@ -640,6 +666,7 @@ impl MiscKernels<'_> {
         d_topk_ids: u64,
         m: i32,
         vocab: i32,
+        bitmask: Option<(u64, i32)>,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -647,11 +674,14 @@ impl MiscKernels<'_> {
             (1..=16).contains(&m) && vocab >= 64,
             "gpu_topk64_logits_f32 requires 1<=m<=16, vocab>=64 (got m={m}, vocab={vocab})"
         );
+        let (mask_ptr, mask_stride, mask_b) =
+            validate_topk64_bitmask("gpu_topk64_logits_f32", m, vocab, bitmask)?;
         let tk_b = bytes_2d_i32(m, 64, 4);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GpuTopk64LogitsF32, 2d((64, 1), (1, m as u32)),
             [r_ptr: (d_logits_f32, bytes_2d_i32(m, vocab, 4)), i32: vocab,
-             w_ptr: (d_topk_vals, tk_b), w_ptr: (d_topk_ids, tk_b)],
+             w_ptr: (d_topk_vals, tk_b), w_ptr: (d_topk_ids, tk_b),
+             r_opt: (mask_ptr, mask_b), i32: mask_stride],
             signal, wait
         )
     }

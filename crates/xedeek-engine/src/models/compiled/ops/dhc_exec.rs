@@ -69,6 +69,16 @@ impl BatchDecodeScratch {
             h_topk_ids: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
         })
     }
+
+    pub(crate) fn alloc_with_runtime(
+        rt: &xedeek_gpu::L0Runtime,
+        topk_bytes: usize,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            h_topk_vals: rt.alloc_pinned_aligned(topk_bytes)?,
+            h_topk_ids: rt.alloc_pinned_aligned(topk_bytes)?,
+        })
+    }
 }
 
 pub(crate) use super::gdn::GdnVerifyMode;
@@ -358,6 +368,47 @@ impl CompiledEngine {
             ));
         };
         dhc_lm_ctx!(self).readout_last_token((h_out, h_log), vocab, want_logits)
+    }
+
+    pub(crate) fn dhc_readout_batch_lm_masked(
+        &mut self,
+        scratch: &mut BatchDecodeScratch,
+        m: usize,
+        record_metrics: bool,
+        t_lm: Instant,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        (out_vals, out_ids): (&mut [f32], &mut [i32]),
+    ) -> Result<(), EngineError> {
+        let active_vocab = self.cfg.active_lm_head_vocab as usize;
+        let ws = self.ws;
+        let mut lm_ctx = TargetLmCtx {
+            cat: &self.catalog,
+            list: self.runtime.compute()?,
+            weight_arena: &self.weight_arena,
+            ws_arena: &mut self.ws_arena,
+            lm: self.dhc_final.lm_head,
+            ws: LmHeadWsSlices {
+                norm: ws.d_norm,
+                logits_f16: ws.d_logits_f16,
+                logits_f32: ws.d_logits,
+                out_token: ws.d_out_token,
+                argmax_vals: ws.d_argmax_vals,
+                argmax_idxs: ws.d_argmax_idxs,
+            },
+        };
+        lm_ctx.readout_batch_masked(
+            &mut self.bitmask_staging,
+            (&mut scratch.h_topk_vals, &mut scratch.h_topk_ids),
+            m,
+            active_vocab,
+            prepare_mask,
+            out_vals,
+            out_ids,
+        )?;
+        if record_metrics {
+            self.step_tracker.record(StepEvent::LmHead(t_lm.elapsed()));
+        }
+        Ok(())
     }
 
     pub(crate) fn dhc_readout_batch_lm(
@@ -822,16 +873,17 @@ impl CompiledEngine {
         Ok(last_out)
     }
 
-    pub(crate) fn forward_dhc_batch_decode(
+    pub(crate) fn forward_dhc_batch_decode_masked(
         &mut self,
         slots: &[usize],
         tokens: &[i32],
         positions: &[usize],
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
         let b = slots.len();
-        if b == 0 || b > self.max_slots || self.max_slots <= 1 {
+        if b == 0 || b > self.max_slots || (b > 1 && self.max_slots <= 1) {
             return Err(EngineError::Runtime(format!(
                 "invalid batch b={b} (max_slots={})",
                 self.max_slots
@@ -874,16 +926,20 @@ impl CompiledEngine {
         }
         let t_lm = Instant::now();
         self.run_dhc_final_collapse_rows(self.ws.d_xhc, b)?;
-        let mut scratch = self
-            .batch_scratch
-            .take()
-            .ok_or_else(|| EngineError::Runtime("batch_scratch uninitialized".into()))?;
-        let res = self.dhc_readout_batch_lm(
+        let mut scratch = match self.batch_scratch.take() {
+            Some(s) => s,
+            None => BatchDecodeScratch::alloc_with_runtime(
+                &self.runtime,
+                self.max_slots.max(1) * GPU_VERIFY_TOPK * 4,
+            )?,
+        };
+        let res = self.dhc_readout_batch_lm_masked(
             &mut scratch,
             b,
             true,
             t_lm,
-            BatchLmOut::TopK64(out_vals, out_ids),
+            prepare_mask,
+            (out_vals, out_ids),
         );
         self.batch_scratch = Some(scratch);
         res

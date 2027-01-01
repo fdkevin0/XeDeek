@@ -44,7 +44,7 @@ use crate::kv::nvme_cache::{
 use crate::kv::paged::{PagedKvDevice, PagedKvView};
 use crate::kv::PrefillPlan;
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
-use crate::lm_head::LmHeadDevice;
+use crate::lm_head::{GpuBitmaskStaging, LmHeadDevice};
 use crate::model_loader::{DenseMlpWeights as FusedDenseMlpWeights, QkvWeight};
 use crate::moe::{
     HotExpertSlices, LblHostWorkspace, MoeExecutor, MoePass, OwnedLayerExperts, MAX_PCIE_MISSES,
@@ -1090,6 +1090,7 @@ pub struct CompiledEngine {
     pub(crate) h_logits: Option<PinnedHostBuffer>,
     pub(crate) lbl_ws: Option<LblHostWorkspace>,
     pub(crate) batch_scratch: Option<BatchDecodeScratch>,
+    pub(crate) bitmask_staging: GpuBitmaskStaging,
     pub(crate) gdn_rec_alt: Option<DeviceBuffer>,
     pub(crate) gdn_rec_swapped: bool,
     pub(crate) slot_tok_hist: Vec<[i32; 2]>,

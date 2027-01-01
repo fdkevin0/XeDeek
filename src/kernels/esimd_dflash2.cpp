@@ -198,13 +198,13 @@ ESIMD_INLINE void top64_insert(esimd::simd<float, 32>& tv0, esimd::simd<float, 3
 }
 
 ESIMD_INLINE void top64_merge_chunk32(const esimd::simd<float, 32>& c, int base_id,
-                                      const esimd::simd<int32_t, 32>* ids_ptr,
+                                      const esimd::simd<int32_t, 32>* ids_ptr, uint32_t allow_mask,
                                       esimd::simd<float, 32>& tv0, esimd::simd<float, 32>& tv1,
                                       esimd::simd<int32_t, 32>& ti0, esimd::simd<int32_t, 32>& ti1,
                                       float& min_v, int32_t& worst_i, int& worst_half,
                                       esimd::simd_mask<32>& worst_mask) {
   if (esimd::hmax<float>(c) < min_v) return;
-  uint32_t hits = esimd::pack_mask(c >= min_v);
+  uint32_t hits = esimd::pack_mask(c >= min_v) & allow_mask;
   while (hits != 0u) {
     const int lane = __builtin_ctz(hits);
     hits &= (hits - 1u);
@@ -242,8 +242,8 @@ ESIMD_INLINE void slm_store_top64(uint32_t vals_off, uint32_t ids_off,
 
 template <typename LogitT>
 sycl::event launch_gpu_topk64_logits_impl(sycl::queue& q, const LogitT* d_logits,
-                                          float* d_topk_vals, int32_t* d_topk_ids, int m,
-                                          int vocab) {
+                                          float* d_topk_vals, int32_t* d_topk_ids, int m, int vocab,
+                                          const uint32_t* mask_u32_ptr, int mask_row_stride_u32) {
   constexpr int kK = kGpuVerifyTopK;
   constexpr int kThreads = 64;
   constexpr uint32_t kSlmValsOff = 0u;
@@ -254,11 +254,18 @@ sycl::event launch_gpu_topk64_logits_impl(sycl::queue& q, const LogitT* d_logits
 
   return q.parallel_for(
       esimd_lsc::nd_range_2d(static_cast<size_t>(m), kThreads, 1u, kThreads),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [d_logits, vocab, d_topk_vals, d_topk_ids, mask_u32_ptr,
+       mask_row_stride_u32](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int row = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(1));
         const LogitT* row_logits = d_logits + static_cast<size_t>(row) * vocab;
+        const uint32_t* row_mask =
+            (mask_u32_ptr != nullptr)
+                ? (mask_u32_ptr +
+                   static_cast<size_t>(row) * static_cast<size_t>(mask_row_stride_u32))
+                : nullptr;
+        const bool masked = (row_mask != nullptr);
 
         const esimd::simd<int32_t, 32> lanes32(0, 1);
         esimd::simd<float, 32> top_v0 = kNegInf, top_v1 = kNegInf;
@@ -271,27 +278,44 @@ sycl::event launch_gpu_topk64_logits_impl(sycl::queue& q, const LogitT* d_logits
         const int total_vec64 = vocab / 64;
         int vidx = lid;
         if (vidx < total_vec64) {
-          const int base_id = vidx * 64;
-          load_chunk64_pair32<LogitT>(row_logits + base_id, top_v0, top_v1);
-          top_i0 = lanes32 + base_id;
-          top_i1 = lanes32 + (base_id + 32);
-          pick_extreme_half32<true>(top_v0, top_v1, top_i0, top_i1, -1, min_v, worst_i, worst_half,
-                                    worst_mask);
-          vidx += kThreads;
+          const bool full_first = !masked || (row_mask[vidx * 2] == 0xFFFFFFFFu &&
+                                              row_mask[vidx * 2 + 1] == 0xFFFFFFFFu);
+          if (full_first) {
+            const int base_id = vidx * 64;
+            load_chunk64_pair32<LogitT>(row_logits + base_id, top_v0, top_v1);
+            top_i0 = lanes32 + base_id;
+            top_i1 = lanes32 + (base_id + 32);
+            pick_extreme_half32<true>(top_v0, top_v1, top_i0, top_i1, -1, min_v, worst_i,
+                                      worst_half, worst_mask);
+            vidx += kThreads;
+          }
         }
         for (; vidx < total_vec64; vidx += kThreads) {
+          uint32_t w0 = 0xFFFFFFFFu;
+          uint32_t w1 = 0xFFFFFFFFu;
+          if (masked) {
+            w0 = row_mask[vidx * 2];
+            w1 = row_mask[vidx * 2 + 1];
+            if ((w0 | w1) == 0u) continue;
+          }
           const int base_id = vidx * 64;
           esimd::simd<float, 32> c0, c1;
           load_chunk64_pair32<LogitT>(row_logits + base_id, c0, c1);
-          top64_merge_chunk32(c0, base_id, nullptr, top_v0, top_v1, top_i0, top_i1, min_v, worst_i,
-                              worst_half, worst_mask);
-          top64_merge_chunk32(c1, base_id + 32, nullptr, top_v0, top_v1, top_i0, top_i1, min_v,
-                              worst_i, worst_half, worst_mask);
+          if (w0 != 0u) {
+            top64_merge_chunk32(c0, base_id, nullptr, w0, top_v0, top_v1, top_i0, top_i1, min_v,
+                                worst_i, worst_half, worst_mask);
+          }
+          if (w1 != 0u) {
+            top64_merge_chunk32(c1, base_id + 32, nullptr, w1, top_v0, top_v1, top_i0, top_i1,
+                                min_v, worst_i, worst_half, worst_mask);
+          }
         }
         if (lid == 0) {
           for (int id = total_vec64 * 64; id < vocab; ++id) {
-            top64_insert(top_v0, top_v1, top_i0, top_i1, min_v, worst_i, worst_half, worst_mask,
-                         static_cast<float>(row_logits[id]), id);
+            if (!masked || (((row_mask[id >> 5] >> (id & 31)) & 1u) != 0u)) {
+              top64_insert(top_v0, top_v1, top_i0, top_i1, min_v, worst_i, worst_half, worst_mask,
+                           static_cast<float>(row_logits[id]), id);
+            }
           }
         }
 
@@ -305,8 +329,8 @@ sycl::event launch_gpu_topk64_logits_impl(sycl::queue& q, const LogitT* d_logits
               const uint32_t h_off = peer_off + static_cast<uint32_t>(half * 32) * sizeof(float);
               const auto pv = esimd::slm_block_load<float, 32>(kSlmValsOff + h_off);
               const auto pi = esimd::slm_block_load<int32_t, 32>(kSlmIdsOff + h_off);
-              top64_merge_chunk32(pv, 0, &pi, top_v0, top_v1, top_i0, top_i1, min_v, worst_i,
-                                  worst_half, worst_mask);
+              top64_merge_chunk32(pv, 0, &pi, 0xFFFFFFFFu, top_v0, top_v1, top_i0, top_i1, min_v,
+                                  worst_i, worst_half, worst_mask);
             }
             slm_store_top64(kSlmValsOff + my_off, kSlmIdsOff + my_off, top_v0, top_v1, top_i0,
                             top_i1);

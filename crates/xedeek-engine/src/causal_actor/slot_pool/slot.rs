@@ -2,18 +2,19 @@
 
 use std::time::Instant;
 
+use xedeek_runtime::sampler::{StructuredOutputMask, TokenSampler};
+
+use crate::causal_target::{
+    fill_custom_spec, sample_masked_topk_with_fallback, send_stream_event, CustomSpecOutput,
+    PrefixRestore, SpeculativeStats,
+};
+use crate::multimodal::required_cached_prefix_len;
+use crate::EngineError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::api::{
     GenMetrics, GenerateRequest, InferenceError, MultimodalEmbedding, MultimodalSpanKey, TokenBatch,
 };
-use xedeek_runtime::sampler::TokenSampler;
-
-use crate::causal_target::{
-    fill_custom_spec, send_stream_event, CustomSpecOutput, PrefixRestore, SpeculativeStats,
-};
-use crate::multimodal::required_cached_prefix_len;
-use crate::EngineError;
 
 use super::types::{
     finish_pending, BatchSlotBackend, DraftPolicy, PendingRequest, SlotDrafter, StepBatch,
@@ -43,6 +44,8 @@ pub(super) struct ActiveSlot<G> {
     pub(super) guard: G,
     pub(super) phase: SlotPhase,
     pub(super) sampler: Option<TokenSampler>,
+    pub(super) mask: Option<StructuredOutputMask>,
+    pub(super) pending_advance: Option<u32>,
     pub(super) recent: Vec<i32>,
     pub(super) metrics: GenMetrics,
     pub(super) spec_stats: Option<SpeculativeStats>,
@@ -53,6 +56,55 @@ pub(super) struct ActiveSlot<G> {
 impl<G> ActiveSlot<G> {
     pub(super) fn is_cancelled_or_closed(&self) -> bool {
         self.cancel.is_cancelled() || self.tx.is_closed()
+    }
+
+    pub(super) const fn has_grammar_mask(&self) -> bool {
+        self.mask.is_some()
+    }
+
+    pub(super) fn is_grammar_complete(&self) -> bool {
+        self.mask
+            .as_ref()
+            .is_some_and(StructuredOutputMask::is_complete)
+    }
+
+    pub(super) fn active_bitmask_u32(&mut self) -> Option<&[u32]> {
+        if let Some(tok) = self.pending_advance.take() {
+            if let Some(ref mut mask) = self.mask {
+                let _ = mask.advance_token(tok);
+            }
+        }
+        self.mask
+            .as_ref()
+            .and_then(StructuredOutputMask::bitmask_u32)
+    }
+
+    pub(super) fn record_grammar_token(&mut self, tok: i32) {
+        if self.mask.is_none() {
+            return;
+        }
+        let id = tok.max(0) as u32;
+        if self.req.has_eos() {
+            self.pending_advance = Some(id);
+        } else if let Some(ref mut mask) = self.mask {
+            let _ = mask.advance_token(id);
+        }
+    }
+
+    pub(super) fn sample_masked_topk(&mut self, topk_vals: &[f32], topk_ids: &[i32]) -> i32 {
+        let Some(ref mut smp) = self.sampler else {
+            return topk_ids[0];
+        };
+        let tok = sample_masked_topk_with_fallback(
+            smp,
+            self.mask.as_ref(),
+            self.req.eos_id,
+            topk_vals,
+            topk_ids,
+            &self.recent,
+        );
+        self.record_grammar_token(tok);
+        tok
     }
 
     pub(super) fn draft_policy(&self) -> DraftPolicy {
@@ -128,7 +180,14 @@ fn prepare_slot_admission(
     max_gen: usize,
     need_logits: bool,
     allow_l1: bool,
-) -> Result<(PrefixRestore, Vec<MultimodalSpanKey>), EngineError> {
+) -> Result<
+    (
+        PrefixRestore,
+        Vec<MultimodalSpanKey>,
+        Option<StructuredOutputMask>,
+    ),
+    EngineError,
+> {
     req.multimodal_inputs.sort_by_key(|m| m.token_offset);
     let spans: Vec<MultimodalSpanKey> = req
         .multimodal_inputs
@@ -144,6 +203,7 @@ fn prepare_slot_admission(
             actual: outcome.cached_tokens,
         });
     }
+    let mask = backend.create_structured_mask(&req.sampling.response_format, req.eos_id)?;
     if !req.multimodal_inputs.is_empty() {
         backend.set_multimodal_inputs_slot(
             slot_id,
@@ -152,7 +212,7 @@ fn prepare_slot_admission(
             req.multimodal_inputs.clone(),
         )?;
     }
-    Ok((outcome, spans))
+    Ok((outcome, spans, mask))
 }
 
 pub(super) fn admit_one_slot<G>(
@@ -171,23 +231,16 @@ pub(super) fn admit_one_slot<G>(
     }
     let t_pre = Instant::now();
     backend.begin_slot_metrics(slot_id);
-    let need_logits = !greedy;
-    let (outcome, multimodal_spans) = match prepare_slot_admission(
-        backend,
-        slot_id,
-        &mut item.req,
-        max_gen,
-        need_logits,
-        allow_l1,
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            backend.discard_slot_metrics(slot_id);
-            let _ = backend.reset_slot(slot_id);
-            finish_pending(item, Err(err.into_server_error()));
-            return;
-        }
-    };
+    let (outcome, multimodal_spans, mask) =
+        match prepare_slot_admission(backend, slot_id, &mut item.req, max_gen, !greedy, allow_l1) {
+            Ok(v) => v,
+            Err(err) => {
+                backend.discard_slot_metrics(slot_id);
+                let _ = backend.reset_slot(slot_id);
+                finish_pending(item, Err(err.into_server_error()));
+                return;
+            }
+        };
 
     let mut drafter = backend.attach_slot_drafter(slot_id, &item.req);
     if let Some(d) = drafter.as_deref_mut() {
@@ -260,6 +313,8 @@ pub(super) fn admit_one_slot<G>(
         guard: item.guard,
         phase,
         sampler,
+        mask,
+        pending_advance: None,
         recent,
         metrics,
         spec_stats: None,
@@ -390,7 +445,14 @@ fn finish_prefill_first_token<G>(
     let prompt_len = slot.req.prompt_ids.len();
     slot.metrics.prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
     let first_tok = match (slot.sampler.as_mut(), logits_opt) {
-        (Some(smp), Some(mut logits)) => smp.sample(&mut logits, &slot.recent),
+        (Some(smp), Some(mut logits)) => {
+            if let Some(ref mask) = slot.mask {
+                mask.mask_logits(&mut logits);
+            }
+            let tok = smp.sample(&mut logits, &slot.recent);
+            slot.record_grammar_token(tok);
+            tok
+        }
         _ => argmax_tok,
     };
     slot.metrics.generated.push(first_tok);
@@ -415,6 +477,7 @@ fn finish_prefill_first_token<G>(
     let cancelled = send_err || slot.cancel.is_cancelled();
     if cancelled
         || slot.req.is_eos_token(first_tok)
+        || (!slot.req.has_eos() && slot.is_grammar_complete())
         || slot.metrics.generated.len() >= slot.max_gen
         || prompt_len >= backend.max_ctx()
     {

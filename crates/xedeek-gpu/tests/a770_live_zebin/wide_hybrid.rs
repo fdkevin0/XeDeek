@@ -605,6 +605,7 @@ fn nemochonk_argmax_top1_prob_262k_live() {
                 1,
                 VOCAB as i32,
                 None,
+                None,
                 &[],
             )
             .unwrap();
@@ -644,6 +645,127 @@ fn nemochonk_argmax_top1_prob_262k_live() {
             "m4[{r}:{name}]: top1_prob mismatch"
         );
         assert_eq!(got_max, ref_max, "m4[{r}:{name}]: max_logit mismatch");
+    }
+    g.finish();
+}
+
+fn ref_masked_topk64(logits: &[f32], mask_row: &[u32]) -> (Vec<f32>, Vec<i32>) {
+    let mut allowed: Vec<(f32, i32)> = logits
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| ((mask_row[idx >> 5] >> (idx & 31)) & 1) != 0)
+        .map(|(idx, &v)| (v, idx as i32))
+        .collect();
+    allowed.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut vals = vec![f32::NEG_INFINITY; 64];
+    let mut ids = vec![-1i32; 64];
+    for (k, &(v, id)) in allowed.iter().take(64).enumerate() {
+        vals[k] = v;
+        ids[k] = id;
+    }
+    (vals, ids)
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn gpu_topk64_masked_f16_and_f32_match_cpu_reference() {
+    const M: usize = 4;
+    const VOCAB_F16: usize = 4096;
+    const VOCAB_F32: usize = 4109;
+    const STRIDE_F16: usize = VOCAB_F16.div_ceil(32);
+    const STRIDE_F32: usize = VOCAB_F32.div_ceil(32);
+    let mut g = GpuTestCtx::new();
+    let cat = g.catalog.clone();
+    let misc = MiscKernels::new(&cat);
+
+    let d_log_f32 = g.alloc(M * VOCAB_F32 * 4);
+    let d_log_f16 = g.alloc(M * VOCAB_F16 * 2);
+    let d_mask = g.alloc(M * STRIDE_F32 * 4);
+    let (d_vals, d_ids) = g.alloc_pair(M * 64 * 4);
+
+    // Build 4 rows: (0) popcount=1, (1) popcount=17 < 64, (2) popcount=0, (3) dense all-1s.
+    let mut logits_f32 = vec![0.0f32; M * VOCAB_F32];
+    let mut logits_f16 = vec![0u16; M * VOCAB_F16];
+    let mut mask_f32 = vec![0u32; M * STRIDE_F32];
+    let mut mask_f16 = vec![0u32; M * STRIDE_F16];
+    for r in 0..M {
+        for i in 0..VOCAB_F32 {
+            let v = (((i.wrapping_mul(37 + r * 13) % 997) as f32) * 0.03) - 12.0;
+            logits_f32[r * VOCAB_F32 + i] = v;
+            if i < VOCAB_F16 {
+                logits_f16[r * VOCAB_F16 + i] = half::f16::from_f32(v).to_bits();
+            }
+        }
+    }
+    let set_bit = |buf: &mut [u32], stride: usize, row: usize, id: usize| {
+        buf[row * stride + (id >> 5)] |= 1u32 << (id & 31);
+    };
+    set_bit(&mut mask_f32, STRIDE_F32, 0, 4107);
+    set_bit(&mut mask_f16, STRIDE_F16, 0, 3071);
+    for k in 0..17 {
+        let id = 13 + k * 211;
+        set_bit(&mut mask_f32, STRIDE_F32, 1, id);
+        set_bit(&mut mask_f16, STRIDE_F16, 1, id);
+    }
+    mask_f32[3 * STRIDE_F32..4 * STRIDE_F32].fill(u32::MAX);
+    mask_f16[3 * STRIDE_F16..4 * STRIDE_F16].fill(u32::MAX);
+
+    // FP32 masked Top-64 (non-multiple-of-64 vocab with tail bits).
+    g.write(d_log_f32, &logits_f32);
+    g.write(d_mask, &mask_f32);
+    misc.gpu_topk64_logits_f32(
+        g.rt.compute().unwrap(),
+        d_log_f32.addr,
+        d_vals.addr,
+        d_ids.addr,
+        M as i32,
+        VOCAB_F32 as i32,
+        Some((d_mask.addr, STRIDE_F32 as i32)),
+        None,
+        &[],
+    )
+    .unwrap();
+    g.sync();
+    let got_v32 = g.download::<f32>(d_vals, M * 64);
+    let got_i32 = g.download::<i32>(d_ids, M * 64);
+    for r in 0..M {
+        let (rv, ri) = ref_masked_topk64(
+            &logits_f32[r * VOCAB_F32..(r + 1) * VOCAB_F32],
+            &mask_f32[r * STRIDE_F32..(r + 1) * STRIDE_F32],
+        );
+        assert_eq!(&got_i32[r * 64..(r + 1) * 64], &ri[..], "f32 row {r} ids");
+        assert_eq!(&got_v32[r * 64..(r + 1) * 64], &rv[..], "f32 row {r} vals");
+    }
+
+    // FP16 masked Top-64.
+    g.write(d_log_f16, &logits_f16);
+    g.write(d_mask, &mask_f16);
+    misc.gpu_topk64_logits_f16(
+        g.rt.compute().unwrap(),
+        d_log_f16.addr,
+        d_vals.addr,
+        d_ids.addr,
+        M as i32,
+        VOCAB_F16 as i32,
+        Some((d_mask.addr, STRIDE_F16 as i32)),
+        None,
+        &[],
+    )
+    .unwrap();
+    g.sync();
+    let got_v16 = g.download::<f32>(d_vals, M * 64);
+    let got_i16 = g.download::<i32>(d_ids, M * 64);
+    for r in 0..M {
+        let row_f16_as_f32: Vec<f32> = logits_f16[r * VOCAB_F16..(r + 1) * VOCAB_F16]
+            .iter()
+            .map(|&bits| half::f16::from_bits(bits).to_f32())
+            .collect();
+        let (rv, ri) = ref_masked_topk64(
+            &row_f16_as_f32,
+            &mask_f16[r * STRIDE_F16..(r + 1) * STRIDE_F16],
+        );
+        assert_eq!(&got_i16[r * 64..(r + 1) * 64], &ri[..], "f16 row {r} ids");
+        assert_eq!(&got_v16[r * 64..(r + 1) * 64], &rv[..], "f16 row {r} vals");
     }
     g.finish();
 }

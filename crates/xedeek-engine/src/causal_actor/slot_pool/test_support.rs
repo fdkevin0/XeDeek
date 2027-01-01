@@ -1,14 +1,18 @@
 //! In-memory fake backend and request builders for offline `SlotPool` unit tests.
 
+use std::sync::Arc;
+
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::api::{
     GenMetrics, GenerateRequest, InferenceError, MultimodalEmbedding, MultimodalSpanKey,
     PromptCachePlan, TokenBatch,
 };
-use xedeek_runtime::sampler::{SamplingParams, TokenSampler};
+use xedeek_runtime::sampler::{
+    ResponseFormatMode, SamplingParams, StructuredOutputMask, TokenSampler,
+};
 
-use crate::causal_target::PrefixRestore;
+use crate::causal_target::{PrefixRestore, StructuredOutputCache};
 use crate::kv::paged::MultiSlotPagePool;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::EngineError;
@@ -29,6 +33,9 @@ pub(crate) struct FakeBatchBackend {
     pub(crate) active_multimodal: Vec<Option<usize>>,
     pub(crate) slot_policies: Vec<DraftPolicy>,
     pub(crate) drafter_wrong_after: Option<usize>,
+    pub(crate) structured_cache: StructuredOutputCache,
+    pub(crate) masked_batches: Vec<(usize, Vec<u32>)>,
+    pub(crate) scripted_logits: Vec<f32>,
 }
 
 impl FakeBatchBackend {
@@ -44,7 +51,15 @@ impl FakeBatchBackend {
             active_multimodal: vec![None; max_slots],
             slot_policies: vec![DraftPolicy::None; max_slots],
             drafter_wrong_after: None,
+            structured_cache: StructuredOutputCache::new(),
+            masked_batches: Vec::new(),
+            scripted_logits: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_vocab(&mut self, vocab: Vec<Vec<u8>>, logits: Vec<f32>) {
+        self.structured_cache.set_vocab_pieces(Arc::new(vocab));
+        self.scripted_logits = logits;
     }
 }
 
@@ -155,11 +170,20 @@ impl BatchSlotBackend for FakeBatchBackend {
         toks: &[i32],
         pos_start: usize,
         _compute_logits: bool,
-        _want_logits: bool,
+        want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         self.kv.ensure_tokens(slot, pos_start + toks.len())?;
         self.prefill_chunks.push((slot, pos_start, toks.len()));
-        Ok((100 + slot as i32, None))
+        let logits =
+            (want_logits && !self.scripted_logits.is_empty()).then(|| self.scripted_logits.clone());
+        Ok((100 + slot as i32, logits))
+    }
+    fn create_structured_mask(
+        &mut self,
+        mode: &ResponseFormatMode,
+        eos_id: i32,
+    ) -> Result<Option<StructuredOutputMask>, EngineError> {
+        self.structured_cache.create_mask(mode, eos_id)
     }
     fn decode_batch_slots(
         &mut self,
@@ -173,6 +197,47 @@ impl BatchSlotBackend for FakeBatchBackend {
             rec.push((inp.slot_id, inp.tok_id, inp.pos));
             out_topk_vals[bi * LM_VERIFY_TOPK] = 10.0;
             out_topk_ids[bi * LM_VERIFY_TOPK] = inp.tok_id + 1;
+        }
+        self.decode_batches.push(rec);
+        Ok(())
+    }
+    fn decode_batch_slots_masked(
+        &mut self,
+        inputs: &[DecodeBatchItem],
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        let mut mask_buf = Vec::new();
+        let Some(stride) = prepare_mask(&mut mask_buf) else {
+            return self.decode_batch_slots(inputs, out_topk_vals, out_topk_ids);
+        };
+        self.masked_batches.push((stride, mask_buf.clone()));
+        let mut rec = Vec::with_capacity(inputs.len());
+        for (bi, inp) in inputs.iter().enumerate() {
+            self.kv.ensure_tokens(inp.slot_id, inp.pos + 1)?;
+            rec.push((inp.slot_id, inp.tok_id, inp.pos));
+            let base = bi * LM_VERIFY_TOPK;
+            out_topk_vals[base..base + LM_VERIFY_TOPK].fill(f32::NEG_INFINITY);
+            out_topk_ids[base..base + LM_VERIFY_TOPK].fill(-1);
+            let row_mask = &mask_buf[bi * stride..(bi + 1) * stride];
+            if row_mask.iter().all(|&w| w == u32::MAX) || self.scripted_logits.is_empty() {
+                out_topk_vals[base] = 10.0;
+                out_topk_ids[base] = inp.tok_id + 1;
+                continue;
+            }
+            let mut cands: Vec<(f32, i32)> = self
+                .scripted_logits
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| ((row_mask[i >> 5] >> (i & 31)) & 1) != 0)
+                .map(|(i, &v)| (v, i as i32))
+                .collect();
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (k, &(v, id)) in cands.iter().take(LM_VERIFY_TOPK).enumerate() {
+                out_topk_vals[base + k] = v;
+                out_topk_ids[base + k] = id;
+            }
         }
         self.decode_batches.push(rec);
         Ok(())

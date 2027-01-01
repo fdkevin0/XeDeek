@@ -673,6 +673,26 @@ impl CausalTarget for CompiledEngine {
         })
     }
 
+    fn decode_one_masked_topk64(
+        &mut self,
+        tok: i32,
+        pos: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        self.run_with_step_delta(&[0], false, 0, |e| {
+            e.forward_single_decode_masked_topk64(
+                tok,
+                pos,
+                prepare_mask,
+                out_topk_vals,
+                out_topk_ids,
+            )
+        })?;
+        Ok(true)
+    }
+
     fn decode_batch_topk64(
         &mut self,
         slots: &[usize],
@@ -683,6 +703,27 @@ impl CausalTarget for CompiledEngine {
     ) -> Result<(), EngineError> {
         self.run_with_step_delta(slots, false, 0, |e| {
             e.forward_batch_decode(slots, tokens, positions, out_topk_vals, out_topk_ids)
+        })
+    }
+
+    fn decode_batch_topk64_masked(
+        &mut self,
+        slots: &[usize],
+        tokens: &[i32],
+        positions: &[usize],
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.run_with_step_delta(slots, false, 0, |e| {
+            e.forward_batch_decode_masked(
+                slots,
+                tokens,
+                positions,
+                prepare_mask,
+                out_topk_vals,
+                out_topk_ids,
+            )
         })
     }
 

@@ -206,8 +206,9 @@ impl DecodeScratch {
                 }
             }
         } else {
-            if let Err(err) = backend.decode_batch_slots(
+            if let Err(err) = backend.decode_batch_slots_masked(
                 batch,
+                &mut |dst| prepare_batch_bitmasks(slots, batch, dst),
                 &mut self.topk_vals[..b * LM_VERIFY_TOPK],
                 &mut self.topk_ids[..b * LM_VERIFY_TOPK],
             ) {
@@ -239,14 +240,10 @@ impl DecodeScratch {
                 tok
             } else {
                 let r = bi * LM_VERIFY_TOPK;
-                match slot.sampler.as_mut() {
-                    Some(smp) => smp.sample_from_topk(
-                        &self.topk_vals[r..r + LM_VERIFY_TOPK],
-                        &self.topk_ids[r..r + LM_VERIFY_TOPK],
-                        &slot.recent,
-                    ),
-                    None => self.topk_ids[r],
-                }
+                slot.sample_masked_topk(
+                    &self.topk_vals[r..r + LM_VERIFY_TOPK],
+                    &self.topk_ids[r..r + LM_VERIFY_TOPK],
+                )
             };
             slot.metrics.generated.push(next_tok);
             if slot.sampler.is_some() {
@@ -275,6 +272,7 @@ impl DecodeScratch {
             }
             if cancelled
                 || slot.req.is_eos_token(next_tok)
+                || (!slot.req.has_eos() && slot.is_grammar_complete())
                 || slot.metrics.generated.len() >= slot.max_gen
                 || next_pos >= max_ctx
             {
@@ -314,6 +312,9 @@ fn try_propose_slot_spec<G>(
     let SlotPhase::Decoding { cur_tok, pos, .. } = slot.phase else {
         return None;
     };
+    if slot.has_grammar_mask() {
+        return Some(Err((cur_tok, pos)));
+    }
     let policy_k = slot.draft_policy().max_draft_k().min(MAX_VERIFY_M - 1);
     let rem_gen = slot.max_gen.saturating_sub(slot.metrics.generated.len());
     let mut avail_k = policy_k
@@ -453,4 +454,37 @@ fn record_spec_verify_stats<G>(
         stats.lookup_rounds += 1;
         stats.lookup_accepted += accepted;
     }
+}
+
+fn prepare_batch_bitmasks<G>(
+    slots: &mut [Option<ActiveSlot<G>>],
+    batch: &[DecodeBatchItem],
+    dst: &mut Vec<u32>,
+) -> Option<usize> {
+    let mut max_stride = 0usize;
+    for inp in batch {
+        if let Some(row) = slots[inp.slot_id]
+            .as_mut()
+            .and_then(ActiveSlot::active_bitmask_u32)
+        {
+            max_stride = max_stride.max(row.len());
+        }
+    }
+    if max_stride == 0 {
+        return None;
+    }
+    dst.clear();
+    dst.resize(batch.len() * max_stride, 0u32);
+    for (bi, inp) in batch.iter().enumerate() {
+        let row_dst = &mut dst[bi * max_stride..(bi + 1) * max_stride];
+        let row_src = slots[inp.slot_id]
+            .as_mut()
+            .and_then(ActiveSlot::active_bitmask_u32);
+        if let Some(words) = row_src {
+            row_dst[..words.len()].copy_from_slice(words);
+        } else {
+            row_dst.fill(u32::MAX);
+        }
+    }
+    Some(max_stride)
 }

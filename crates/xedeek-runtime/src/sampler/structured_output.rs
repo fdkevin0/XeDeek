@@ -164,6 +164,9 @@ pub enum StructuredOutputError {
     /// Vocabulary or `llguidance` parser initialization failed.
     #[error("structured output initialization failed: {0}")]
     InitFailed(String),
+    /// Rolling back grammar/fence history failed.
+    #[error("structured output rollback failed: {0}")]
+    RollbackFailed(String),
 }
 
 fn build_json_schema_init(schema: &Value) -> Result<GrammarInit, StructuredOutputError> {
@@ -329,8 +332,7 @@ impl StructuredOutputFactory {
                     None if fence.budget_tokens.is_some() => self.unconstrained_mask(),
                     None => return Ok(None),
                 };
-                mask.with_think_fence(*fence, Arc::clone(&self.think_allowed))
-                    .map(Some)
+                mask.with_think_fence(*fence, &self.think_allowed).map(Some)
             }
         }
     }
@@ -339,8 +341,11 @@ impl StructuredOutputFactory {
         StructuredOutputMask {
             matcher: None,
             next_mask: None,
-            think_allowed: None,
+            optional_think_mask: None,
+            in_think_mask: None,
+            force_close_mask: None,
             phase: MaskPhase::Constrained,
+            history: Vec::new(),
             vocab_len: self.vocab_len,
             real_eos: self.real_eos,
             tok_eos: self.tok_eos,
@@ -361,15 +366,19 @@ impl StructuredOutputFactory {
         if let Some(err) = matcher.get_error() {
             return Err(StructuredOutputError::InitFailed(err));
         }
-        let next_mask = matcher
+        let mut next_mask = matcher
             .compute_mask_or_eos()
             .map_err(|err| StructuredOutputError::InitFailed(err.to_string()))?;
         let complete = StructuredOutputMask::compute_complete(&matcher, &next_mask, self.tok_eos);
+        sanitize_mask(&mut next_mask, self.real_eos, self.tok_eos);
         Ok(StructuredOutputMask {
             matcher: Some(matcher),
             next_mask: Some(next_mask),
-            think_allowed: None,
+            optional_think_mask: None,
+            in_think_mask: None,
+            force_close_mask: None,
             phase: MaskPhase::Constrained,
+            history: Vec::new(),
             vocab_len: self.vocab_len,
             real_eos: self.real_eos,
             tok_eos: self.tok_eos,
@@ -413,6 +422,25 @@ impl StructuredOutputFactory {
     }
 }
 
+fn sanitize_mask(mask: &mut SimpleVob, real_eos: Option<u32>, tok_eos: u32) {
+    if real_eos.is_none() {
+        mask.disallow_token(tok_eos);
+    }
+}
+
+fn fill_all_allowed_row(dst: &mut [u32], vocab_len: usize) {
+    let full_words = vocab_len / 32;
+    dst[..full_words].fill(u32::MAX);
+    let rem = vocab_len % 32;
+    let tail_start = full_words + usize::from(rem > 0);
+    if rem > 0 {
+        dst[full_words] = (1u32 << rem) - 1;
+    }
+    if tail_start < dst.len() {
+        dst[tail_start..].fill(0);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaskPhase {
     AwaitingOptionalThink {
@@ -429,14 +457,24 @@ enum MaskPhase {
     Constrained,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MaskStepRecord {
+    prev_phase: MaskPhase,
+    prev_complete: bool,
+    matcher_consumed: bool,
+}
+
 /// Vocabulary-aware logit masker enforcing RFC 8259 `json_object`, JSON Schema Draft 2020-12,
 /// or Lark grammar structured outputs via [`llguidance`], optionally preceded by a `[THINK]...[/THINK]`
 /// or `<think>...</think>` reasoning span with an optional token budget.
 pub struct StructuredOutputMask {
     matcher: Option<Matcher>,
     next_mask: Option<SimpleVob>,
-    think_allowed: Option<Arc<SimpleVob>>,
+    optional_think_mask: Option<SimpleVob>,
+    in_think_mask: Option<SimpleVob>,
+    force_close_mask: Option<SimpleVob>,
     phase: MaskPhase,
+    history: Vec<MaskStepRecord>,
     vocab_len: usize,
     real_eos: Option<u32>,
     tok_eos: u32,
@@ -459,10 +497,28 @@ impl StructuredOutputMask {
         matcher.is_stopped() || (mask.is_allowed(tok_eos) && mask.num_set() == 1)
     }
 
+    fn active_vob(&self) -> Option<&SimpleVob> {
+        match self.phase {
+            MaskPhase::Constrained => self.next_mask.as_ref(),
+            MaskPhase::AwaitingOptionalThink { .. } => self.optional_think_mask.as_ref(),
+            MaskPhase::InThinking {
+                budget_tokens,
+                think_tokens,
+                ..
+            } => {
+                if budget_tokens.is_some_and(|limit| think_tokens >= limit) {
+                    self.force_close_mask.as_ref()
+                } else {
+                    self.in_think_mask.as_ref()
+                }
+            }
+        }
+    }
+
     fn with_think_fence(
         mut self,
         fence: ThinkFence,
-        think_allowed: Arc<SimpleVob>,
+        think_allowed: &SimpleVob,
     ) -> Result<Self, StructuredOutputError> {
         if (fence.close_id as usize) >= self.vocab_len || self.real_eos == Some(fence.close_id) {
             return Err(StructuredOutputError::InitFailed(format!(
@@ -480,6 +536,20 @@ impl StructuredOutputMask {
                 )));
             }
         }
+        let mut in_think = think_allowed.clone();
+        in_think.allow_token(fence.close_id);
+        if let Some(open_id) = fence.open_id {
+            in_think.disallow_token(open_id);
+        }
+        sanitize_mask(&mut in_think, self.real_eos, self.tok_eos);
+        self.in_think_mask = Some(in_think);
+
+        if fence.budget_tokens.is_some() {
+            let mut force_close = SimpleVob::alloc(self.vocab_len);
+            force_close.allow_token(fence.close_id);
+            self.force_close_mask = Some(force_close);
+        }
+
         self.phase = if fence.initially_in_think {
             MaskPhase::InThinking {
                 open_id: fence.open_id,
@@ -493,13 +563,17 @@ impl StructuredOutputMask {
                     "ThinkFence requires open_id when initially_in_think is false".into(),
                 ));
             };
+            if let Some(ref next_mask) = self.next_mask {
+                let mut opt = next_mask.clone();
+                opt.allow_token(open_id);
+                self.optional_think_mask = Some(opt);
+            }
             MaskPhase::AwaitingOptionalThink {
                 open_id,
                 close_id: fence.close_id,
                 budget_tokens: fence.budget_tokens,
             }
         };
-        self.think_allowed = Some(think_allowed);
         Ok(self)
     }
 
@@ -545,64 +619,283 @@ impl StructuredOutputMask {
         StructuredOutputFactory::new(vocab_pieces, eos_id)?.json_schema_mask(schema)
     }
 
+    /// Vocabulary size covered by this mask (`0..vocab_len`).
+    #[must_use]
+    pub const fn vocab_len(&self) -> usize {
+        self.vocab_len
+    }
+
+    /// Number of packed `u32` words per bitmask row (`ceil(vocab_len / 32)`).
+    #[must_use]
+    pub const fn row_stride_u32(&self) -> usize {
+        self.vocab_len.div_ceil(32)
+    }
+
     /// Returns `true` once only EOS is valid (or EOS has already been consumed).
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         matches!(self.phase, MaskPhase::Constrained) && self.complete
     }
 
+    /// Returns the packed little-endian `u32` bitmask slice (`ceil(vocab_len / 32)` words) for
+    /// the current decoding state, or `None` when the current state is unconstrained.
+    ///
+    /// Bit `tok & 31` of word `tok >> 5` is `1` iff `tok < vocab_len` is permitted under the
+    /// exact same rules as [`Self::mask_logits`]; all bits `>= vocab_len` are `0`.
+    #[must_use]
+    pub fn bitmask_u32(&self) -> Option<&[u32]> {
+        let stride = self.row_stride_u32();
+        self.active_vob().map(|vob| &vob.as_slice()[..stride])
+    }
+
+    /// Returns the number of allowed tokens in `0..vocab_len` for the current state, or `None`
+    /// when the current state is unconstrained.
+    #[must_use]
+    pub fn popcount(&self) -> Option<usize> {
+        self.active_vob().map(SimpleVob::num_set)
+    }
+
+    /// Returns the lowest allowed token ID in `0..vocab_len` when constrained, or `None` if
+    /// unconstrained or no tokens are allowed.
+    #[must_use]
+    pub fn first_allowed_token(&self) -> Option<u32> {
+        let words = self.bitmask_u32()?;
+        for (word_idx, &word) in words.iter().enumerate() {
+            if word != 0 {
+                let id = word_idx * 32 + (word.trailing_zeros() as usize);
+                return (id < self.vocab_len).then_some(id as u32);
+            }
+        }
+        None
+    }
+
+    /// Computes forced fast-forward grammar tokens without advancing state.
+    ///
+    /// Returns an empty `Vec` unless the mask is in the active `Constrained` phase with an
+    /// unfinished grammar (never forces tokens during `AwaitingOptionalThink` or `InThinking`).
+    ///
+    /// Uses `llguidance::Matcher::compute_ff_tokens()` when backed by a canonical tokenizer, and
+    /// falls back to strictly unique (`popcount == 1`, non-EOS) forced-token chains so
+    /// non-canonical BPE vocabularies remain 100% distribution-preserving.
+    #[must_use]
+    pub fn compute_ff_tokens(&mut self) -> Vec<u32> {
+        const MAX_FF_CHAIN: usize = 64;
+        if !matches!(self.phase, MaskPhase::Constrained) || self.complete {
+            return Vec::new();
+        }
+        let Some(matcher) = self.matcher.as_mut() else {
+            return Vec::new();
+        };
+        if matcher.is_stopped() {
+            return Vec::new();
+        }
+        let vocab_len = self.vocab_len;
+        let canonical: Vec<u32> = matcher
+            .compute_ff_tokens()
+            .into_iter()
+            .take_while(|&tok| (tok as usize) < vocab_len)
+            .collect();
+        if !canonical.is_empty() {
+            return canonical;
+        }
+        let mut forced = Vec::new();
+        while forced.len() < MAX_FF_CHAIN
+            && matches!(self.phase, MaskPhase::Constrained)
+            && !self.complete
+            && self.popcount() == Some(1)
+        {
+            let Some(tok) = self.first_allowed_token() else {
+                break;
+            };
+            if self.real_eos == Some(tok) || !self.advance_token(tok) {
+                break;
+            }
+            forced.push(tok);
+        }
+        if !forced.is_empty() {
+            let _ = self.rollback(forced.len());
+        }
+        forced
+    }
+
+    /// Computes forced literal bytes from `llguidance` without advancing state (returns empty
+    /// outside the active unfinished `Constrained` phase).
+    #[must_use]
+    pub fn compute_ff_bytes(&mut self) -> Vec<u8> {
+        if !matches!(self.phase, MaskPhase::Constrained) || self.complete {
+            return Vec::new();
+        }
+        let Some(matcher) = self.matcher.as_mut() else {
+            return Vec::new();
+        };
+        if matcher.is_stopped() {
+            return Vec::new();
+        }
+        matcher.compute_ff_bytes()
+    }
+
+    /// Rolls back the last `n` accepted [`Self::advance_token`] transitions losslessly across
+    /// `AwaitingOptionalThink`, `InThinking` (including `think_tokens` budget counts), and
+    /// `Constrained` grammar states.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructuredOutputError::RollbackFailed`] if `n` exceeds the recorded step history
+    /// or the underlying `llguidance` parser fails to roll back.
+    pub fn rollback(&mut self, n: usize) -> Result<(), StructuredOutputError> {
+        if n == 0 {
+            return Ok(());
+        }
+        if n > self.history.len() {
+            return Err(StructuredOutputError::RollbackFailed(format!(
+                "cannot rollback {n} tokens with only {} recorded steps",
+                self.history.len()
+            )));
+        }
+        let start = self.history.len() - n;
+        let matcher_steps = self.history[start..]
+            .iter()
+            .filter(|rec| rec.matcher_consumed)
+            .count();
+        if matcher_steps > 0 {
+            let matcher = self.matcher.as_mut().ok_or_else(|| {
+                StructuredOutputError::RollbackFailed(
+                    "missing underlying matcher for rollback".into(),
+                )
+            })?;
+            matcher
+                .rollback(matcher_steps)
+                .map_err(|err| StructuredOutputError::RollbackFailed(err.to_string()))?;
+            let mut next_mask = matcher
+                .compute_mask_or_eos()
+                .map_err(|err| StructuredOutputError::RollbackFailed(err.to_string()))?;
+            sanitize_mask(&mut next_mask, self.real_eos, self.tok_eos);
+            self.next_mask = Some(next_mask);
+        }
+        let restored = self.history[start];
+        self.history.truncate(start);
+        self.phase = restored.prev_phase;
+        self.complete = restored.prev_complete;
+        Ok(())
+    }
+
+    /// Builds a flat `[draft_tokens.len() + 1, row_stride_u32]` GPU bitmask table for parallel
+    /// `M = draft_tokens.len() + 1` speculative verification.
+    ///
+    /// Row `0` reflects the current state; row `i + 1` reflects the state after speculatively
+    /// accepting `draft_tokens[0..=i]`. Once any draft token is rejected by the mask, its row
+    /// and all subsequent rows are zero-filled. Always rolls back all speculative advances so
+    /// caller state is preserved identically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructuredOutputError::RollbackFailed`] if rolling back speculative advances
+    /// fails.
+    pub fn lookahead_bitmasks(
+        &mut self,
+        draft_tokens: &[u32],
+    ) -> Result<Vec<u32>, StructuredOutputError> {
+        let m = draft_tokens.len() + 1;
+        let stride = self.row_stride_u32();
+        let mut table = vec![0u32; m * stride];
+        let write_row = |mask: &Self, dst: &mut [u32]| {
+            if let Some(words) = mask.bitmask_u32() {
+                dst.copy_from_slice(words);
+            } else {
+                fill_all_allowed_row(dst, mask.vocab_len);
+            }
+        };
+        write_row(self, &mut table[..stride]);
+
+        let mut advanced = 0usize;
+        for (i, &tok) in draft_tokens.iter().enumerate() {
+            if !self.advance_token(tok) {
+                break;
+            }
+            advanced += 1;
+            let row_off = (i + 1) * stride;
+            write_row(self, &mut table[row_off..row_off + stride]);
+        }
+        if advanced > 0 {
+            self.rollback(advanced)?;
+        }
+        Ok(table)
+    }
+
     /// Masks every disallowed token ID in `logits` to `f32::NEG_INFINITY`.
     pub fn mask_logits(&self, logits: &mut [f32]) {
-        match self.phase {
-            MaskPhase::Constrained => {
-                let Some(next_mask) = self.next_mask.as_ref() else {
-                    return;
-                };
-                for (idx, slot) in logits.iter_mut().enumerate() {
-                    if idx >= self.vocab_len || !next_mask.is_allowed(idx as u32) {
-                        *slot = f32::NEG_INFINITY;
-                    }
-                }
-            }
-            MaskPhase::AwaitingOptionalThink { open_id, .. } => {
-                let Some(next_mask) = self.next_mask.as_ref() else {
-                    return;
-                };
-                for (idx, slot) in logits.iter_mut().enumerate() {
-                    let id = idx as u32;
-                    if idx >= self.vocab_len || (id != open_id && !next_mask.is_allowed(id)) {
-                        *slot = f32::NEG_INFINITY;
-                    }
-                }
-            }
+        let Some(active) = self.active_vob() else {
+            return;
+        };
+        let forced_close = match self.phase {
             MaskPhase::InThinking {
-                open_id,
                 close_id,
                 budget_tokens,
                 think_tokens,
-            } => {
-                if budget_tokens.is_some_and(|limit| think_tokens >= limit) {
-                    let close_idx = close_id as usize;
-                    for (idx, slot) in logits.iter_mut().enumerate() {
-                        if idx != close_idx {
-                            *slot = f32::NEG_INFINITY;
-                        } else if !slot.is_finite() {
-                            *slot = 0.0;
-                        }
-                    }
-                    return;
+                ..
+            } if budget_tokens.is_some_and(|limit| think_tokens >= limit) => {
+                Some(close_id as usize)
+            }
+            _ => None,
+        };
+        for (idx, slot) in logits.iter_mut().enumerate() {
+            if idx >= self.vocab_len || !active.is_allowed(idx as u32) {
+                *slot = f32::NEG_INFINITY;
+            } else if forced_close == Some(idx) && !slot.is_finite() {
+                *slot = 0.0;
+            }
+        }
+    }
+
+    fn record_phase_step(
+        &mut self,
+        next_phase: MaskPhase,
+        prev_phase: MaskPhase,
+        prev_complete: bool,
+        matcher_consumed: bool,
+    ) {
+        self.phase = next_phase;
+        self.history.push(MaskStepRecord {
+            prev_phase,
+            prev_complete,
+            matcher_consumed,
+        });
+    }
+
+    fn advance_matcher(
+        &mut self,
+        token_id: u32,
+        prev_phase: MaskPhase,
+        prev_complete: bool,
+        next_phase: MaskPhase,
+    ) -> bool {
+        let Some(matcher) = self.matcher.as_mut() else {
+            self.record_phase_step(next_phase, prev_phase, prev_complete, false);
+            return true;
+        };
+        let is_eos = self.real_eos == Some(token_id);
+        let did_consume = !is_eos || !matcher.is_stopped();
+        if did_consume && matcher.consume_token(token_id).is_err() {
+            return false;
+        }
+        match matcher.compute_mask_or_eos() {
+            Ok(mut mask) => {
+                self.complete = is_eos || Self::compute_complete(matcher, &mask, self.tok_eos);
+                sanitize_mask(&mut mask, self.real_eos, self.tok_eos);
+                self.next_mask = Some(mask);
+                self.record_phase_step(next_phase, prev_phase, prev_complete, did_consume);
+                true
+            }
+            Err(_) if is_eos => {
+                self.complete = true;
+                self.record_phase_step(next_phase, prev_phase, prev_complete, did_consume);
+                true
+            }
+            Err(_) => {
+                if did_consume {
+                    let _ = matcher.rollback(1);
                 }
-                let allowed = self.think_allowed.as_deref();
-                for (idx, slot) in logits.iter_mut().enumerate() {
-                    let id = idx as u32;
-                    let ok = idx < self.vocab_len
-                        && (id == close_id
-                            || (open_id != Some(id)
-                                && allowed.is_some_and(|vob| vob.is_allowed(id))));
-                    if !ok {
-                        *slot = f32::NEG_INFINITY;
-                    }
-                }
+                false
             }
         }
     }
@@ -612,78 +905,86 @@ impl StructuredOutputMask {
         if (token_id as usize) >= self.vocab_len {
             return false;
         }
-        match self.phase {
+        let prev_phase = self.phase;
+        let prev_complete = self.complete;
+        let next_phase = match self.phase {
             MaskPhase::AwaitingOptionalThink {
                 open_id,
                 close_id,
                 budget_tokens,
             } => {
                 if token_id == open_id {
-                    self.phase = MaskPhase::InThinking {
-                        open_id: Some(open_id),
-                        close_id,
-                        budget_tokens,
-                        think_tokens: 0,
-                    };
+                    self.record_phase_step(
+                        MaskPhase::InThinking {
+                            open_id: Some(open_id),
+                            close_id,
+                            budget_tokens,
+                            think_tokens: 0,
+                        },
+                        prev_phase,
+                        prev_complete,
+                        false,
+                    );
                     return true;
                 }
-                if let Some(next_mask) = self.next_mask.as_ref() {
-                    if !next_mask.is_allowed(token_id) {
-                        return false;
-                    }
+                if self
+                    .next_mask
+                    .as_ref()
+                    .is_some_and(|m| !m.is_allowed(token_id))
+                {
+                    return false;
                 }
-                self.phase = MaskPhase::Constrained;
+                MaskPhase::Constrained
             }
             MaskPhase::InThinking {
                 open_id,
                 close_id,
                 budget_tokens,
-                ref mut think_tokens,
+                think_tokens,
             } => {
                 if token_id == close_id {
-                    self.phase = MaskPhase::Constrained;
+                    self.record_phase_step(
+                        MaskPhase::Constrained,
+                        prev_phase,
+                        prev_complete,
+                        false,
+                    );
                     return true;
                 }
-                if budget_tokens.is_some_and(|limit| *think_tokens >= limit) {
+                if budget_tokens.is_some_and(|limit| think_tokens >= limit) {
                     return false;
                 }
-                let allowed = open_id != Some(token_id)
-                    && self
-                        .think_allowed
-                        .as_deref()
-                        .is_some_and(|vob| vob.is_allowed(token_id));
+                let allowed = self
+                    .in_think_mask
+                    .as_ref()
+                    .is_some_and(|vob| vob.is_allowed(token_id));
                 if allowed {
-                    *think_tokens += 1;
+                    self.record_phase_step(
+                        MaskPhase::InThinking {
+                            open_id,
+                            close_id,
+                            budget_tokens,
+                            think_tokens: think_tokens + 1,
+                        },
+                        prev_phase,
+                        prev_complete,
+                        false,
+                    );
                 }
                 return allowed;
             }
             MaskPhase::Constrained => {
-                if let Some(next_mask) = self.next_mask.as_ref() {
-                    if !next_mask.is_allowed(token_id) {
-                        return false;
-                    }
+                if self
+                    .next_mask
+                    .as_ref()
+                    .is_some_and(|m| !m.is_allowed(token_id))
+                {
+                    return false;
                 }
+                MaskPhase::Constrained
             }
-        }
-        let Some(matcher) = self.matcher.as_mut() else {
-            return true;
         };
-        let is_eos = self.real_eos == Some(token_id);
-        if (!is_eos || !matcher.is_stopped()) && matcher.consume_token(token_id).is_err() {
-            return false;
-        }
-        match matcher.compute_mask_or_eos() {
-            Ok(mask) => {
-                self.complete = is_eos || Self::compute_complete(matcher, &mask, self.tok_eos);
-                self.next_mask = Some(mask);
-                true
-            }
-            Err(_) if is_eos => {
-                self.complete = true;
-                true
-            }
-            Err(_) => false,
-        }
+        self.advance_matcher(token_id, prev_phase, prev_complete, next_phase)
     }
 }
 

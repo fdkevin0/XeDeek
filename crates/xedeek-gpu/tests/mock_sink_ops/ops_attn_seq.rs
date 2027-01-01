@@ -567,11 +567,75 @@ fn run_nemochonk_and_misc(cat: &KernelCatalog, fx: &mut Fixture) {
     );
     dispatched!(
         fx,
-        misc.gpu_topk64_logits_f16(&mut fx.sink, b[0], b[1], b[2], 4, 32_768, None, &[])
+        misc.gpu_topk64_logits_f16(&mut fx.sink, b[0], b[1], b[2], 4, 32_768, None, None, &[])
+    );
+    let last_f16_unmasked = fx.sink.launches().last().expect("f16 unmasked launch");
+    assert_eq!(
+        (
+            last_f16_unmasked.args.len(),
+            last_f16_unmasked.device_ptr(4),
+            last_f16_unmasked.scalar_i32(5),
+        ),
+        (6, Some(0), Some(0))
     );
     dispatched!(
         fx,
-        misc.gpu_topk64_logits_f32(&mut fx.sink, b[0], b[1], b[2], 4, 32_768, None, &[])
+        misc.gpu_topk64_logits_f16(
+            &mut fx.sink,
+            b[0],
+            b[1],
+            b[2],
+            4,
+            32_768,
+            Some((b[3], 1024)),
+            None,
+            &[]
+        )
+    );
+    let last_f16_masked = fx.sink.launches().last().expect("f16 masked launch");
+    assert_eq!(
+        (
+            last_f16_masked.args.len(),
+            last_f16_masked.device_ptr(4),
+            last_f16_masked.scalar_i32(5),
+        ),
+        (6, Some(b[3]), Some(1024))
+    );
+    dispatched!(
+        fx,
+        misc.gpu_topk64_logits_f32(&mut fx.sink, b[0], b[1], b[2], 4, 32_768, None, None, &[])
+    );
+    let last_f32_unmasked = fx.sink.launches().last().expect("f32 unmasked launch");
+    assert_eq!(
+        (
+            last_f32_unmasked.args.len(),
+            last_f32_unmasked.device_ptr(4),
+            last_f32_unmasked.scalar_i32(5),
+        ),
+        (6, Some(0), Some(0))
+    );
+    dispatched!(
+        fx,
+        misc.gpu_topk64_logits_f32(
+            &mut fx.sink,
+            b[0],
+            b[1],
+            b[2],
+            4,
+            32_768,
+            Some((b[3], 1024)),
+            None,
+            &[]
+        )
+    );
+    let last_f32_masked = fx.sink.launches().last().expect("f32 masked launch");
+    assert_eq!(
+        (
+            last_f32_masked.args.len(),
+            last_f32_masked.device_ptr(4),
+            last_f32_masked.scalar_i32(5),
+        ),
+        (6, Some(b[3]), Some(1024))
     );
     fx.run_noop("f16_to_f32 n=0", |s| {
         misc.f16_to_f32(s, b[0], b[1], 0, None, &[])

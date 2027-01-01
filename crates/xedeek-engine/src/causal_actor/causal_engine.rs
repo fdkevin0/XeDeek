@@ -494,11 +494,12 @@ fn run_standard_decode<T: CausalTarget>(
         ConstrainedSampler::from_cache(req.sampling.clone(), structured_cache, req.eos_id)?,
         req.prompt_ids.clone(),
     );
+    let use_masked_topk = !greedy && !requires_full_logits(&req.sampling) && sampler.has_mask();
 
     let t_dec = Instant::now();
     let mut next_argmax = None;
     if max_gen > 0 && !cancel.is_cancelled() {
-        next_argmax = Some(argmax_tok);
+        next_argmax = (!use_masked_topk).then_some(argmax_tok);
         let (mut cur_tok, first_lp) = match (!greedy, logits_opt) {
             (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, &recent),
             _ => (argmax_tok, None),
@@ -531,11 +532,33 @@ fn run_standard_decode<T: CausalTarget>(
                 metrics.cancelled = true;
                 break;
             }
-            let (raw_argmax, next_logits) = target.decode_one(cur_tok, pos, !greedy)?;
-            next_argmax = Some(raw_argmax);
-            let (next_tok, next_lp) = match (!greedy, next_logits) {
-                (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, &recent),
-                _ => (raw_argmax, None),
+            let (next_tok, next_lp) = if use_masked_topk {
+                let mut vals = [0.0f32; LM_VERIFY_TOPK];
+                let mut ids = [0i32; LM_VERIFY_TOPK];
+                if target.decode_one_masked_topk64(
+                    cur_tok,
+                    pos,
+                    &mut |dst| sampler.prepare_bitmask_row(dst),
+                    &mut vals,
+                    &mut ids,
+                )? {
+                    next_argmax = None;
+                    (sampler.sample_from_masked_topk(&vals, &ids, &recent), None)
+                } else {
+                    let (raw_argmax, next_logits) = target.decode_one(cur_tok, pos, true)?;
+                    next_argmax = Some(raw_argmax);
+                    match next_logits {
+                        Some(mut logits) => sampler.sample_with_logprob(&mut logits, &recent),
+                        None => (raw_argmax, None),
+                    }
+                }
+            } else {
+                let (raw_argmax, next_logits) = target.decode_one(cur_tok, pos, !greedy)?;
+                next_argmax = Some(raw_argmax);
+                match (!greedy, next_logits) {
+                    (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, &recent),
+                    _ => (raw_argmax, None),
+                }
             };
             metrics.generated.push(next_tok);
             recent.push(next_tok);
@@ -576,7 +599,15 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
     fn prefers_exclusive_single_request(&self, req: &GenerateRequest, queue_len: usize) -> bool {
         queue_len == 1
             && req.multimodal_inputs.is_empty()
+            && !req.sampling.response_format.is_constrained()
             && (self.spec.is_some() || self.target.has_custom_speculative())
+    }
+    fn create_structured_mask(
+        &mut self,
+        mode: &xedeek_runtime::sampler::ResponseFormatMode,
+        eos_id: i32,
+    ) -> Result<Option<xedeek_runtime::sampler::StructuredOutputMask>, EngineError> {
+        self.structured_cache.create_mask(mode, eos_id)
     }
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
         self.target.can_fit_slot(slot, total_tokens)
@@ -644,6 +675,15 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
         out_topk_vals: &mut [f32],
         out_topk_ids: &mut [i32],
     ) -> Result<(), EngineError> {
+        self.decode_batch_slots_masked(inputs, &mut |_| None, out_topk_vals, out_topk_ids)
+    }
+    fn decode_batch_slots_masked(
+        &mut self,
+        inputs: &[DecodeBatchItem],
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
         let mut slots = [0usize; MAX_VERIFY_M];
         let mut toks = [0i32; MAX_VERIFY_M];
         let mut positions = [0usize; MAX_VERIFY_M];
@@ -653,10 +693,11 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
             toks[i] = inp.tok_id;
             positions[i] = inp.pos;
         }
-        self.target.decode_batch_topk64(
+        self.target.decode_batch_topk64_masked(
             &slots[..b],
             &toks[..b],
             &positions[..b],
+            prepare_mask,
             &mut out_topk_vals[..b * LM_VERIFY_TOPK],
             &mut out_topk_ids[..b * LM_VERIFY_TOPK],
         )
@@ -751,7 +792,8 @@ impl<T: CausalTarget> EngineState<T> {
         self.target.begin_request_metrics();
         let is_multimodal = !req.multimodal_inputs.is_empty();
         let full_logits = requires_full_logits(&req.sampling);
-        if !is_multimodal {
+        let constrained = req.sampling.response_format.is_constrained();
+        if !is_multimodal && !constrained {
             let mut cb = |batch: &[i32]| {
                 send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel)
             };

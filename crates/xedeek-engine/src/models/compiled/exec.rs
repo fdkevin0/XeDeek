@@ -492,9 +492,10 @@ impl CompiledEngine {
         Ok((tok, logits))
     }
 
-    fn finish_attnres_batch_topk64(
+    fn finish_attnres_batch_topk64_masked(
         &mut self,
         b: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
@@ -502,6 +503,8 @@ impl CompiledEngine {
             self.cfg.hidden_size as usize,
             (self.cfg.active_lm_head_vocab as usize).min(INKLING_UNPADDED_VOCAB),
         );
+        let mut host_mask_words = Vec::new();
+        let host_mask_stride = prepare_mask(&mut host_mask_words);
         let ar = self
             .attn_res
             .as_mut()
@@ -528,22 +531,29 @@ impl CompiledEngine {
                 &[],
             )?;
             list.synchronize()?;
+            let row_mask =
+                host_mask_stride.and_then(|st| host_mask_words.get(row * st..(row + 1) * st));
             let mut ps: Vec<_> = cast_slice::<u8, f32>(&ar.h_logits_f32.as_bytes()[..av * 4])
                 .iter()
                 .enumerate()
+                .filter(|&(i, _)| {
+                    row_mask.is_none_or(|rm| {
+                        rm.get(i >> 5).is_some_and(|&w| ((w >> (i & 31)) & 1) != 0)
+                    })
+                })
                 .map(|(i, &v)| (v, i as i32))
                 .collect();
-            let (k, cmp) = (
-                LM_VERIFY_TOPK.min(ps.len()),
-                |a: &(f32, i32), b: &(f32, i32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)),
-            );
-            ps.select_nth_unstable_by(k.saturating_sub(1), cmp);
-            ps[..k].sort_unstable_by(cmp);
-            for (j, &(v, id)) in ps[..k].iter().enumerate() {
+            let k = LM_VERIFY_TOPK.min(ps.len());
+            let cmp = |a: &(f32, i32), b: &(f32, i32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+            if k > 0 {
+                ps.select_nth_unstable_by(k - 1, cmp);
+                ps[..k].sort_unstable_by(cmp);
+            }
+            for j in 0..LM_VERIFY_TOPK {
                 (
                     out_vals[row * LM_VERIFY_TOPK + j],
                     out_ids[row * LM_VERIFY_TOPK + j],
-                ) = (v, id);
+                ) = ps.get(j).copied().unwrap_or((f32::NEG_INFINITY, -1));
             }
         }
         Ok(())
@@ -732,11 +742,12 @@ impl CompiledEngine {
             .forward_last_token(&self.catalog, list, lm_in, want_logits)
     }
 
-    fn lm_topk64(
+    fn lm_topk64_masked(
         &mut self,
         slice: DevSlice,
         m: usize,
         row_elems: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
         vals: &mut [f32],
         ids: &mut [i32],
     ) -> Result<(), EngineError> {
@@ -745,7 +756,18 @@ impl CompiledEngine {
         self.lm_head
             .as_mut()
             .ok_or_else(|| EngineError::Runtime("missing LmHead".into()))?
-            .forward_verify_topk64(&self.catalog, list, lm_in, m, vals, ids)
+            .forward_verify_topk64_masked(&self.catalog, list, lm_in, m, prepare_mask, vals, ids)
+    }
+
+    fn lm_topk64(
+        &mut self,
+        slice: DevSlice,
+        m: usize,
+        row_elems: usize,
+        vals: &mut [f32],
+        ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.lm_topk64_masked(slice, m, row_elems, &mut |_| None, vals, ids)
     }
 
     pub(crate) fn copy_last_h_slice_d2h(
@@ -1244,16 +1266,57 @@ impl CompiledEngine {
         Ok(())
     }
 
-    pub(crate) fn forward_batch_decode(
+    pub(crate) fn forward_single_decode_masked_topk64(
         &mut self,
-        slots: &[usize],
-        tokens: &[i32],
-        positions: &[usize],
+        tok: i32,
+        pos: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
         if self.program.is_dhc() {
-            return self.forward_dhc_batch_decode(slots, tokens, positions, out_vals, out_ids);
+            return self.forward_dhc_batch_decode_masked(
+                &[0],
+                &[tok],
+                &[pos],
+                prepare_mask,
+                out_vals,
+                out_ids,
+            );
+        }
+        if self.program.is_wide_res() {
+            let _ = self.run_wide_trunk_and_readout(&[tok], pos, true, false, &[])?;
+            self.cache.last_slot_argmax[0] = None;
+            return self.lm_topk64_masked(
+                self.ws.d_norm,
+                1,
+                self.cfg.hidden_size as usize,
+                prepare_mask,
+                out_vals,
+                out_ids,
+            );
+        }
+        self.forward_batch_decode_masked(&[0], &[tok], &[pos], prepare_mask, out_vals, out_ids)
+    }
+
+    pub(crate) fn forward_batch_decode_masked(
+        &mut self,
+        slots: &[usize],
+        tokens: &[i32],
+        positions: &[usize],
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        if self.program.is_dhc() {
+            return self.forward_dhc_batch_decode_masked(
+                slots,
+                tokens,
+                positions,
+                prepare_mask,
+                out_vals,
+                out_ids,
+            );
         }
         let b = slots.len();
         if b == 0
@@ -1276,9 +1339,19 @@ impl CompiledEngine {
                 kv.ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
             }
         }
-        self.stage_tokens_embed(0, usize::MAX, tokens)?;
+        let batch = if b == 1 {
+            self.stage_tokens_embed(slots[0], positions[0], tokens)?;
+            ExecBatch::Single {
+                slot: slots[0],
+                m: 1,
+                pos_start: positions[0],
+            }
+        } else {
+            self.stage_tokens_embed(0, usize::MAX, tokens)?;
+            ExecBatch::Multi { slots, positions }
+        };
         self.run_on_compute(
-            ExecBatch::Multi { slots, positions },
+            batch,
             CompiledLmMode::AllRows,
             MoePass::Decode,
             (false, false, false),
@@ -1289,18 +1362,31 @@ impl CompiledEngine {
             let st = &mut self.cache.slots[slots[i]];
             update_l1_cached_tokens(&mut st.cached_tokens, positions[i], &tokens[i..=i]);
             st.kv_high_water = st.kv_high_water.max(positions[i] + 1);
+            self.cache.last_slot_argmax[slots[i]] = None;
         }
         self.bump_keff(b);
         if self.attn_res.is_some() {
-            return self.finish_attnres_batch_topk64(b, out_vals, out_ids);
+            return self.finish_attnres_batch_topk64_masked(b, prepare_mask, out_vals, out_ids);
         }
-        self.lm_topk64(
+        self.lm_topk64_masked(
             self.std_lm_slice(b),
             b,
             self.std_lm_row_elems(),
+            prepare_mask,
             out_vals,
             out_ids,
         )
+    }
+
+    pub(crate) fn forward_batch_decode(
+        &mut self,
+        slots: &[usize],
+        tokens: &[i32],
+        positions: &[usize],
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.forward_batch_decode_masked(slots, tokens, positions, &mut |_| None, out_vals, out_ids)
     }
 
     pub(crate) fn prefix_cache_meta(&self) -> crate::prefix_cache::store::HostCacheMeta {

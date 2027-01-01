@@ -19,6 +19,94 @@ use crate::EngineError;
 pub use crate::causal_target::LM_VERIFY_TOPK;
 const F16_NEG_INF_BITS: u16 = 0xFC00;
 
+/// Lazily allocated pinned-host + device bitmask staging buffers (`0 B` VRAM/RAM until
+/// constrained decoding executes on GPU).
+pub struct GpuBitmaskStaging {
+    ctx: L0Context,
+    d_mask: Option<DeviceBuffer>,
+    h_mask: Option<PinnedHostBuffer>,
+    scratch_words: Vec<u32>,
+}
+
+impl GpuBitmaskStaging {
+    /// Creates an empty [`GpuBitmaskStaging`] bound to `ctx`, consuming `0 B` until first upload.
+    #[must_use]
+    pub fn new(ctx: &L0Context) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            d_mask: None,
+            h_mask: None,
+            scratch_words: Vec::new(),
+        }
+    }
+
+    /// Invokes `prepare_mask` on CPU into internal scratch and, if active, packs `[m, gpu_stride]`
+    /// into pinned memory (zero-padding tail words and clearing bits `>= active_vocab`) and
+    /// enqueues an async H2D copy onto `list`.
+    ///
+    /// Returns `Ok(Some((device_addr, gpu_row_stride_u32)))` when constrained, or `Ok(None)`.
+    pub fn prepare_and_upload(
+        &mut self,
+        list: &mut ImmediateList,
+        m: usize,
+        (lm_vocab, active_vocab): (usize, usize),
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+    ) -> Result<Option<(u64, i32)>, EngineError> {
+        let Some(src_stride_u32) = prepare_mask(&mut self.scratch_words) else {
+            return Ok(None);
+        };
+        let gpu_stride = lm_vocab.div_ceil(32).max(src_stride_u32);
+        let need_src = m.saturating_mul(src_stride_u32);
+        if m == 0 || src_stride_u32 == 0 || self.scratch_words.len() < need_src {
+            return Err(EngineError::Runtime(format!(
+                "GpuBitmaskStaging invalid shape: m={m}, src_stride={src_stride_u32}, len={}",
+                self.scratch_words.len()
+            )));
+        }
+        let n_bytes = m * gpu_stride * 4;
+        let alloc_bytes = n_bytes.max(64);
+        if self.d_mask.as_ref().is_none_or(|b| b.len() < alloc_bytes) {
+            self.d_mask = Some(DeviceBuffer::alloc_aligned(&self.ctx, alloc_bytes)?);
+        }
+        if self.h_mask.as_ref().is_none_or(|b| b.len() < alloc_bytes) {
+            self.h_mask = Some(PinnedHostBuffer::alloc_aligned(&self.ctx, alloc_bytes)?);
+        }
+        let d_mask = self
+            .d_mask
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("missing d_mask".into()))?;
+        let h_mask = self
+            .h_mask
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("missing h_mask".into()))?;
+
+        let dst_words: &mut [u32] = bytemuck::cast_slice_mut(&mut h_mask.as_bytes_mut()[..n_bytes]);
+        let active_full = (active_vocab / 32).min(gpu_stride);
+        let active_rem = active_vocab % 32;
+        for r in 0..m {
+            let src = &self.scratch_words[r * src_stride_u32..(r + 1) * src_stride_u32];
+            let dst = &mut dst_words[r * gpu_stride..(r + 1) * gpu_stride];
+            let copy_n = src.len().min(gpu_stride);
+            dst[..copy_n].copy_from_slice(&src[..copy_n]);
+            if copy_n < gpu_stride {
+                dst[copy_n..].fill(0);
+            }
+            if active_full < gpu_stride {
+                if active_rem > 0 {
+                    dst[active_full] &= (1u32 << active_rem) - 1;
+                    if active_full + 1 < gpu_stride {
+                        dst[active_full + 1..].fill(0);
+                    }
+                } else {
+                    dst[active_full..].fill(0);
+                }
+            }
+        }
+        list.copy_h2d(d_mask, h_mask, n_bytes, None, &[])?;
+        Ok(Some((d_mask.device_addr(), gpu_stride as i32)))
+    }
+}
+
 const fn is_supported_lm_head_dtype(dtype: TensorDType) -> bool {
     matches!(
         dtype,
@@ -69,6 +157,7 @@ pub struct LmHeadDevice {
     h_topk_vals: PinnedHostBuffer,
     h_topk_ids: PinnedHostBuffer,
     h_top1_out: PinnedHostBuffer,
+    bitmask_staging: GpuBitmaskStaging,
     vram_bytes: u64,
 }
 
@@ -177,6 +266,7 @@ impl LmHeadDevice {
             h_topk_vals: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
             h_topk_ids: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
             h_top1_out: PinnedHostBuffer::alloc_aligned(ctx, top1_out_bytes)?,
+            bitmask_staging: GpuBitmaskStaging::new(ctx),
             vram_bytes,
         })
     }
@@ -450,6 +540,34 @@ impl LmHeadDevice {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
+        self.forward_verify_topk64_masked(
+            catalog,
+            list,
+            norm_hidden,
+            m,
+            &mut |_| None,
+            out_vals,
+            out_ids,
+        )
+    }
+
+    /// Evaluates batched LM head (`1 <= m <= max_batch`), invokes `prepare_mask` on CPU while
+    /// GPU executes the trunk + LM head GEMV, uploads the compact bitmask H2D if present, and
+    /// extracts GPU-masked Top-64 logits/IDs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched masked Top-64 LM-head dispatch with overlapped CPU bitmask callback"
+    )]
+    pub fn forward_verify_topk64_masked(
+        &mut self,
+        catalog: &KernelCatalog,
+        list: &mut ImmediateList,
+        norm_hidden: DevBufRef<'_, u16>,
+        m: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
         if m == 0 || m > self.max_batch || m > 16 {
             return Err(EngineError::Runtime(format!("LmHeadDevice invalid m={m}")));
         }
@@ -460,7 +578,14 @@ impl LmHeadDevice {
             ));
         }
         let (m_i32, v_i32) = (m as i32, self.vocab as i32);
-        if let Some(f16_addr) = self.dispatch_logits(catalog, list, norm_hidden, m_i32)? {
+        let f16_opt = self.dispatch_logits(catalog, list, norm_hidden, m_i32)?;
+        let gpu_mask = self.bitmask_staging.prepare_and_upload(
+            list,
+            m,
+            (self.vocab, self.active_vocab),
+            prepare_mask,
+        )?;
+        if let Some(f16_addr) = f16_opt {
             MiscKernels::new(catalog).gpu_topk64_logits_f16(
                 list,
                 f16_addr,
@@ -468,6 +593,7 @@ impl LmHeadDevice {
                 self.d_topk_ids.device_addr(),
                 m_i32,
                 v_i32,
+                gpu_mask,
                 None,
                 &[],
             )?;
@@ -479,6 +605,7 @@ impl LmHeadDevice {
                 self.d_topk_ids.device_addr(),
                 m_i32,
                 v_i32,
+                gpu_mask,
                 None,
                 &[],
             )?;
@@ -494,10 +621,11 @@ impl LmHeadDevice {
             .copy_from_slice(bytemuck::cast_slice(&self.h_topk_ids.as_bytes()[..n_bytes]));
         if self.active_vocab < self.vocab {
             let limit = self.active_vocab as i32;
+            let pad_id = if gpu_mask.is_some() { -1 } else { 0 };
             for (val, id) in out_vals[..need].iter_mut().zip(&mut out_ids[..need]) {
                 if *id >= limit {
                     *val = f32::NEG_INFINITY;
-                    *id = 0;
+                    *id = pad_id;
                 }
             }
         }
@@ -642,7 +770,7 @@ pub(crate) struct LmHeadWsSlices {
 #[derive(Clone, Copy)]
 pub(crate) enum TargetReadout {
     Argmax,
-    TopK64,
+    TopK64(Option<(u64, i32)>),
     Logits,
 }
 
@@ -698,17 +826,17 @@ fn dispatch_f32_readout(
         TargetReadout::Argmax => {
             misc.gpu_argmax_f32_single(list, f32_out, out, None, m, v, None, &[])
         }
-        TargetReadout::TopK64 => {
-            misc.gpu_topk64_logits_f32(list, f32_out, vals, ids, m, v, None, &[])
+        TargetReadout::TopK64(bitmask) => {
+            misc.gpu_topk64_logits_f32(list, f32_out, vals, ids, m, v, bitmask, None, &[])
         }
         TargetReadout::Logits => Ok(()),
     }
 }
 
 impl TargetLmCtx<'_> {
-    /// Dispatches arena-backed target LM head (`F16`/`Q8G128`/`MXFP8`/`Q6_K`/`Q5_K` FP32 path or
-    /// `W4`/`NVFP4` FP16 path) followed by argmax, Top-64 extraction, or FP32 logit conversion.
-    pub(crate) fn dispatch(&mut self, m: i32, readout: TargetReadout) -> Result<(), EngineError> {
+    /// Submits only the LM-head projection GEMV to `list`, returning `true` when outputs live in
+    /// `ws.logits_f32` (and `false` for `ws.logits_f16`).
+    pub(crate) fn dispatch_logits(&mut self, m: i32) -> Result<bool, EngineError> {
         let Self {
             cat,
             list,
@@ -718,14 +846,8 @@ impl TargetLmCtx<'_> {
             ws,
         } = self;
         let list: &mut ImmediateList = list;
-        let (v, f32_out, vals, ids) = (
-            lm.out_features,
-            ws.logits_f32.addr(),
-            ws.argmax_vals.addr(),
-            ws.argmax_idxs.addr(),
-        );
+        let v = lm.out_features;
         list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
-        let misc = MiscKernels::new(cat);
         if is_f32_logits_quant(lm.quant) {
             dispatch_lm_head_f32(
                 cat,
@@ -734,10 +856,10 @@ impl TargetLmCtx<'_> {
                 ws.norm.addr(),
                 lm.w.addr(),
                 lm.s.addr(),
-                f32_out,
+                ws.logits_f32.addr(),
                 (m, v, lm.in_features),
             )?;
-            dispatch_f32_readout(misc, list, ws, (m, v), readout)?;
+            Ok(true)
         } else {
             lm.linear_f16(
                 cat,
@@ -747,8 +869,39 @@ impl TargetLmCtx<'_> {
                 (ws.norm, ws.logits_f16),
                 m,
             )?;
+            Ok(false)
+        }
+    }
+
+    /// Dispatches the readout kernel (`Argmax`, `TopK64`, or `f16_to_f32` conversion) matching
+    /// `is_f32` returned by [`Self::dispatch_logits`].
+    pub(crate) fn dispatch_readout(
+        &mut self,
+        m: i32,
+        is_f32: bool,
+        readout: TargetReadout,
+    ) -> Result<(), EngineError> {
+        let Self {
+            cat,
+            list,
+            ws_arena,
+            lm,
+            ws,
+            ..
+        } = self;
+        let list: &mut ImmediateList = list;
+        let (v, f32_out, vals, ids) = (
+            lm.out_features,
+            ws.logits_f32.addr(),
+            ws.argmax_vals.addr(),
+            ws.argmax_idxs.addr(),
+        );
+        let misc = MiscKernels::new(cat);
+        if is_f32 {
+            dispatch_f32_readout(misc, list, ws, (m, v), readout)?;
+        } else {
             match readout {
-                TargetReadout::TopK64 => {
+                TargetReadout::TopK64(bitmask) => {
                     misc.gpu_topk64_logits_f16(
                         list,
                         ws.logits_f16.addr(),
@@ -756,6 +909,7 @@ impl TargetLmCtx<'_> {
                         ids,
                         m,
                         v,
+                        bitmask,
                         None,
                         &[],
                     )?;
@@ -783,6 +937,13 @@ impl TargetLmCtx<'_> {
         Ok(())
     }
 
+    /// Dispatches arena-backed target LM head (`F16`/`Q8G128`/`MXFP8`/`Q6_K`/`Q5_K` FP32 path or
+    /// `W4`/`NVFP4` FP16 path) followed by argmax, Top-64 extraction, or FP32 logit conversion.
+    pub(crate) fn dispatch(&mut self, m: i32, readout: TargetReadout) -> Result<(), EngineError> {
+        let is_f32 = self.dispatch_logits(m)?;
+        self.dispatch_readout(m, is_f32, readout)
+    }
+
     /// Runs target LM head + D2H copy + sync into `out` (shared by batch decode & verify).
     pub(crate) fn readout_batch(
         &mut self,
@@ -791,10 +952,47 @@ impl TargetLmCtx<'_> {
         out: BatchLmOut<'_>,
     ) -> Result<(), EngineError> {
         let readout = match out {
-            BatchLmOut::TopK64(..) => TargetReadout::TopK64,
+            BatchLmOut::TopK64(..) => TargetReadout::TopK64(None),
             BatchLmOut::Argmax(_) => TargetReadout::Argmax,
         };
         self.dispatch(m as i32, readout)?;
+        self.finish_batch_d2h((h_vals, h_ids), m, out)
+    }
+
+    /// Runs target LM head GEMV, invokes `prepare_mask` on CPU overlapped with GPU execution,
+    /// uploads the compact bitmask H2D if active, and extracts masked Top-64 D2H into `out`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arena-backed masked Top-64 readout with overlapped CPU bitmask upload"
+    )]
+    pub(crate) fn readout_batch_masked(
+        &mut self,
+        bitmask_staging: &mut GpuBitmaskStaging,
+        (h_vals, h_ids): (&mut PinnedHostBuffer, &mut PinnedHostBuffer),
+        m: usize,
+        active_vocab: usize,
+        prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        let is_f32 = self.dispatch_logits(m as i32)?;
+        let lm_vocab = self.lm.out_features as usize;
+        let gpu_mask = bitmask_staging.prepare_and_upload(
+            self.list,
+            m,
+            (lm_vocab, active_vocab),
+            prepare_mask,
+        )?;
+        self.dispatch_readout(m as i32, is_f32, TargetReadout::TopK64(gpu_mask))?;
+        self.finish_batch_d2h((h_vals, h_ids), m, BatchLmOut::TopK64(out_vals, out_ids))
+    }
+
+    fn finish_batch_d2h(
+        &mut self,
+        (h_vals, h_ids): (&mut PinnedHostBuffer, &mut PinnedHostBuffer),
+        m: usize,
+        out: BatchLmOut<'_>,
+    ) -> Result<(), EngineError> {
         let (arena, list, ws) = (&*self.ws_arena, &mut *self.list, self.ws);
         match &out {
             BatchLmOut::TopK64(..) => {

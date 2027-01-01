@@ -809,3 +809,266 @@ args: %json {"type":"object","properties":{"city":{"type":"string"}},"required":
     assert!(mask.is_complete());
     assert!(mask.advance_token(12));
 }
+
+fn assert_bitmask_matches_mask_logits(mask: &StructuredOutputMask, vocab_len: usize) {
+    assert_eq!(mask.vocab_len(), vocab_len);
+    assert_eq!(mask.row_stride_u32(), vocab_len.div_ceil(32));
+    let mut logits = vec![1.0f32; vocab_len];
+    mask.mask_logits(&mut logits);
+    if let Some(words) = mask.bitmask_u32() {
+        assert_eq!(words.len(), vocab_len.div_ceil(32));
+        let mut expected_pop = 0usize;
+        let mut expected_first = None;
+        for (idx, &v) in logits.iter().enumerate() {
+            let bit = ((words[idx >> 5] >> (idx & 31)) & 1) != 0;
+            assert_eq!(
+                bit,
+                v.is_finite(),
+                "bitmask mismatch vs mask_logits at token {idx}"
+            );
+            if bit {
+                expected_pop += 1;
+                if expected_first.is_none() {
+                    expected_first = Some(idx as u32);
+                }
+            }
+        }
+        for pad in vocab_len..(words.len() * 32) {
+            assert_eq!(
+                (words[pad >> 5] >> (pad & 31)) & 1,
+                0,
+                "padding bit {pad} >= vocab_len must be 0"
+            );
+        }
+        assert_eq!(mask.popcount(), Some(expected_pop));
+        assert_eq!(mask.first_allowed_token(), expected_first);
+    } else {
+        assert_eq!(mask.popcount(), None);
+        assert_eq!(mask.first_allowed_token(), None);
+        assert!(logits.iter().all(|v| v.is_finite()));
+    }
+}
+
+fn build_tool_think_vocab() -> Vec<Vec<u8>> {
+    [
+        b"[TOOL_CALLS]" as &[u8],
+        b"get_weather",
+        b"[ARGS]",
+        b"{",
+        b"\"city\"",
+        b":",
+        b"\"Paris\"",
+        b"}",
+        b"bad_text",
+        b"think",
+        b"", // 10: [THINK]
+        b"", // 11: [/THINK]
+        b"", // 12: EOS
+    ]
+    .into_iter()
+    .map(<[u8]>::to_vec)
+    .collect()
+}
+
+fn build_exact_64_vocab_without_eos() -> Vec<Vec<u8>> {
+    let mut vocab = vec![Vec::new(); 64];
+    vocab[0] = b"{".to_vec();
+    vocab[1] = b"}".to_vec();
+    vocab[2] = b"\"k\"".to_vec();
+    vocab[3] = b":".to_vec();
+    vocab[4] = b"1".to_vec();
+    vocab
+}
+
+fn assert_lookahead_rows(
+    mask: &mut StructuredOutputMask,
+    draft_tokens: &[u32],
+    expected_rows: &[Vec<u32>],
+) {
+    let snap_bits = mask.bitmask_u32().map(<[u32]>::to_vec);
+    let snap_pop = mask.popcount();
+    let snap_complete = mask.is_complete();
+    let stride = mask.row_stride_u32();
+    let table = mask
+        .lookahead_bitmasks(draft_tokens)
+        .expect("lookahead_bitmasks");
+    assert_eq!(table.len(), expected_rows.len() * stride);
+    for (r, exp) in expected_rows.iter().enumerate() {
+        assert_eq!(
+            &table[r * stride..(r + 1) * stride],
+            exp.as_slice(),
+            "lookahead row {r} mismatch"
+        );
+    }
+    assert_eq!(mask.bitmask_u32().map(<[u32]>::to_vec), snap_bits);
+    assert_eq!(mask.popcount(), snap_pop);
+    assert_eq!(mask.is_complete(), snap_complete);
+}
+
+#[test]
+fn bitmask_popcount_and_real_eos_mapping_match_mask_logits() {
+    let vocab_with_eos: Vec<Vec<u8>> = [b"{" as &[u8], b"}", b"\"a\"", b":", b"1", b"junk", b""]
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+    let mut mask = StructuredOutputMask::json_object(&vocab_with_eos, Some(6)).expect("init");
+    assert_bitmask_matches_mask_logits(&mask, 7);
+    assert_eq!(mask.popcount(), Some(1));
+    assert_eq!(mask.first_allowed_token(), Some(0));
+
+    advance_all(&mut mask, &[0, 2, 3, 4, 1]);
+    assert!(mask.is_complete());
+    assert_bitmask_matches_mask_logits(&mask, 7);
+    assert_eq!(mask.popcount(), Some(1));
+    assert_eq!(mask.first_allowed_token(), Some(6));
+
+    // Without real_eos on an exact 64-token vocab: synthetic tok_eos=64 must never leak or pad.
+    let vocab64 = build_exact_64_vocab_without_eos();
+    let mut no_eos = StructuredOutputMask::json_object(&vocab64, None).expect("no-eos 64");
+    assert_bitmask_matches_mask_logits(&no_eos, 64);
+    assert_eq!(no_eos.bitmask_u32().expect("constrained").len(), 2);
+    advance_all(&mut no_eos, &[0, 1]);
+    assert!(no_eos.is_complete());
+    assert_bitmask_matches_mask_logits(&no_eos, 64);
+    assert_eq!(no_eos.popcount(), Some(0));
+    assert_eq!(no_eos.first_allowed_token(), None);
+}
+
+#[test]
+fn compute_ff_tokens_only_forces_in_constrained_phase() {
+    let vocab = build_tool_think_vocab();
+    let factory = StructuredOutputFactory::new(&vocab, Some(12)).expect("factory");
+    let lark = r#"
+start: "[TOOL_CALLS]" "get_weather" "[ARGS]" args
+args: %json {"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+"#;
+    let fence = ThinkFence::optional(10, 11).with_budget(1);
+    let mode = ResponseFormatMode::LarkGrammar(lark.to_owned()).with_think_fence(fence);
+    let mut mask = factory.create_mask(&mode).expect("mask").expect("some");
+
+    // Never force grammar tokens in AwaitingOptionalThink or InThinking (even at budget limit).
+    assert_eq!(mask.compute_ff_tokens(), [] as [u32; 0]);
+    assert_bitmask_matches_mask_logits(&mask, vocab.len());
+    assert!(mask.advance_token(10));
+    assert_eq!(mask.compute_ff_tokens(), [] as [u32; 0]);
+    assert_bitmask_matches_mask_logits(&mask, vocab.len());
+    assert!(mask.advance_token(9));
+    assert_eq!(mask.compute_ff_tokens(), [] as [u32; 0]);
+    assert_eq!(mask.popcount(), Some(1));
+    assert_eq!(mask.first_allowed_token(), Some(11));
+
+    // Once [/THINK] closes thinking, Constrained phase computes forced tokens non-destructively.
+    assert!(mask.advance_token(11));
+    let before_bits = mask.bitmask_u32().expect("constrained").to_vec();
+    let ff1 = mask.compute_ff_tokens();
+    let ff2 = mask.compute_ff_tokens();
+    assert_ne!(ff1, [] as [u32; 0]);
+    assert_eq!(ff1, ff2);
+    assert_eq!(
+        mask.bitmask_u32().expect("unchanged"),
+        before_bits.as_slice()
+    );
+
+    advance_all(&mut mask, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(mask.is_complete());
+    assert_eq!(mask.compute_ff_tokens(), [] as [u32; 0]);
+}
+
+#[test]
+fn rollback_restores_think_fence_budget_and_grammar_losslessly() {
+    let vocab = build_tool_think_vocab();
+    let factory = StructuredOutputFactory::new(&vocab, Some(12)).expect("factory");
+    let lark = r#"
+start: "[TOOL_CALLS]" "get_weather" "[ARGS]" args
+args: %json {"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+"#;
+    let fence = ThinkFence::optional(10, 11).with_budget(1);
+    let mode = ResponseFormatMode::LarkGrammar(lark.to_owned()).with_think_fence(fence);
+    let mut mask = factory.create_mask(&mode).expect("mask").expect("some");
+
+    assert!(mask.rollback(0).is_ok());
+    assert!(mask.rollback(1).is_err());
+
+    let snap_await = mask.bitmask_u32().expect("await").to_vec();
+    assert!(mask.advance_token(10));
+    let snap_think0 = mask.bitmask_u32().expect("think0").to_vec();
+    assert!(mask.advance_token(9));
+    let snap_budget = mask.bitmask_u32().expect("budget").to_vec();
+    assert!(mask.advance_token(11));
+    let snap_grammar0 = mask.bitmask_u32().expect("grammar0").to_vec();
+    advance_all(&mut mask, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let snap_done = mask.bitmask_u32().expect("done").to_vec();
+    assert!(mask.advance_token(12));
+    assert!(mask.advance_token(12));
+
+    // Roll back duplicate EOS, first EOS, full grammar, close tag, think token, and open tag.
+    mask.rollback(2).expect("rollback eos x2");
+    assert!(mask.is_complete());
+    assert_eq!(mask.bitmask_u32().expect("done"), snap_done.as_slice());
+
+    mask.rollback(8).expect("rollback 8 grammar tokens");
+    assert!(!mask.is_complete());
+    assert_eq!(mask.bitmask_u32().expect("g0"), snap_grammar0.as_slice());
+
+    mask.rollback(1).expect("rollback close_id");
+    assert_eq!(mask.bitmask_u32().expect("budget"), snap_budget.as_slice());
+
+    mask.rollback(1).expect("rollback think token");
+    assert_eq!(mask.bitmask_u32().expect("t0"), snap_think0.as_slice());
+
+    mask.rollback(1).expect("rollback open_id");
+    assert_eq!(mask.bitmask_u32().expect("await"), snap_await.as_slice());
+
+    // Direct-skip path (AwaitingOptionalThink -> Constrained) and rollback back to optional think.
+    assert!(mask.advance_token(0));
+    mask.rollback(1).expect("rollback direct skip");
+    assert_eq!(mask.bitmask_u32().expect("await2"), snap_await.as_slice());
+    assert!(mask.advance_token(10));
+    assert_bitmask_matches_mask_logits(&mask, vocab.len());
+}
+
+#[test]
+fn lookahead_bitmasks_produces_m_rows_and_preserves_state() {
+    let vocab = build_tool_think_vocab();
+    let factory = StructuredOutputFactory::new(&vocab, Some(12)).expect("factory");
+    let lark = r#"
+start: "[TOOL_CALLS]" "get_weather" "[ARGS]" args
+args: %json {"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+"#;
+    let fence = ThinkFence::inside(Some(10), 11).with_budget(1);
+    let mode = ResponseFormatMode::LarkGrammar(lark.to_owned()).with_think_fence(fence);
+    let mut mask = factory.create_mask(&mode).expect("mask").expect("some");
+
+    // Build expected rows crossing budget-forced close -> grammar tokens.
+    let mut probe = factory.create_mask(&mode).expect("probe").expect("some");
+    let r0 = probe.bitmask_u32().expect("r0").to_vec();
+    assert!(probe.advance_token(9));
+    let r1 = probe.bitmask_u32().expect("r1").to_vec();
+    assert!(probe.advance_token(11));
+    let r2 = probe.bitmask_u32().expect("r2").to_vec();
+    assert!(probe.advance_token(0));
+    let r3 = probe.bitmask_u32().expect("r3").to_vec();
+
+    // Valid draft chain [9, 11, 0] produces 4 exact rows and preserves caller state.
+    assert_lookahead_rows(&mut mask, &[9, 11, 0], &[r0.clone(), r1.clone(), r2, r3]);
+
+    // Rejected draft token at index 1 (token 8 invalid at budget=1) zero-fills rows 2 and 3.
+    let zero_row = vec![0u32; mask.row_stride_u32()];
+    assert_lookahead_rows(
+        &mut mask,
+        &[9, 8, 11],
+        &[r0, r1, zero_row.clone(), zero_row],
+    );
+
+    // Unconstrained post-think Text mode fills all vocab bits to 1 (and padding bits to 0).
+    let text_mode =
+        ResponseFormatMode::Text.with_think_fence(ThinkFence::inside(Some(10), 11).with_budget(1));
+    let mut text_mask = factory
+        .create_mask(&text_mode)
+        .expect("text")
+        .expect("some");
+    assert!(text_mask.advance_token(11));
+    assert_eq!(text_mask.bitmask_u32(), None);
+    let all_allowed = vec![(1u32 << vocab.len()) - 1];
+    assert_lookahead_rows(&mut text_mask, &[8], &[all_allowed.clone(), all_allowed]);
+}

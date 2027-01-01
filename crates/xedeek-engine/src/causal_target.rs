@@ -1178,6 +1178,19 @@ pub trait CausalTarget: Send + 'static {
         Ok(None)
     }
 
+    /// Decodes a single token at `pos` with an optional GPU-fused logit bitmask (`prepare_mask`
+    /// runs after trunk + LM-head submission). Returns `Ok(false)` to fall back to full logits.
+    fn decode_one_masked_topk64(
+        &mut self,
+        _token_id: i32,
+        _pos: usize,
+        _prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        _out_topk_vals: &mut [f32],
+        _out_topk_ids: &mut [i32],
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     /// Executes one batched decode step (`M = slots.len() <= MAX_VERIFY_M`) across distinct active
     /// slots, writing Top-64 logits and token IDs per slot into `out_topk_vals` / `out_topk_ids`.
     fn decode_batch_topk64(
@@ -1191,6 +1204,19 @@ pub trait CausalTarget: Send + 'static {
         Err(EngineError::Runtime(
             "decode_batch_topk64 not supported".into(),
         ))
+    }
+
+    /// Executes one batched decode step (`M <= MAX_VERIFY_M`) with an optional GPU logit bitmask.
+    fn decode_batch_topk64_masked(
+        &mut self,
+        slots: &[usize],
+        tokens: &[i32],
+        positions: &[usize],
+        _prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.decode_batch_topk64(slots, tokens, positions, out_topk_vals, out_topk_ids)
     }
 
     /// Optional lock-free read-only prefix cache probe.
@@ -1402,14 +1428,11 @@ pub(crate) fn profile_causal_target_ops<T: CausalTarget>(
     )
 }
 
-/// Returns `true` when `sampling` requires full-vocabulary CPU logits on every decode step
-/// (log-probability extraction, logit bias, or grammar/think-budget decoding), bypassing Top-64 /
-/// speculative fast paths.
+/// Returns `true` when `sampling` requires full-vocabulary CPU logits (`logprobs` or `logit_bias`).
+/// Structured-output constraints use GPU-fused bitmask Top-64 and do not require full logits.
 #[must_use]
 pub fn requires_full_logits(sampling: &SamplingParams) -> bool {
-    sampling.logprobs.is_some()
-        || sampling.response_format.is_constrained()
-        || !sampling.logit_bias.is_empty()
+    sampling.logprobs.is_some() || !sampling.logit_bias.is_empty()
 }
 
 /// Per-engine cache holding vocabulary byte pieces and a lazily built [`StructuredOutputFactory`]
@@ -1462,16 +1485,49 @@ impl StructuredOutputCache {
     }
 }
 
+/// Samples a token from GPU-masked Top-64 candidates, falling back safely to the first allowed
+/// mask token or `eos_id` when all Top-64 candidate IDs are `-1` (`popcount == 0` / NaN).
+pub(crate) fn sample_masked_topk_with_fallback(
+    sampler: &mut TokenSampler,
+    mask: Option<&StructuredOutputMask>,
+    eos_id: i32,
+    topk_vals: &[f32],
+    topk_ids: &[i32],
+    recent_tokens: &[i32],
+) -> i32 {
+    if topk_ids.iter().any(|&id| id >= 0) {
+        sampler.sample_from_topk(topk_vals, topk_ids, recent_tokens)
+    } else {
+        mask.and_then(StructuredOutputMask::first_allowed_token)
+            .map_or_else(|| eos_id.max(0), |id| id as i32)
+    }
+}
+
 /// Stateful per-request CPU sampler combining optional `llguidance`-backed `json_object` /
-/// `json_schema` grammar masking, [`TokenSampler`], and numerically stable [`TokenLogprob`]
+/// `json_schema` / Lark grammar masking, [`TokenSampler`], and numerically stable [`TokenLogprob`]
 /// extraction.
 pub struct ConstrainedSampler {
     sampler: TokenSampler,
     mask: Option<StructuredOutputMask>,
+    pending_advance: Option<u32>,
     logprobs_top_k: Option<usize>,
+    eos_id: i32,
 }
 
 impl ConstrainedSampler {
+    /// Creates a [`ConstrainedSampler`] from an explicit optional [`StructuredOutputMask`].
+    #[must_use]
+    pub fn new(sampling: SamplingParams, mask: Option<StructuredOutputMask>, eos_id: i32) -> Self {
+        let logprobs_top_k = sampling.logprobs.map(usize::from);
+        Self {
+            sampler: TokenSampler::new(sampling),
+            mask,
+            pending_advance: None,
+            logprobs_top_k,
+            eos_id,
+        }
+    }
+
     /// Creates a [`ConstrainedSampler`] reusing the engine's cached [`StructuredOutputFactory`]
     /// (zero per-request `TokTrie` rebuilds) and surfacing invalid-schema errors cleanly.
     pub(crate) fn from_cache(
@@ -1480,12 +1536,48 @@ impl ConstrainedSampler {
         eos_id: i32,
     ) -> Result<Self, EngineError> {
         let mask = cache.create_mask(&sampling.response_format, eos_id)?;
-        let logprobs_top_k = sampling.logprobs.map(usize::from);
-        Ok(Self {
-            sampler: TokenSampler::new(sampling),
-            mask,
-            logprobs_top_k,
-        })
+        Ok(Self::new(sampling, mask, eos_id))
+    }
+
+    /// Returns `true` when a [`StructuredOutputMask`] is attached to this sampler.
+    #[must_use]
+    pub const fn has_mask(&self) -> bool {
+        self.mask.is_some()
+    }
+
+    /// Flushes any deferred `advance_token` call into the underlying [`StructuredOutputMask`].
+    pub fn flush_pending(&mut self) {
+        if let (Some(tok), Some(mask)) = (self.pending_advance.take(), self.mask.as_mut()) {
+            let _ = mask.advance_token(tok);
+        }
+    }
+
+    fn record_sampled_token(&mut self, tok: i32) {
+        let Some(mask) = self.mask.as_mut() else {
+            return;
+        };
+        let id = tok.max(0) as u32;
+        if self.eos_id >= 0 {
+            self.pending_advance = Some(id);
+        } else {
+            let _ = mask.advance_token(id);
+        }
+    }
+
+    /// Flushes pending grammar transitions and returns the active bitmask slice, if constrained.
+    pub fn active_bitmask_u32(&mut self) -> Option<&[u32]> {
+        self.flush_pending();
+        self.mask
+            .as_ref()
+            .and_then(StructuredOutputMask::bitmask_u32)
+    }
+
+    /// Flushes pending grammar transitions and copies the active bitmask row into `dst`.
+    pub fn prepare_bitmask_row(&mut self, dst: &mut Vec<u32>) -> Option<usize> {
+        let row = self.active_bitmask_u32()?;
+        dst.clear();
+        dst.extend_from_slice(row);
+        Some(row.len())
     }
 
     /// Masks `logits` under the active structured-output grammar (if any), samples the next token
@@ -1496,6 +1588,7 @@ impl ConstrainedSampler {
         logits: &mut [f32],
         recent_tokens: &[i32],
     ) -> (i32, Option<TokenLogprob>) {
+        self.flush_pending();
         if let Some(ref mask) = self.mask {
             mask.mask_logits(logits);
         }
@@ -1503,10 +1596,28 @@ impl ConstrainedSampler {
         let lp = self
             .logprobs_top_k
             .map(|k| compute_token_logprob(logits, tok.max(0) as u32, k));
-        if let Some(ref mut mask) = self.mask {
-            let _ = mask.advance_token(tok.max(0) as u32);
-        }
+        self.record_sampled_token(tok);
         (tok, lp)
+    }
+
+    /// Samples from GPU-masked Top-64 candidates, falling back safely if all IDs are `-1`.
+    pub fn sample_from_masked_topk(
+        &mut self,
+        topk_vals: &[f32],
+        topk_ids: &[i32],
+        recent_tokens: &[i32],
+    ) -> i32 {
+        self.flush_pending();
+        let tok = sample_masked_topk_with_fallback(
+            &mut self.sampler,
+            self.mask.as_ref(),
+            self.eos_id,
+            topk_vals,
+            topk_ids,
+            recent_tokens,
+        );
+        self.record_sampled_token(tok);
+        tok
     }
 
     /// Returns `true` when structured-output grammar masking has reached its terminal state.

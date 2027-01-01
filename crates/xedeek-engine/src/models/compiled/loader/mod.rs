@@ -783,6 +783,7 @@ impl CompiledEngine {
                 .then_some(i)
             })
             .collect();
+        let bitmask_staging = crate::lm_head::GpuBitmaskStaging::new(&ctx);
         let mut engine = args!(Self;
             model_name: model_name, model_dir: model_path.to_path_buf(),
             effective_weight_precision: parts.effective_weight_precision,
@@ -797,7 +798,7 @@ impl CompiledEngine {
             planes: args!(CompiledStatePlanes; gdn: sb.gdn_planes, mamba2: sb.mamba2_planes, ple: sb.ple_plane, qsa_k_idx: sb.qsa_k_idx_planes, gdp: sb.gdp_planes, dsa: sb.dsa_planes, mtp_dsa: sb.mtp_dsa_plane),
             ws: ws, nvfp4_seq: parts.nvfp4_seq, static_bufs: parts.static_bufs, h_embed_stage: h_embed_stage,
             h_ple_emb: h_ple_emb, h_out_tok: h_out_tok, h_logits: h_logits, lbl_ws: None,
-            batch_scratch: parts.batch_scratch, gdn_rec_alt: None, gdn_rec_swapped: false,
+            batch_scratch: parts.batch_scratch, bitmask_staging: bitmask_staging, gdn_rec_alt: None, gdn_rec_swapped: false,
             slot_tok_hist: vec![[0, 0]; max_slots],
             moe: args!(CompiledMoeState; exec: parts.moe_exec, layer_indices: moe_layer_indices, top_p: moe_top_p,
                 min_k: moe_min_k as i32, total_layer_tokens: 0, hot_order_path: parts.hot_order_path),

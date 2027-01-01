@@ -7,7 +7,7 @@ use xedeek_runtime::api::{
     GenMetrics, GenerateRequest, InferenceError, MultimodalEmbedding, MultimodalSpanKey,
     PromptCachePlan, TokenBatch,
 };
-use xedeek_runtime::sampler::{DraftDist, TokenSampler};
+use xedeek_runtime::sampler::{DraftDist, ResponseFormatMode, StructuredOutputMask, TokenSampler};
 
 use crate::causal_target::{requires_full_logits, PrefixRestore, MAX_VERIFY_M};
 use crate::lm_head::LM_VERIFY_TOPK;
@@ -291,7 +291,7 @@ pub struct PendingRequest<G> {
 }
 
 impl<G> PendingRequest<G> {
-    /// Returns `true` when full-vocabulary logits are required (logprobs or structured grammar).
+    /// Returns `true` when full-vocabulary logits are required (`logprobs` or `logit_bias`).
     #[must_use]
     pub fn requires_exclusive_slot(&self) -> bool {
         requires_full_logits(&self.req.sampling)
@@ -378,6 +378,15 @@ pub trait BatchSlotBackend {
         compute_logits: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError>;
+    /// Builds an optional per-slot [`StructuredOutputMask`] reusing the backend's cached
+    /// `TokTrie` factory (`Ok(None)` when unconstrained or no vocabulary pieces are registered).
+    fn create_structured_mask(
+        &mut self,
+        _mode: &ResponseFormatMode,
+        _eos_id: i32,
+    ) -> Result<Option<StructuredOutputMask>, EngineError> {
+        Ok(None)
+    }
     /// Runs batched `M = inputs.len()` standard `k = 1` decode across active decoding slots.
     fn decode_batch_slots(
         &mut self,
@@ -385,6 +394,17 @@ pub trait BatchSlotBackend {
         out_topk_vals: &mut [f32],
         out_topk_ids: &mut [i32],
     ) -> Result<(), EngineError>;
+    /// Runs batched `M = inputs.len()` standard `k = 1` decode with an optional per-row GPU
+    /// bitmask prepared via `prepare_mask` after GPU trunk/LM-head submission.
+    fn decode_batch_slots_masked(
+        &mut self,
+        inputs: &[DecodeBatchItem],
+        _prepare_mask: &mut dyn FnMut(&mut Vec<u32>) -> Option<usize>,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.decode_batch_slots(inputs, out_topk_vals, out_topk_ids)
+    }
     /// Optional single-slot greedy decode fast path.
     fn decode_single_slot_greedy(&mut self, inp: DecodeBatchItem) -> Result<i32, EngineError> {
         let mut vals = [0.0f32; LM_VERIFY_TOPK];

@@ -526,6 +526,7 @@ impl EmbeddedMtpRunner {
                     1,
                     vocab,
                     None,
+                    None,
                     &[],
                 )?;
                 let (vals_s, raw_ids) = sync_topk_host(&mut self.s, list, nb, nb)?;
