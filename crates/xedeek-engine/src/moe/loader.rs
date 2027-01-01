@@ -219,13 +219,18 @@ pub(crate) fn alloc_hot_experts_with_gs_stride(
 ) -> Result<HotExpertSlices, EngineError> {
     let b = |c, per| if c { hot_cap * per } else { 0 };
     let h = hot_cap > 0;
+    let has_gs = |q: ExpertQuant| {
+        q.to_tensor_dtype()
+            .quant_spec()
+            .is_some_and(|s| s.has_global_scale)
+    };
     Ok(HotExpertSlices {
         gu_qw: p.alloc_slice(b(h, lens.gu_qw))?,
         gu_sc: p.alloc_slice(b(h, lens.gu_sc))?,
         dn_qw: p.alloc_slice(b(h, lens.dn_qw))?,
         dn_sc: p.alloc_slice(b(h, lens.dn_sc))?,
-        gu_gs: p.alloc_slice(b(h && gu_q == ExpertQuant::Nvfp4G16, gu_gs_stride * 4))?,
-        dn_gs: p.alloc_slice(b(h && dn_q == ExpertQuant::Nvfp4G16, 4))?,
+        gu_gs: p.alloc_slice(b(h && has_gs(gu_q), gu_gs_stride * 4))?,
+        dn_gs: p.alloc_slice(b(h && has_gs(dn_q), 4))?,
     })
 }
 

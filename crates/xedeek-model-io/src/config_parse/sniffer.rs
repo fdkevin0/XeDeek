@@ -887,10 +887,9 @@ fn probe_model_quant(
             .and_then(|b| catalog.probe_quant(b))
             .map_or(TensorDType::Q8_0, |q| q.resolve_dtype(TensorDType::Q8_0)),
         default_linear: match linear_probe {
-            Some(ProbedQuant::PreQuant(TensorDType::Nvfp4G16)) => WeightQuant::Nvfp4G16,
-            Some(ProbedQuant::PreQuant(TensorDType::Mxfp8G32)) => WeightQuant::Mxfp8G32,
-            Some(ProbedQuant::PreQuant(TensorDType::Fp8E4M3)) => WeightQuant::Fp8E4M3,
-            Some(ProbedQuant::PreQuant(TensorDType::Q8_0)) => WeightQuant::Q8G128,
+            Some(ProbedQuant::PreQuant(dt)) => {
+                WeightQuant::from_tensor_dtype(dt).unwrap_or(WeightQuant::W4A16G128)
+            }
             _ => WeightQuant::W4A16G128,
         },
     }

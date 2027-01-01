@@ -658,7 +658,7 @@ fn verify_dense_quant_sink_roundtrip(q: WeightQuant, expected_sub: &str) {
         )
         .unwrap();
         env.sink.append_barrier().unwrap();
-        crate::lm_head::dispatch_lm_head_f32(
+        crate::linear_dispatch::dispatch_lm_head_f32(
             &env.catalog,
             &mut env.sink,
             q,

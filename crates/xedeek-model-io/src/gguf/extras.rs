@@ -529,17 +529,14 @@ fn probe_gguf_dhc_block(
         up_name,
     )?;
     let joined = join_dense_dtype(d_dt, u_dt);
-    let dtype = match joined {
-        TensorDType::Q6K
-        | TensorDType::Q5K
-        | TensorDType::Iq4Xs
-        | TensorDType::Q3K
-        | TensorDType::Iq3Xxs
-        | TensorDType::Iq3S => TensorDType::Q8_0,
-        other => other,
+    let dtype = match joined.quant_spec() {
+        Some(spec) if spec.k_align >= 256 => TensorDType::Q8_0,
+        _ => joined,
     };
     let up_k_pad = match dtype {
-        TensorDType::Q8_0 => lowrank.next_multiple_of(128),
+        TensorDType::Q8_0 => {
+            lowrank.next_multiple_of(dtype.quant_spec().map_or(128, |s| s.k_align))
+        }
         _ => lowrank,
     };
     let has_inject = down_name.ends_with("_down_inject.weight")

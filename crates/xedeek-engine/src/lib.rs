@@ -88,7 +88,7 @@ pub use kv::{build_checkpoints, KV_PAGE_TOKENS};
 pub use linear_dispatch::cpu_dense::{
     CpuDenseOffload, HostDenseMlpBlock, HostGateUpWeight, HostLinearWeight,
 };
-pub use linear_dispatch::{LinearWeight, WeightQuant};
+pub use linear_dispatch::{LinearOutDType, LinearWeight, QuantLinearCaps, WeightQuant};
 pub use model_loader::flash_budget::{
     dhc_block_weight_bytes, estimate_vram_budget, summarize_manifest_dhc, ManifestDhcSummary,
     VramBudgetEstimate, VramBudgetParams, VRAM_ARENA_ALIGN,

@@ -441,84 +441,55 @@ impl DFlash2Runner {
                 f32_scratch: target_f32_scratch,
             }
         };
-        match lm.weights.quant() {
-            WeightQuant::F16 | WeightQuant::W4A16G128 | WeightQuant::Nvfp4G16 => {
-                let mut scope = st.workspace_arena.disjoint_scope();
-                let x = ws.norm.borrow_ref::<u16>(&mut scope, steps * h)?;
-                let out = ws
-                    .logits_f16
-                    .borrow_mut::<u16>(&mut scope, steps * (lm.vocab as usize))?;
-                lm.weights
-                    .dispatch(cat, list, x, out, TypedResidual::None, steps as i32)?;
-                Ok(DraftLogitsOut {
-                    is_f16: true,
-                    addr: ws.logits_f16.addr(),
-                    vocab_map: lm.vocab_map,
-                    vocab: lm.vocab,
-                })
-            }
-            WeightQuant::Q8G128
-            | WeightQuant::Mxfp8G32
-            | WeightQuant::Fp8E4M3
-            | WeightQuant::Q6K
-            | WeightQuant::Q5K
-            | WeightQuant::Iq4Xs
-            | WeightQuant::Q3K
-            | WeightQuant::Iq3Xxs
-            | WeightQuant::Iq3S
-                if st.has_own_lm_head =>
-            {
-                let mut scope = st.workspace_arena.disjoint_scope();
-                let x = ws.norm.borrow_ref::<u16>(&mut scope, steps * h)?;
-                let out = ws
-                    .logits_f16
-                    .borrow_mut::<u16>(&mut scope, steps * (lm.vocab as usize))?;
-                lm.weights
-                    .dispatch(cat, list, x, out, TypedResidual::None, steps as i32)?;
-                Ok(DraftLogitsOut {
-                    is_f16: true,
-                    addr: ws.logits_f16.addr(),
-                    vocab_map: lm.vocab_map,
-                    vocab: lm.vocab,
-                })
-            }
-            q @ (WeightQuant::Q8G128
-            | WeightQuant::Mxfp8G32
-            | WeightQuant::Fp8E4M3
-            | WeightQuant::Q6K
-            | WeightQuant::Q5K
-            | WeightQuant::Iq4Xs
-            | WeightQuant::Q3K
-            | WeightQuant::Iq3Xxs
-            | WeightQuant::Iq3S) => {
-                let out = lm
-                    .f32_scratch
-                    .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr()))
-                    .ok_or_else(|| {
-                        EngineError::Runtime(format!(
-                            "DFlash2 shared {q:?} LM head requires logits_f32_scratch"
-                        ))
-                    })?;
-                crate::lm_head::dispatch_lm_head_f32(
-                    cat,
-                    list,
-                    q,
-                    ws.norm.addr(),
-                    lm.weights.weight_addr(),
-                    lm.weights.scale_addr(),
-                    out,
-                    (steps as i32, lm.vocab, h as i32),
-                )?;
-                Ok(DraftLogitsOut {
-                    is_f16: false,
-                    addr: out,
-                    vocab_map: None,
-                    vocab: lm.vocab,
-                })
-            }
-            other @ WeightQuant::W4A16G32Asym => Err(EngineError::Runtime(format!(
-                "DFlash2 unsupported LM head quant {other:?}"
-            ))),
+        let q = lm.weights.quant();
+        let caps = crate::linear_dispatch::QuantLinearCaps::for_quant(q);
+        if q == WeightQuant::W4A16G32Asym {
+            return Err(EngineError::Runtime(format!(
+                "DFlash2 unsupported LM head quant {q:?}"
+            )));
+        }
+        if q == WeightQuant::F16
+            || caps.out_dtype == crate::linear_dispatch::LinearOutDType::F16
+            || st.has_own_lm_head
+        {
+            let mut scope = st.workspace_arena.disjoint_scope();
+            let x = ws.norm.borrow_ref::<u16>(&mut scope, steps * h)?;
+            let out = ws
+                .logits_f16
+                .borrow_mut::<u16>(&mut scope, steps * (lm.vocab as usize))?;
+            lm.weights
+                .dispatch(cat, list, x, out, TypedResidual::None, steps as i32)?;
+            Ok(DraftLogitsOut {
+                is_f16: true,
+                addr: ws.logits_f16.addr(),
+                vocab_map: lm.vocab_map,
+                vocab: lm.vocab,
+            })
+        } else {
+            let out = lm
+                .f32_scratch
+                .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr()))
+                .ok_or_else(|| {
+                    EngineError::Runtime(format!(
+                        "DFlash2 shared {q:?} LM head requires logits_f32_scratch"
+                    ))
+                })?;
+            crate::linear_dispatch::dispatch_lm_head_f32(
+                cat,
+                list,
+                q,
+                ws.norm.addr(),
+                lm.weights.weight_addr(),
+                lm.weights.scale_addr(),
+                out,
+                (steps as i32, lm.vocab, h as i32),
+            )?;
+            Ok(DraftLogitsOut {
+                is_f16: false,
+                addr: out,
+                vocab_map: None,
+                vocab: lm.vocab,
+            })
         }
     }
 

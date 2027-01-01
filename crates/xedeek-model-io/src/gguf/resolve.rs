@@ -5,7 +5,7 @@ use bytemuck::cast_slice;
 use rayon::prelude::*;
 use xedeek_core::quant::f32_to_f16_bits;
 use xedeek_core::quant::w4a16_g32_asym::interleave_w4a16_g32_asym_gate_up;
-use xedeek_core::TensorDType;
+use xedeek_core::{TensorDType, WeightQuant};
 
 use super::config::{dense_ggml_target_dtype_for_family, join_dense_dtype, GgufArchMeta};
 use super::dequant::{
@@ -501,26 +501,22 @@ fn split_indexer_qk_layer(key: &str, meta: &GgufArchMeta) -> Option<usize> {
     (clean == "self_attn.indexer.index_qk_proj").then_some(l)
 }
 
-const fn is_native_k256_dense(dt: TensorDType) -> bool {
-    matches!(
-        dt,
-        TensorDType::Q6K
-            | TensorDType::Q5K
-            | TensorDType::Iq4Xs
-            | TensorDType::Q3K
-            | TensorDType::Iq3Xxs
-            | TensorDType::Iq3S
-    )
+fn is_native_k256_dense(dt: TensorDType) -> bool {
+    WeightQuant::from_tensor_dtype(dt).is_ok() && dt.quant_spec().is_some_and(|s| s.k_align >= 256)
 }
 
-const fn align_gguf_dense_target(dt: TensorDType, cols: usize) -> TensorDType {
-    if is_native_k256_dense(dt) && !cols.is_multiple_of(256) {
-        if cols.is_multiple_of(128) {
+fn align_gguf_dense_target(dt: TensorDType, cols: usize) -> TensorDType {
+    let Some(spec) = dt.quant_spec() else {
+        return dt;
+    };
+    let q8_align = TensorDType::Q8_0.quant_spec().map_or(128, |s| s.k_align);
+    if is_native_k256_dense(dt) && !cols.is_multiple_of(spec.k_align) {
+        if cols.is_multiple_of(q8_align) {
             TensorDType::Q8_0
         } else {
             TensorDType::F16
         }
-    } else if matches!(dt, TensorDType::Q8_0) && !cols.is_multiple_of(128) {
+    } else if matches!(dt, TensorDType::Q8_0) && !cols.is_multiple_of(spec.k_align) {
         TensorDType::F16
     } else {
         dt
@@ -1301,7 +1297,9 @@ pub fn load_gguf_dynamic_hc(
         )));
     }
     let up_k_pad = match target_dtype {
-        TensorDType::Q8_0 => lr.next_multiple_of(128),
+        TensorDType::Q8_0 => {
+            lr.next_multiple_of(target_dtype.quant_spec().map_or(128, |s| s.k_align))
+        }
         _ => lr,
     };
     let (down_res, up_res) = rayon::join(

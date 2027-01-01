@@ -5,7 +5,7 @@
 //! eviction overhead, and drafter strategy. Used to gate negative-ROI (`< 1.0x`) speculative
 //! paths in automatic mode while still allowing explicit `--spec` overrides.
 
-use xedeek_core::{ModelConfig, ModelFamily, TensorDType};
+use xedeek_core::{ModelConfig, ModelFamily, ScaleKind, TensorDType};
 use xedeek_gpu::GpuArchSpec;
 use xedeek_sys::HardwareProfile;
 
@@ -202,31 +202,40 @@ fn effective_active_layer_count(cfg: &ModelConfig) -> usize {
     }
 }
 
-/// Rational bytes-per-parameter `(num, den)` including quantization scales.
+/// Rational bytes-per-parameter `(num, den)` derived directly from [`xedeek_core::QuantSpec`].
 const fn bytes_per_param_ratio(dtype: Option<TensorDType>) -> (u64, u64) {
+    // Canonical reference tile `[16, 256]` is divisible by every format's `tile_n` and `k_block`.
+    const REF_N: usize = 16;
+    const REF_K: usize = 256;
+    const REF_PARAMS: u64 = (REF_N * REF_K) as u64;
     match dtype {
-        Some(TensorDType::F32 | TensorDType::U32) => (4, 1),
-        Some(TensorDType::F16) => (2, 1),
-        Some(TensorDType::Q8_0 | TensorDType::Fp8E4M3) => (17, 16),
-        Some(TensorDType::Mxfp8G32) => (33, 32),
-        Some(TensorDType::Q6K) => (105, 128),
-        Some(TensorDType::Q5K) => (11, 16),
-        Some(TensorDType::Iq4Xs) => (17, 32),
-        Some(TensorDType::W3A16G64) => (7, 16),
-        Some(TensorDType::Q3K | TensorDType::Iq3S) => (55, 128),
-        Some(TensorDType::Iq3Xxs) => (49, 128),
-        Some(TensorDType::Q2K) => (21, 64),
-        Some(TensorDType::Iq2S) => (41, 128),
-        Some(TensorDType::Iq2Xs) => (37, 128),
-        Some(TensorDType::Q2_0) => (9, 32),
-        Some(TensorDType::Iq2Xxs) => (33, 128),
-        Some(
-            TensorDType::W4A16G128
-            | TensorDType::W4A16G32Asym
-            | TensorDType::Nvfp4G16
-            | TensorDType::Mxfp4G32,
-        )
-        | None => (9, 16),
+        None => (9, 16),
+        Some(dt) => match dt.quant_spec() {
+            Some(spec) => {
+                let qw_bytes = if spec.u32_per_tile_group == 0 {
+                    REF_N * REF_K * 2
+                } else {
+                    (REF_N / spec.tile_n) * (REF_K / spec.group_size) * spec.u32_per_tile_group * 4
+                };
+                let sc_bytes = match spec.scale_kind {
+                    ScaleKind::None => 0,
+                    ScaleKind::F16 => {
+                        (REF_N / spec.tile_n)
+                            * (REF_K / spec.group_size)
+                            * spec.scale_elems_per_tile_group
+                            * 2
+                    }
+                    ScaleKind::U8 => {
+                        (REF_N / spec.tile_n)
+                            * (REF_K / spec.group_size)
+                            * spec.scale_elems_per_tile_group
+                    }
+                    ScaleKind::F32PerChannel => REF_N * 4,
+                };
+                ((qw_bytes + sc_bytes) as u64, REF_PARAMS)
+            }
+            None => (4, 1),
+        },
     }
 }
 

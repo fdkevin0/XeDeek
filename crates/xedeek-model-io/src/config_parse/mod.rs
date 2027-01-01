@@ -10,7 +10,6 @@ pub mod sniffer;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{
     AttnBias, AttnGateType, Mamba2Config, ModelConfig, ModelFamily, MoeConfig, MtpConfig,
     NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, NemotronHLayerKind,
@@ -593,7 +592,6 @@ fn probe_dhc_meta(
         return Ok(None);
     };
     let lowrank = if lr_raw > 0 { lr_raw } else { default_lowrank };
-    let up_k_pad = align_up_u64(lowrank as u64, W4A16G128Spec::GROUP_SIZE as u64) as usize;
     let up_prefix = format!("{hc_prefix}.input_mix_weight_up");
     // `dhc4_fused_2k` shares one format across `down` and `up`; only keep W4 when the whole block
     // is pre-quantized (or `up` is absent in header-only fixtures) so BF16 weights never degrade.
@@ -605,6 +603,8 @@ fn probe_dhc_meta(
     } else {
         TensorDType::Q8_0
     };
+    let k_align = dtype.quant_spec().map_or(1, |s| s.k_align) as u64;
+    let up_k_pad = align_up_u64(lowrank as u64, k_align) as usize;
     let has_inject = check_inject && loader.has(&format!("{hc_prefix}.block_inject_weight.weight"));
     Ok(Some(HfDynamicHcMeta {
         dtype,
@@ -1139,8 +1139,8 @@ fn parse_inkling_manifest(
     let loop_cfg = tcfg.loop_config.as_ref();
     let unpadded = tcfg.unpadded_vocab_size.unwrap_or(cfg.vocab_size);
     if is_real_inkling2 && unpadded < cfg.vocab_size {
-        cfg.active_lm_head_vocab =
-            align_up_u64(u64::from(unpadded), W4A16G128Spec::TILE_N as u64) as u32;
+        let tile_n = TensorDType::W4A16G128.quant_spec().map_or(16, |s| s.tile_n) as u64;
+        cfg.active_lm_head_vocab = align_up_u64(u64::from(unpadded), tile_n) as u32;
     }
     cfg.intermediate_size = moe_inter;
     let n_layers = cfg.num_hidden_layers;
@@ -1663,7 +1663,8 @@ fn parse_nemotron_h_manifest(
     };
     cfg.validate()?;
 
-    let lm_fb = if cfg.hidden_size.is_multiple_of(128) {
+    let q8_k_align = TensorDType::Q8_0.quant_spec().map_or(128, |s| s.k_align) as u32;
+    let lm_fb = if cfg.hidden_size.is_multiple_of(q8_k_align) {
         TensorDType::Q8_0
     } else {
         TensorDType::F16

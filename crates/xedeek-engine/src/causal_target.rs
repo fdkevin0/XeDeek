@@ -1715,21 +1715,25 @@ impl ExpertByteLens {
         [self.gu_qw, self.gu_sc, self.dn_qw, self.dn_sc]
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn gu_qw_u32(self) -> usize {
         self.gu_qw / 4
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn dn_qw_u32(self) -> usize {
         self.dn_qw / 4
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn gu_sc_f16(self) -> usize {
         self.gu_sc / 2
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn dn_sc_f16(self) -> usize {
         self.dn_sc / 2
@@ -1860,7 +1864,8 @@ pub(crate) fn split_expert_bank(
 /// Static device index sequence `[0i32, 1, 2, ..., max_m]` (`(max_m + 1) * 4` bytes)
 /// enabling zero-H2D-copy NVFP4 dense Gate+Up SwiGLU dispatch on any [`ComputeSink`].
 pub(crate) struct DenseNvfp4SeqBuf {
-    buf: DeviceBuffer,
+    buf: Option<DeviceBuffer>,
+    base_addr: u64,
     max_m: usize,
 }
 
@@ -1881,17 +1886,30 @@ impl DenseNvfp4SeqBuf {
         stage.write_bytes(&bytes)?;
         list.copy_h2d(&mut buf, &stage, bytes.len(), None, &[])?;
         list.synchronize()?;
+        let base_addr = buf.device_addr();
         Ok(Self {
-            buf,
+            buf: Some(buf),
+            base_addr,
             max_m: max_m.max(1),
         })
+    }
+
+    /// Constructs a synthetic address-backed index sequence for offline `RecordingComputeSink` tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn synthetic(base_addr: u64, max_m: usize) -> Self {
+        Self {
+            buf: None,
+            base_addr,
+            max_m,
+        }
     }
 
     /// Device address of `0i32` and the contiguous `[0, 1, ..., m - 1]` sequence.
     #[inline]
     #[must_use]
-    pub(crate) fn seq_addr(&self) -> u64 {
-        self.buf.device_addr()
+    pub(crate) const fn seq_addr(&self) -> u64 {
+        self.base_addr
     }
 
     /// Device address of scalar `m as i32` (`m <= max_m`).
@@ -1903,14 +1921,14 @@ impl DenseNvfp4SeqBuf {
                 self.max_m
             )));
         }
-        Ok(self.buf.device_addr() + (m as u64) * 4)
+        Ok(self.base_addr + (m as u64) * 4)
     }
 
     /// Device VRAM bytes consumed.
     #[inline]
     #[must_use]
     pub(crate) fn vram_bytes(&self) -> u64 {
-        self.buf.len() as u64
+        self.buf.as_ref().map_or(0, |b| b.len() as u64)
     }
 }
 

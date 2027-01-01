@@ -3,11 +3,9 @@
 use std::path::Path;
 
 use serde_json::Value;
-use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
-use xedeek_core::quant::q8::Q8G128Spec;
 use xedeek_core::{
-    AttnGateType, DFlash2Config, ModelConfig, ModelFamily, MoeConfig, MtpConfig, ResidualConfig,
-    TokenMixerConfig, EAGLE3_MAX_AUX_LAYERS,
+    AttnGateType, DFlash2Config, ExpertQuant, ModelConfig, ModelFamily, MoeConfig, MtpConfig,
+    ResidualConfig, TensorDType, TokenMixerConfig, WeightQuant, EAGLE3_MAX_AUX_LAYERS,
 };
 
 use super::manifest::{
@@ -283,10 +281,8 @@ fn single_layer_mtp_expert_bytes(cfg: &ModelConfig) -> u64 {
     if e == 0 || h == 0 || inter == 0 {
         return 0;
     }
-    let expert_bytes = Nvfp4G16Spec::qweight_u32_count(2 * inter, h) * 4
-        + Nvfp4G16Spec::scale_u8_count(2 * inter, h)
-        + Nvfp4G16Spec::qweight_u32_count(h, inter) * 4
-        + Nvfp4G16Spec::scale_u8_count(h, inter);
+    let expert_bytes = ExpertQuant::Nvfp4G16.total_weight_bytes(2 * inter, h)
+        + ExpertQuant::Nvfp4G16.total_weight_bytes(h, inter);
     (e * expert_bytes) as u64
 }
 
@@ -310,16 +306,15 @@ pub(crate) fn estimate_embedded_mtp_vram(cfg: &ModelConfig) -> u64 {
     } else {
         single_layer_mtp_expert_bytes(cfg) as usize
     };
-    let q8_bytes = |n: usize, k: usize| {
-        Q8G128Spec::qweight_u32_count(n, k) * 4 + Q8G128Spec::scale_f16_count(n, k) * 2
-    };
+    let q8_align = TensorDType::Q8_0.quant_spec().map_or(128, |s| s.k_align);
+    let q8_bytes = |n: usize, k: usize| WeightQuant::Q8G128.total_weight_bytes(n, k);
     let (q_dim, qkv_dim, shared_inter) = (
         cfg.q_dim() as usize,
         cfg.qkv_dim() as usize,
         cfg.moe.shared_inter as usize,
     );
     let lowrank = (cfg.residual.hc_lowrank as usize).max(16);
-    let up_k_pad = lowrank.next_multiple_of(128);
+    let up_k_pad = lowrank.next_multiple_of(q8_align);
     let dhc = 3 * (q8_bytes(lowrank, 4 * h) + q8_bytes(4 * h, up_k_pad));
     let lm_fc_qsa = q8_bytes(v, h)
         + 2 * q8_bytes(h, h)

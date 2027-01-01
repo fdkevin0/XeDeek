@@ -7,7 +7,7 @@ use xedeek_gpu::{
 };
 
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
-use crate::moe::cold::{ColdMoeSpec, HostLayerColdExperts, MoneLayerCold};
+use crate::moe::cold::{ColdMoeSpec, ExpertBlobLayout, HostLayerColdExperts, MoneLayerCold};
 use crate::moe::kernels::PackedMoeIo;
 use crate::moe::loader::{MoeGpuCtx, PackedWaveStaging};
 use crate::moe::packs::{
@@ -128,15 +128,13 @@ impl PcieDsts<'_> {
     }
 
     pub(super) fn plane_bytes(&self, lens: ExpertByteLens, gu_gs_bytes: usize) -> [usize; 6] {
-        let (pb, a) = (lens.as_bytes_array(), self.addrs());
-        [
-            pb[0],
-            pb[1],
+        let a = self.addrs();
+        ExpertBlobLayout::from_lens(
+            lens,
             usize::from(a[2] != 0) * gu_gs_bytes,
-            pb[2],
             usize::from(a[4] != 0) * 4,
-            pb[3],
-        ]
+        )
+        .wave_plane_sizes()
     }
 
     pub(super) fn has_capacity(&self, cap: usize, eb: [usize; 6]) -> bool {
@@ -242,15 +240,17 @@ impl SplitWaveStaging {
         let wave_max_groups =
             (bank_exp * max_chunk_m.div_ceil(PREFILL_META_GROUP_STRIDE)).max(bank_exp);
         let wave_meta_bytes = moe_meta_bytes(wave_max_groups, max_chunk_m);
-        let pb = lens.as_bytes_array();
-        let eb = [
-            pb[0],
-            pb[1],
-            usize::from(gu_q == ExpertQuant::Nvfp4G16) * gu_gs_bytes,
-            pb[2],
-            usize::from(dn_q == ExpertQuant::Nvfp4G16) * 4,
-            pb[3],
-        ];
+        let has_gs = |q: ExpertQuant| {
+            q.to_tensor_dtype()
+                .quant_spec()
+                .is_some_and(|s| s.has_global_scale)
+        };
+        let eb = ExpertBlobLayout::from_lens(
+            lens,
+            usize::from(has_gs(gu_q)) * gu_gs_bytes,
+            usize::from(has_gs(dn_q)) * 4,
+        )
+        .wave_plane_sizes();
         let stride: usize = eb.iter().sum();
         let mut d_pcie_dsts: [Option<DeviceBuffer>; 6] = [None, None, None, None, None, None];
         for p in 0..6 {
@@ -299,15 +299,12 @@ impl SplitWaveStaging {
 
     pub(in crate::moe) fn can_stream(&self, lens: ExpertByteLens) -> bool {
         let exp_b = lens.total_bytes();
-        let pb = lens.as_bytes_array();
-        let eb = [
-            pb[0],
-            pb[1],
+        let eb = ExpertBlobLayout::from_lens(
+            lens,
             usize::from(self.d_pcie_dsts[2].is_some()) * self.gu_gs_bytes,
-            pb[2],
             usize::from(self.d_pcie_dsts[4].is_some()) * 4,
-            pb[3],
-        ];
+        )
+        .wave_plane_sizes();
         let stride: usize = eb.iter().sum();
         let has_cap = (0..6).filter(|&p| eb[p] > 0).all(|p| {
             self.d_pcie_dsts[p]

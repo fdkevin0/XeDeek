@@ -322,6 +322,8 @@ macro_rules! impl_try_from_u32 {
 macro_rules! impl_quant_spec_delegates {
     ($ty:ty, $role:literal, $expected:literal, { $($var:ident => ($dtype:ident, $spec:ident)),+ $(,)? }) => {
         impl $ty {
+            /// Every variant of this quantization format in canonical declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$var,)+];
             /// Authoritative [`QuantSpec`] describing this format's layout and byte sizing.
             #[inline] #[must_use]
             pub const fn spec(self) -> QuantSpec { match self { $(Self::$var => QuantSpec::$spec,)+ } }

@@ -28,86 +28,72 @@ type PackedTilePair = (Vec<u32>, Vec<u16>);
 pub fn raw_k256_descriptor(
     dtype: TensorDType,
 ) -> Option<(GgmlType, usize, usize, usize, RawK256PackFn)> {
-    Some(match dtype {
+    let spec = dtype.quant_spec()?;
+    let (ggml_ty, blk_bytes, pack_fn): (GgmlType, usize, RawK256PackFn) = match dtype {
         TensorDType::Q6K => (
             GgmlType::Q6_K,
             Q6KSpec::GGUF_BLOCK_BYTES,
-            Q6KSpec::U32_PER_TILE_GROUP,
-            Q6KSpec::SCALE_U8_PER_TILE_GROUP,
             pack_q6_k_block_into_tile,
         ),
         TensorDType::Q5K => (
             GgmlType::Q5_K,
             Q5KSpec::GGUF_BLOCK_BYTES,
-            Q5KSpec::U32_PER_TILE_GROUP,
-            Q5KSpec::SCALE_U8_PER_TILE_GROUP,
             pack_q5_k_block_into_tile,
         ),
         TensorDType::Iq4Xs => (
             GgmlType::IQ4_XS,
             Iq4XsSpec::GGUF_BLOCK_BYTES,
-            Iq4XsSpec::U32_PER_TILE_GROUP,
-            Iq4XsSpec::SCALE_U8_PER_TILE_GROUP,
             pack_iq4_xs_block_into_tile,
         ),
         TensorDType::Q3K => (
             GgmlType::Q3_K,
             Q3KSpec::GGUF_BLOCK_BYTES,
-            Q3KSpec::U32_PER_TILE_GROUP,
-            Q3KSpec::SCALE_U8_PER_TILE_GROUP,
             pack_q3_k_block_into_tile,
         ),
         TensorDType::Iq3Xxs => (
             GgmlType::IQ3_XXS,
             Iq3XxsSpec::GGUF_BLOCK_BYTES,
-            Iq3XxsSpec::U32_PER_TILE_GROUP,
-            Iq3XxsSpec::SCALE_U8_PER_TILE_GROUP,
             pack_iq3_xxs_block_into_tile,
         ),
         TensorDType::Iq3S => (
             GgmlType::IQ3_S,
             Iq3SSpec::GGUF_BLOCK_BYTES,
-            Iq3SSpec::U32_PER_TILE_GROUP,
-            Iq3SSpec::SCALE_U8_PER_TILE_GROUP,
             pack_iq3_s_block_into_tile,
         ),
         TensorDType::Q2K => (
             GgmlType::Q2_K,
             Q2KSpec::GGUF_BLOCK_BYTES,
-            Q2KSpec::U32_PER_TILE_GROUP,
-            Q2KSpec::SCALE_U8_PER_TILE_GROUP,
             pack_q2_k_block_into_tile,
         ),
         TensorDType::Q2_0 => (
             GgmlType::Q2_0,
             Q2_0Spec::GGUF_BLOCK_BYTES,
-            Q2_0Spec::U32_PER_TILE_GROUP,
-            Q2_0Spec::SCALE_U8_PER_TILE_GROUP,
             pack_q2_0_block_into_tile,
         ),
         TensorDType::Iq2Xxs => (
             GgmlType::IQ2_XXS,
             Iq2XxsSpec::GGUF_BLOCK_BYTES,
-            Iq2XxsSpec::U32_PER_TILE_GROUP,
-            Iq2XxsSpec::SCALE_U8_PER_TILE_GROUP,
             pack_iq2_xxs_block_into_tile,
         ),
         TensorDType::Iq2Xs => (
             GgmlType::IQ2_XS,
             Iq2XsSpec::GGUF_BLOCK_BYTES,
-            Iq2XsSpec::U32_PER_TILE_GROUP,
-            Iq2XsSpec::SCALE_U8_PER_TILE_GROUP,
             pack_iq2_xs_block_into_tile,
         ),
         TensorDType::Iq2S => (
             GgmlType::IQ2_S,
             Iq2SSpec::GGUF_BLOCK_BYTES,
-            Iq2SSpec::U32_PER_TILE_GROUP,
-            Iq2SSpec::SCALE_U8_PER_TILE_GROUP,
             pack_iq2_s_block_into_tile,
         ),
         _ => return None,
-    })
+    };
+    Some((
+        ggml_ty,
+        blk_bytes,
+        spec.u32_per_tile_group,
+        spec.scale_elems_per_tile_group,
+        pack_fn,
+    ))
 }
 
 /// Zero-float `TILE_N = 16, K_BLK = 256` tile streamer shared across all 11 native K-quant / IQ

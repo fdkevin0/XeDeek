@@ -209,12 +209,21 @@ fn roofline_bytes_reflect_weight_dtype_and_inkling_loop_count() {
     use xedeek_engine::policy::estimate_active_and_total_bytes_for_dtype;
 
     let dense = qwen3_8b_cfg();
+    let (act_f32, _) = estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::F32));
     let (act_f16, _) = estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::F16));
     let (act_q8, _) = estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::Q8_0));
+    let (act_q6, _) = estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::Q6K));
     let (act_w4, _) =
         estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::W4A16G128));
+    let (act_w3, _) =
+        estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::W3A16G64));
+    let (act_q2, _) = estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::Q2K));
+    assert!(act_f32 > act_f16);
     assert!(act_f16 > act_q8);
-    assert!(act_q8 > act_w4);
+    assert!(act_q8 > act_q6);
+    assert!(act_q6 > act_w4);
+    assert!(act_w4 > act_w3);
+    assert!(act_w3 > act_q2);
 
     let mut inkling_1x = inkling_2_mini_cfg();
     inkling_1x.num_hidden_layers = 24;

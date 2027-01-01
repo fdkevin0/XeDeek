@@ -1,17 +1,18 @@
-//! Shared LM head (`F16`, `W4A16G128`, `W4A16G32Asym`, `Q8_0`, `NVFP4_G16`) execution for
-//! single-token decode and `M<=16` Top-64 verify, with `-inf` masking for 64-padded vocabularies.
+//! Shared LM head execution across every [`WeightQuant`] format for single-token decode and
+//! `M<=16` Top-64 verify, routed through [`QuantLinearCaps`] and `-inf` masking for 64-padded
+//! vocabularies.
 
 use xedeek_core::TensorDType;
 use xedeek_gpu::{
-    ArgmaxTop1ProbResult, ComputeSink, DenseQuantKernels, DenseQuantLinearArgs, DevBufMut,
-    DevBufRef, DeviceArena, DeviceBuffer, GpuArgmaxTop1ProbParams, ImmediateList, KernelCatalog,
-    L0Context, L0Result, LowBitKernels, MiscKernels, PinnedHostBuffer, TypedResidual, W4a16Kernels,
+    ArgmaxTop1ProbResult, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, GpuArgmaxTop1ProbParams,
+    ImmediateList, KernelCatalog, L0Context, L0Result, MiscKernels, PinnedHostBuffer,
 };
 use xedeek_model_io::PackedLinear;
 
 use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring, DevSlice};
 use crate::linear_dispatch::{
-    dense_quant_format, lowbit_dense_format, LinearWeight, LinearWeightRef, WeightQuant,
+    dispatch_lm_head_f32, LinearOutDType, LinearWeight, LinearWeightRef, QuantLinearCaps,
+    WeightQuant,
 };
 use crate::telemetry::op_profiler::OP_TAG_LM_HEAD_ARGMAX;
 use crate::EngineError;
@@ -107,36 +108,10 @@ impl GpuBitmaskStaging {
     }
 }
 
-const fn is_supported_lm_head_dtype(dtype: TensorDType) -> bool {
-    matches!(
-        dtype,
-        TensorDType::F16
-            | TensorDType::W4A16G128
-            | TensorDType::W4A16G32Asym
-            | TensorDType::Q8_0
-            | TensorDType::Nvfp4G16
-            | TensorDType::Mxfp8G32
-            | TensorDType::Fp8E4M3
-            | TensorDType::Q6K
-            | TensorDType::Q5K
-            | TensorDType::Iq4Xs
-            | TensorDType::Q3K
-            | TensorDType::Iq3Xxs
-            | TensorDType::Iq3S
-    )
-}
-
-const fn is_f16_logits_dtype(dtype: TensorDType) -> bool {
-    matches!(
-        dtype,
-        TensorDType::W4A16G128 | TensorDType::W4A16G32Asym | TensorDType::Nvfp4G16
-    )
-}
-
-/// Shared GPU LM head supporting `F16`, `W4A16G128`, `W4A16G32Asym`, `Q8_0`, and `NVFP4_G16`
-/// weights, single-token argmax/logits, and batched `M=1..=16` Top-64 verification extraction.
+/// Shared GPU LM head supporting every [`WeightQuant`] format, single-token argmax/logits,
+/// and batched `M=1..=16` Top-64 verification extraction.
 pub struct LmHeadDevice {
-    dtype: TensorDType,
+    quant: WeightQuant,
     global_scale: f32,
     vocab: usize,
     active_vocab: usize,
@@ -183,11 +158,9 @@ impl LmHeadDevice {
         max_batch: usize,
     ) -> Result<Self, EngineError> {
         let dtype = packed.dtype();
-        if !is_supported_lm_head_dtype(dtype) {
-            return Err(EngineError::Runtime(format!(
-                "unsupported LM head dtype {dtype:?}"
-            )));
-        }
+        let quant = WeightQuant::from_tensor_dtype(dtype)
+            .map_err(|_| EngineError::Runtime(format!("unsupported LM head dtype {dtype:?}")))?;
+        let caps = QuantLinearCaps::for_quant(quant);
         let global_scale = packed.global_scale();
         let vocab = packed.rows();
         let hidden = packed.cols();
@@ -211,9 +184,10 @@ impl LmHeadDevice {
             }
             Ok(())
         })?;
+        let is_f16_logits = caps.out_dtype == LinearOutDType::F16;
         let d_pad_neg_inf = if active_vocab < vocab {
             let pad_cols = vocab - active_vocab;
-            Some(if is_f16_logits_dtype(dtype) {
+            Some(if is_f16_logits {
                 let words = vec![F16_NEG_INF_BITS; pad_cols];
                 upload_buf(ctx, list, bytemuck::cast_slice(&words))?
             } else {
@@ -223,7 +197,7 @@ impl LmHeadDevice {
         } else {
             None
         };
-        let d_logits_f16 = is_f16_logits_dtype(dtype)
+        let d_logits_f16 = is_f16_logits
             .then(|| DeviceBuffer::alloc_aligned(ctx, max_batch * vocab * 2))
             .transpose()?;
         let d_logits_f32 = DeviceBuffer::alloc_aligned(ctx, max_batch * vocab * 4)?;
@@ -245,7 +219,7 @@ impl LmHeadDevice {
             + d_top1_out.len()) as u64;
 
         Ok(Self {
-            dtype,
+            quant,
             global_scale,
             vocab,
             active_vocab,
@@ -271,17 +245,11 @@ impl LmHeadDevice {
         })
     }
 
-    /// Weight format (`F16`, `W4A16G128`, `Q8_0`, or `Nvfp4G16`).
+    /// Weight storage [`TensorDType`].
     #[inline]
     #[must_use]
     pub const fn dtype(&self) -> TensorDType {
-        self.dtype
-    }
-    /// Device address of LM head group scales, zero for FP16.
-    #[inline]
-    #[must_use]
-    pub fn scale_addr(&self) -> u64 {
-        self.d_s.as_ref().map_or(0, DeviceBuffer::device_addr)
+        self.quant.to_tensor_dtype()
     }
     /// Device address of FP32 logits scratch buffer (`max_batch * vocab * 4` bytes).
     #[inline]
@@ -291,9 +259,8 @@ impl LmHeadDevice {
     }
     /// Borrows this LM head's weight/scale buffers as a typed [`LinearWeightRef`].
     pub fn weight_ref(&self) -> Result<LinearWeightRef<'_>, EngineError> {
-        let quant = WeightQuant::from_tensor_dtype(self.dtype)?;
         LinearWeightRef::from_device_buffers(
-            quant,
+            self.quant,
             &self.d_w,
             self.d_s.as_ref(),
             self.global_scale,
@@ -320,74 +287,46 @@ impl LmHeadDevice {
         list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
         debug_assert!(self.active_vocab == self.vocab || self.d_pad_neg_inf.is_some());
         let (v_i32, h_i32, m_u) = (self.vocab as i32, self.hidden as i32, m as usize);
-        match self.dtype {
-            TensorDType::W4A16G128 | TensorDType::W4A16G32Asym | TensorDType::Nvfp4G16 => {
-                let quant = WeightQuant::from_tensor_dtype(self.dtype)?;
-                let weights = LinearWeightRef::from_device_buffers(
-                    quant,
-                    &self.d_w,
-                    self.d_s.as_ref(),
-                    self.global_scale,
-                    v_i32,
-                    h_i32,
-                )?;
-                let logits_f16 = self
-                    .d_logits_f16
+        let weights = LinearWeightRef::from_device_buffers(
+            self.quant,
+            &self.d_w,
+            self.d_s.as_ref(),
+            self.global_scale,
+            v_i32,
+            h_i32,
+        )?;
+        let f16_addr = self.d_logits_f16.as_ref().map(DeviceBuffer::device_addr);
+        let out_f16 = self
+            .d_logits_f16
+            .as_mut()
+            .map(|buf| buf.typed_subslice_mut::<u16>(0, m_u * self.vocab))
+            .transpose()?;
+        let out_dtype = weights.dispatch_lm_head(
+            catalog,
+            list,
+            norm_hidden,
+            out_f16,
+            self.d_logits_f32.device_addr(),
+            m,
+        )?;
+        let (elem_bytes, dst_buf, ret) = match out_dtype {
+            LinearOutDType::F16 => (
+                2usize,
+                self.d_logits_f16
                     .as_mut()
-                    .ok_or_else(|| EngineError::Runtime("missing d_logits_f16".into()))?;
-                let f16_addr = logits_f16.device_addr();
-                let out_buf = logits_f16.typed_subslice_mut::<u16>(0, m_u * self.vocab)?;
-                weights.dispatch(catalog, list, norm_hidden, out_buf, TypedResidual::None, m)?;
-                if let Some(pad_buf) = self.d_pad_neg_inf.as_ref() {
-                    let pad_bytes = (self.vocab - self.active_vocab) * 2;
-                    for r in 0..m_u {
-                        let dst_off = (r * self.vocab + self.active_vocab) * 2;
-                        list.copy_d2d_at(logits_f16, dst_off, pad_buf, 0, pad_bytes, None, &[])?;
-                    }
-                }
-                Ok(Some(f16_addr))
+                    .ok_or_else(|| EngineError::Runtime("missing d_logits_f16".into()))?,
+                f16_addr,
+            ),
+            LinearOutDType::F32 => (4usize, &mut self.d_logits_f32, None),
+        };
+        if let Some(pad_buf) = self.d_pad_neg_inf.as_ref() {
+            let pad_bytes = (self.vocab - self.active_vocab) * elem_bytes;
+            for r in 0..m_u {
+                let dst_off = (r * self.vocab + self.active_vocab) * elem_bytes;
+                list.copy_d2d_at(dst_buf, dst_off, pad_buf, 0, pad_bytes, None, &[])?;
             }
-            TensorDType::F16
-            | TensorDType::Q8_0
-            | TensorDType::Mxfp8G32
-            | TensorDType::Fp8E4M3
-            | TensorDType::Q6K
-            | TensorDType::Q5K
-            | TensorDType::Iq4Xs
-            | TensorDType::Q3K
-            | TensorDType::Iq3Xxs
-            | TensorDType::Iq3S => {
-                dispatch_lm_head_f32(
-                    catalog,
-                    list,
-                    WeightQuant::from_tensor_dtype(self.dtype)?,
-                    norm_hidden.device_addr(),
-                    self.d_w.device_addr(),
-                    self.scale_addr(),
-                    self.d_logits_f32.device_addr(),
-                    (m, v_i32, h_i32),
-                )?;
-                if let Some(pad_buf) = self.d_pad_neg_inf.as_ref() {
-                    let pad_bytes = (self.vocab - self.active_vocab) * 4;
-                    for r in 0..m_u {
-                        let dst_off = (r * self.vocab + self.active_vocab) * 4;
-                        list.copy_d2d_at(
-                            &mut self.d_logits_f32,
-                            dst_off,
-                            pad_buf,
-                            0,
-                            pad_bytes,
-                            None,
-                            &[],
-                        )?;
-                    }
-                }
-                Ok(None)
-            }
-            other => Err(EngineError::Runtime(format!(
-                "unsupported LM head dtype {other:?}"
-            ))),
         }
+        Ok(ret)
     }
 
     /// Evaluates single-token LM head on `norm_hidden` and returns `(argmax_id, optional_logits)`.
@@ -685,77 +624,6 @@ fn read_single_i32(
     ))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors flat LM head projection operands across F16 and Q8G128 formats"
-)]
-pub(crate) fn dispatch_lm_head_f32<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    quant: WeightQuant,
-    x: u64,
-    weight: u64,
-    scales: u64,
-    out: u64,
-    (m, n, k): (i32, i32, i32),
-) -> L0Result<()> {
-    if let Some(format) = lowbit_dense_format(quant) {
-        return LowBitKernels::new(catalog).linear(
-            sink,
-            format,
-            &DenseQuantLinearArgs {
-                x,
-                qweight: weight,
-                scales,
-                bias: None,
-                residual_add: None,
-                y: out,
-                m,
-                n,
-                k,
-                fp32_out: true,
-            },
-            None,
-            &[],
-        );
-    }
-    if let Some(format) = dense_quant_format(quant) {
-        return DenseQuantKernels::new(catalog).linear(
-            sink,
-            format,
-            &DenseQuantLinearArgs {
-                x,
-                qweight: weight,
-                scales,
-                bias: None,
-                residual_add: None,
-                y: out,
-                m,
-                n,
-                k,
-                fp32_out: true,
-            },
-            None,
-            &[],
-        );
-    }
-    let w4 = W4a16Kernels::new(catalog);
-    if quant == WeightQuant::F16 {
-        let args = xedeek_gpu::F16LinearArgs {
-            x,
-            weight,
-            out,
-            m,
-            n,
-            k,
-            epilogue: xedeek_gpu::F16Epilogue::Logits,
-        };
-        w4.f16_linear(sink, &args, None, &[])
-    } else {
-        w4.q8_lm_head(sink, x, weight, scales, out, m, n, k)
-    }
-}
-
 /// Workspace device slices required by arena-backed target LM-head dispatch and readout.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LmHeadWsSlices {
@@ -788,22 +656,6 @@ pub(crate) struct TargetLmCtx<'a> {
     pub(crate) ws_arena: &'a mut DeviceArena,
     pub(crate) lm: LinearWeight,
     pub(crate) ws: LmHeadWsSlices,
-}
-
-const fn is_f32_logits_quant(quant: WeightQuant) -> bool {
-    matches!(
-        quant,
-        WeightQuant::F16
-            | WeightQuant::Q8G128
-            | WeightQuant::Mxfp8G32
-            | WeightQuant::Fp8E4M3
-            | WeightQuant::Q6K
-            | WeightQuant::Q5K
-            | WeightQuant::Iq4Xs
-            | WeightQuant::Q3K
-            | WeightQuant::Iq3Xxs
-            | WeightQuant::Iq3S
-    )
 }
 
 fn dispatch_f32_readout(
@@ -848,7 +700,7 @@ impl TargetLmCtx<'_> {
         let list: &mut ImmediateList = list;
         let v = lm.out_features;
         list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
-        if is_f32_logits_quant(lm.quant) {
+        if QuantLinearCaps::for_quant(lm.quant).out_dtype == LinearOutDType::F32 {
             dispatch_lm_head_f32(
                 cat,
                 list,
@@ -1067,7 +919,126 @@ mod tests {
         assert_eq!(argmax_tie_smallest(&padded_logits[..real_vocab]), 32_000);
         mask_padded_row_f32(&mut padded_logits, real_vocab);
         assert_eq!(argmax_tie_smallest(&padded_logits), 32_000);
-        assert!(is_supported_lm_head_dtype(TensorDType::W4A16G32Asym));
-        assert!(is_f16_logits_dtype(TensorDType::W4A16G32Asym));
+        let asym_caps = QuantLinearCaps::from_tensor_dtype(TensorDType::W4A16G32Asym)
+            .expect("W4A16G32Asym caps");
+        assert_eq!(asym_caps.out_dtype, LinearOutDType::F16);
+        assert_eq!(asym_caps.k_align, 32);
+        assert!(QuantLinearCaps::from_tensor_dtype(TensorDType::F32).is_none());
+    }
+
+    fn verify_quant_linear_dispatch_matrix() {
+        use crate::causal_target::DenseNvfp4SeqBuf;
+        use crate::linear_dispatch::dispatch_shared_gu_silu;
+        use crate::models::offline_harness::SyntheticModelHarness;
+        use xedeek_gpu::ComputeSink;
+
+        const N: usize = 256;
+        const K: usize = 256;
+        const MS: [i32; 3] = [1, 4, 32];
+
+        let mut env = SyntheticModelHarness::open();
+        let lut_base = env.catalog.lowbit_lut_addr(0).unwrap();
+        env.sink
+            .register_range(
+                "lowbit_lut",
+                lut_base,
+                xedeek_core::quant::lowbit_luts::LOWBIT_LUT_TOTAL_BYTES as u64,
+            )
+            .unwrap();
+        let mut ws = env.bump("ws", 16 << 20);
+        let x = ws.sl(32 * K * 2);
+        let y_f16 = ws.sl(32 * N * 2);
+        let y_f32 = ws.sl(32 * N * 4);
+        let seq_addr = env.alloc("nvfp4_seq", (32 + 1) * 4);
+        let seq_buf = DenseNvfp4SeqBuf::synthetic(seq_addr, 32);
+        let gs_pair = env.alloc("nvfp4_gs_pair", 8);
+
+        for &quant in WeightQuant::ALL {
+            let caps = QuantLinearCaps::for_quant(quant);
+            assert_eq!(caps.k_align, quant.spec().k_align);
+            assert!(caps.supports_residual);
+            assert!(caps.supports_fused_gu);
+            assert_eq!(
+                QuantLinearCaps::from_tensor_dtype(quant.to_tensor_dtype()),
+                Some(caps)
+            );
+
+            let mut wt = env.bump("wt", 8 << 20);
+            let lin = wt.lin(quant, N, K);
+            let gu_w = wt.sl(quant.qweight_bytes(2 * N, K));
+            let gu_s = wt.sl(quant.scale_bytes(2 * N, K));
+            let bias = wt.sl(N * 2);
+
+            for m in MS {
+                env.sink.clear_launches();
+                lin.linear_f16(
+                    &env.catalog,
+                    &mut env.sink,
+                    &wt.arena,
+                    &mut ws.arena,
+                    (x, y_f16),
+                    m,
+                )
+                .unwrap();
+                env.sink.append_barrier().unwrap();
+                assert_ne!(env.sink.launches().len(), 0);
+
+                if caps.supports_bias {
+                    env.sink.clear_launches();
+                    lin.linear_bias_residual(
+                        &env.catalog,
+                        &mut env.sink,
+                        &wt.arena,
+                        &mut ws.arena,
+                        (x, y_f16, bias, true),
+                        m,
+                    )
+                    .unwrap();
+                    env.sink.append_barrier().unwrap();
+                    assert_ne!(env.sink.launches().len(), 0);
+                }
+
+                env.sink.clear_launches();
+                dispatch_shared_gu_silu(
+                    &env.catalog,
+                    &mut env.sink,
+                    quant,
+                    x.addr(),
+                    gu_w.addr(),
+                    gu_s.addr(),
+                    gs_pair,
+                    Some(&seq_buf),
+                    y_f16.addr(),
+                    m,
+                    N as i32,
+                    K as i32,
+                )
+                .unwrap();
+                env.sink.append_barrier().unwrap();
+                assert_ne!(env.sink.launches().len(), 0);
+
+                env.sink.clear_launches();
+                let mut scope = ws.arena.disjoint_scope();
+                let x_ref = x.borrow_ref::<u16>(&mut scope, (m as usize) * K).unwrap();
+                let out_f16 = (caps.out_dtype == LinearOutDType::F16)
+                    .then(|| y_f16.borrow_mut::<u16>(&mut scope, (m as usize) * N))
+                    .transpose()
+                    .unwrap();
+                let out_dt = lin
+                    .borrow(&wt.arena)
+                    .unwrap()
+                    .dispatch_lm_head(&env.catalog, &mut env.sink, x_ref, out_f16, y_f32.addr(), m)
+                    .unwrap();
+                env.sink.append_barrier().unwrap();
+                assert_eq!(out_dt, caps.out_dtype);
+                assert_ne!(env.sink.launches().len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn weight_quant_all_linear_shared_gu_lm_head_matrix_passes_strict_sink() {
+        assert_eq!(WeightQuant::ALL.len(), 13);
+        verify_quant_linear_dispatch_matrix();
     }
 }

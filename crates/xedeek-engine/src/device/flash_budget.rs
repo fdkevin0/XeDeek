@@ -658,10 +658,6 @@ mod tests {
 
     #[test]
     fn quant_budget_deltas_match_q8_and_nvfp4_specs() {
-        use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
-        use xedeek_core::quant::q8::Q8G128Spec;
-        use xedeek_core::quant::w4a16::W4A16G128Spec;
-
         let cfg = ModelConfig::qwen38_flash_next();
         let base = VramBudgetParams::mixed_w3_gu_w4_dn(15_744 * VRAM_MIB);
         let with_q = |dhc_quant, lm_head_quant| {
@@ -692,15 +688,15 @@ mod tests {
             cfg.moe.moe_intermediate_size as usize,
             cfg.active_lm_head_vocab as usize,
         );
-        let (q8, f4) = (
-            Q8G128Spec::total_weight_bytes,
-            W4A16G128Spec::total_weight_bytes,
-        );
-        let nvf = Nvfp4G16Spec::total_weight_bytes;
+        let q8_spec = TensorDType::Q8_0.quant_spec().unwrap();
+        let w4_spec = TensorDType::W4A16G128.quant_spec().unwrap();
+        let nv_spec = TensorDType::Nvfp4G16.quant_spec().unwrap();
         let d_dhc = (2 * nl + 1)
-            * ((q8(base.dhc_lowrank, 4 * h) - f4(base.dhc_lowrank, 4 * h))
-                + (q8(4 * h, base.dhc_up_k_pad) - f4(4 * h, base.dhc_up_k_pad)));
-        let d_lm = q8(v, h) - f4(v, h);
+            * ((q8_spec.total_weight_bytes(base.dhc_lowrank, 4 * h)
+                - w4_spec.total_weight_bytes(base.dhc_lowrank, 4 * h))
+                + (q8_spec.total_weight_bytes(4 * h, base.dhc_up_k_pad)
+                    - w4_spec.total_weight_bytes(4 * h, base.dhc_up_k_pad)));
+        let d_lm = q8_spec.total_weight_bytes(v, h) - w4_spec.total_weight_bytes(v, h);
         assert_eq!(
             dhc.backbone_weights_bytes - w4.backbone_weights_bytes,
             d_dhc
@@ -711,11 +707,11 @@ mod tests {
         assert_eq!(both.fixed_vram_bytes - w4.fixed_vram_bytes, d_dhc + d_lm);
         assert_eq!(
             nv.expert_slot_bytes_all_layers,
-            nl * (nvf(2 * inter, h) + nvf(h, inter))
+            nl * (nv_spec.total_weight_bytes(2 * inter, h) + nv_spec.total_weight_bytes(h, inter))
         );
         assert_eq!(
             nv.backbone_weights_bytes - w4.backbone_weights_bytes,
-            nvf(v, h) - f4(v, h)
+            nv_spec.total_weight_bytes(v, h) - w4_spec.total_weight_bytes(v, h)
         );
     }
 

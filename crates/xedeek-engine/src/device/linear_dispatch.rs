@@ -5,13 +5,14 @@
 #[path = "cpu_dense.rs"]
 pub mod cpu_dense;
 
+use xedeek_core::TensorDType;
 pub use xedeek_core::WeightQuant;
 
 use xedeek_gpu::{
     ComputeSink, DenseQuantFormat, DenseQuantGateUpArgs, DenseQuantKernels, DenseQuantLinearArgs,
     DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Error,
     L0Result, LowBitDenseFormat, LowBitKernels, TypedQ8LinearArgs, TypedResidual,
-    TypedW4a16LinearArgs,
+    TypedW4a16LinearArgs, W4a16Kernels,
 };
 use xedeek_model_io::PackedLinear;
 
@@ -21,6 +22,66 @@ use crate::causal_target::{
 };
 pub(crate) use crate::causal_target::{LinearWeightData, LinearWeightRef};
 use crate::EngineError;
+
+/// Native output logit precision produced by LM-head dispatch for a [`WeightQuant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinearOutDType {
+    /// Produces FP16 logits via the standard dense linear projection (`W4A16G128`, `W4A16G32Asym`, `Nvfp4G16`).
+    F16,
+    /// Produces FP32 logits directly via the dedicated LM-head epilogue (`F16`, `Q8G128`, `MXFP8`/`FP8`, `Q6_K`/`Q5_K`, low-bit).
+    F32,
+}
+
+/// Authoritative kernel-dispatch capabilities derived from [`xedeek_core::QuantSpec`] / [`WeightQuant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantLinearCaps {
+    /// Native output logit precision produced by LM-head projection kernels.
+    pub out_dtype: LinearOutDType,
+    /// Whether `linear_bias_residual` supports an optional FP16 bias vector.
+    pub supports_bias: bool,
+    /// Whether dense linear dispatch supports fused residual addition.
+    pub supports_residual: bool,
+    /// Whether fused Gate+Up+SiLU dispatch is supported.
+    pub supports_fused_gu: bool,
+    /// Required reduction-dimension `K` alignment from [`xedeek_core::QuantSpec::k_align`].
+    pub k_align: usize,
+}
+
+impl QuantLinearCaps {
+    /// Returns the authoritative [`QuantLinearCaps`] entry for `quant`.
+    #[inline]
+    #[must_use]
+    pub const fn for_quant(quant: WeightQuant) -> Self {
+        let k_align = match quant.to_tensor_dtype().quant_spec() {
+            Some(s) => s.k_align,
+            None => 1,
+        };
+        let is_f16_logits = matches!(
+            quant,
+            WeightQuant::W4A16G128 | WeightQuant::W4A16G32Asym | WeightQuant::Nvfp4G16
+        );
+        Self {
+            out_dtype: if is_f16_logits {
+                LinearOutDType::F16
+            } else {
+                LinearOutDType::F32
+            },
+            supports_bias: !is_f16_logits,
+            supports_residual: true,
+            supports_fused_gu: true,
+            k_align,
+        }
+    }
+
+    /// Resolves capabilities directly from a [`TensorDType`], returning `None` if unsupported.
+    #[inline]
+    #[must_use]
+    pub fn from_tensor_dtype(dtype: TensorDType) -> Option<Self> {
+        WeightQuant::from_tensor_dtype(dtype)
+            .ok()
+            .map(Self::for_quant)
+    }
+}
 
 /// Device-resident linear projection weight `[out_features, in_features]`.
 #[derive(Debug, Clone, Copy)]
@@ -328,6 +389,45 @@ impl<'a> LinearWeightRef<'a> {
         }
     }
 
+    /// Launches LM-head logits projection routed through [`QuantLinearCaps`], writing FP16 logits
+    /// into `out_f16` or FP32 logits into `out_f32` and returning the active [`LinearOutDType`].
+    pub(crate) fn dispatch_lm_head<S: ComputeSink + ?Sized>(
+        &self,
+        catalog: &KernelCatalog,
+        sink: &mut S,
+        x: DevBufRef<'_, u16>,
+        out_f16: Option<DevBufMut<'_, u16>>,
+        out_f32_addr: u64,
+        m: i32,
+    ) -> L0Result<LinearOutDType> {
+        let caps = QuantLinearCaps::for_quant(self.quant());
+        match caps.out_dtype {
+            LinearOutDType::F16 => {
+                let out = out_f16.ok_or_else(|| {
+                    L0Error::InvalidArgument(format!(
+                        "missing f16 logits buffer for {:?} LM head",
+                        self.quant()
+                    ))
+                })?;
+                self.dispatch(catalog, sink, x, out, TypedResidual::None, m)?;
+                Ok(LinearOutDType::F16)
+            }
+            LinearOutDType::F32 => {
+                dispatch_lm_head_f32(
+                    catalog,
+                    sink,
+                    self.quant(),
+                    x.device_addr(),
+                    self.weight_addr(),
+                    self.scale_addr(),
+                    out_f32_addr,
+                    (m, self.out_features, self.in_features),
+                )?;
+                Ok(LinearOutDType::F32)
+            }
+        }
+    }
+
     fn dispatch_addr_linear<S: ComputeSink + ?Sized>(
         &self,
         catalog: &KernelCatalog,
@@ -435,6 +535,79 @@ fn dispatch_dense_quant_linear<S: ComputeSink + ?Sized>(
     DenseQuantKernels::new(catalog).linear(sink, fmt, &args, None, &[])
 }
 
+/// Dispatches native FP32-output LM head projection for formats with
+/// [`LinearOutDType::F32`] (`F16`, `Q8G128`, `MXFP8`/`FP8`, `Q6_K`/`Q5_K`, and low-bit).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat LM head projection operands across F16, Q8G128, and dense-quant formats"
+)]
+pub(crate) fn dispatch_lm_head_f32<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    quant: WeightQuant,
+    x: u64,
+    weight: u64,
+    scales: u64,
+    out: u64,
+    (m, n, k): (i32, i32, i32),
+) -> L0Result<()> {
+    if let Some(format) = lowbit_dense_format(quant) {
+        return LowBitKernels::new(catalog).linear(
+            sink,
+            format,
+            &DenseQuantLinearArgs {
+                x,
+                qweight: weight,
+                scales,
+                bias: None,
+                residual_add: None,
+                y: out,
+                m,
+                n,
+                k,
+                fp32_out: true,
+            },
+            None,
+            &[],
+        );
+    }
+    if let Some(format) = dense_quant_format(quant) {
+        return DenseQuantKernels::new(catalog).linear(
+            sink,
+            format,
+            &DenseQuantLinearArgs {
+                x,
+                qweight: weight,
+                scales,
+                bias: None,
+                residual_add: None,
+                y: out,
+                m,
+                n,
+                k,
+                fp32_out: true,
+            },
+            None,
+            &[],
+        );
+    }
+    let w4 = W4a16Kernels::new(catalog);
+    if quant == WeightQuant::F16 {
+        let args = xedeek_gpu::F16LinearArgs {
+            x,
+            weight,
+            out,
+            m,
+            n,
+            k,
+            epilogue: xedeek_gpu::F16Epilogue::Logits,
+        };
+        w4.f16_linear(sink, &args, None, &[])
+    } else {
+        w4.q8_lm_head(sink, x, weight, scales, out, m, n, k)
+    }
+}
+
 /// Maps `Mxfp8G32` / `Fp8E4M3` / `Q6K` / `Q5K` [`WeightQuant`] to its ESIMD [`DenseQuantFormat`].
 #[inline]
 pub(crate) const fn dense_quant_format(q: WeightQuant) -> Option<DenseQuantFormat> {
@@ -449,7 +622,7 @@ pub(crate) const fn dense_quant_format(q: WeightQuant) -> Option<DenseQuantForma
 
 /// Maps `IQ4_XS` / `Q3_K` / `IQ3_XXS` / `IQ3_S` [`WeightQuant`] to its ESIMD [`LowBitDenseFormat`].
 #[inline]
-pub(crate) const fn lowbit_dense_format(q: WeightQuant) -> Option<LowBitDenseFormat> {
+const fn lowbit_dense_format(q: WeightQuant) -> Option<LowBitDenseFormat> {
     match q {
         WeightQuant::Iq4Xs => Some(LowBitDenseFormat::Iq4Xs),
         WeightQuant::Q3K => Some(LowBitDenseFormat::Q3K),
@@ -734,7 +907,7 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
     clippy::too_many_arguments,
     reason = "mirrors flat QKV linear projection operands with per-part global scales"
 )]
-pub(crate) fn dispatch_qkv_nvfp4<S: ComputeSink + ?Sized>(
+fn dispatch_qkv_nvfp4<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
     x: u64,
@@ -900,7 +1073,7 @@ pub(crate) fn dispatch_qkv_nvfp4_arena<S: ComputeSink + ?Sized>(
     clippy::too_many_arguments,
     reason = "mirrors flat Gate+Up+SwiGLU operands and static index sequence buffer"
 )]
-pub(crate) fn dispatch_dense_gate_up_swiglu_nvfp4<S: ComputeSink + ?Sized>(
+fn dispatch_dense_gate_up_swiglu_nvfp4<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
     x: u64,
