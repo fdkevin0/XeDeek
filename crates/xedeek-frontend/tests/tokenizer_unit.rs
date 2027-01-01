@@ -794,3 +794,79 @@ fn thinking_generation_prompt_emits_turn1_pre_gen_cache_breakpoint() {
     );
     assert_eq!(plain_t1.cache_breakpoints, Vec::<usize>::new());
 }
+
+#[test]
+fn tool_unaware_jinja_template_injects_tools_and_formats_tool_history() {
+    let legacy_llama3 = jinja_model(concat!(
+        "{% set loop_messages = messages %}",
+        "{% for message in loop_messages %}",
+        "{% set content = '<|im_start|>' + message['role'] + '\n' + message['content'] | trim + '<|im_end|>' %}",
+        "{{ content }}{% endfor %}<|im_start|>assistant\n"
+    ));
+    let tool_def = json!([{
+        "type": "function",
+        "function": {
+            "name": "get_vault_passcode",
+            "description": "Retrieve passcode",
+            "parameters": {"type": "object", "properties": {"vault_id": {"type": "string"}}}
+        }
+    }]);
+
+    // Turn 1 without system message: prepends synthetic system turn containing <tools>.
+    let t1 = render(
+        &legacy_llama3,
+        json!({"messages": [{"role": "user", "content": "Get passcode"}], "tools": tool_def}),
+        false,
+    );
+    assert!(t1.starts_with("<|im_start|>system\n# Tools\n"));
+    assert!(t1.contains("<tools>\n"));
+    assert!(t1.contains("\"name\":\"get_vault_passcode\""));
+    assert!(t1.contains("<tool_call>"));
+    assert!(t1.contains("<|im_start|>user\nGet passcode<|im_end|>"));
+
+    // Turn 1 with existing system message: appends <tools> block and keeps single system turn.
+    let t1_sys = render(
+        &legacy_llama3,
+        json!({
+            "messages": [
+                {"role": "system", "content": "Use tools."},
+                {"role": "user", "content": "Get passcode"}
+            ],
+            "tools": tool_def
+        }),
+        false,
+    );
+    assert!(t1_sys.starts_with("<|im_start|>system\nUse tools.\n\n# Tools\n"));
+    assert_eq!(t1_sys.matches("<|im_start|>system\n").count(), 1);
+
+    // Turn 2 with assistant tool_calls + tool result: formats <tool_call> and <tool_response>.
+    let t2 = render(
+        &legacy_llama3,
+        json!({
+            "messages": [
+                {"role": "user", "content": "Get passcode"},
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_vault_passcode", "arguments": "{\"vault_id\":\"alpha-7\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "{\"passcode\":\"VLT-9482\"}"}
+            ],
+            "tools": tool_def
+        }),
+        false,
+    );
+    assert!(t2.contains("<|im_start|>assistant\n<tool_call>\n{\"name\":\"get_vault_passcode\",\"arguments\":{\"vault_id\":\"alpha-7\"}}\n</tool_call><|im_end|>"));
+    assert!(t2.contains("<|im_start|>user\n<tool_response>\n{\"passcode\":\"VLT-9482\"}\n</tool_response><|im_end|>"));
+
+    // Tool-aware template referencing `tools` is untouched (no fallback injection).
+    let tool_aware = jinja_model(
+        "{% if tools %}NATIVE:{{ tools|length }}{% endif %}{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}",
+    );
+    let native = render(
+        &tool_aware,
+        json!({"messages": [{"role": "user", "content": "hi"}], "tools": tool_def}),
+        false,
+    );
+    assert_eq!(native, "NATIVE:1user:hi");
+}

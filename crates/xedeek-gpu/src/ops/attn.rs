@@ -511,9 +511,19 @@ impl AttnKernels<'_> {
             p.n_heads * 128,
             1.0f32 / (128.0f32).sqrt(),
         );
+        // `launch_gqa_flash_decoding_slm<16>` and `launch_gqa_group_flash_decoding<*, 8>` merge
+        // across `kMergeThreads = 8` threads (`s = 0..7`). In the precompiled DG2 `.zebin_pack`,
+        // IGC omits SWSB RAW dependencies on the short `kv_begin >= kv_end` inactive edge into
+        // `attn_out` address formation; when any token has `seq_len <= 28` (`total_blks < 8`),
+        // merge threads `s in total_blks..7` take that edge and can store through stale register
+        // bits (CCS CAT error). Keep any batch with `min_seq <= 28` on `SPLIT_KV = 1`.
         let use_split1 = p.pos_start_dev == 0 && {
-            let raw = p.pos_start_imm + p.m;
-            (if p.kv_cap > 0 { raw.min(p.kv_cap) } else { raw }) <= 16
+            let min_raw = p.pos_start_imm + 1;
+            (if p.kv_cap > 0 {
+                min_raw.min(p.kv_cap)
+            } else {
+                min_raw
+            }) <= 28
         };
         let use_group =
             !use_split1 && p.m > 1 && p.m * p.n_kv_heads >= 32 && matches!(gqa_ratio, 2 | 4 | 5);

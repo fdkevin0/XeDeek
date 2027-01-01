@@ -71,6 +71,10 @@ fn tojson(v: minijinja::Value, kwargs: &Kwargs) -> Result<String, Error> {
 pub(super) struct Template {
     env: Environment<'static>,
     context: Value,
+    /// True when the Jinja template never references `tools` or `tool_calls`
+    /// (e.g. legacy Llama-3.0 templates shipped in some Llama-3.1 checkpoints),
+    /// requiring fallback `<tools>`/`<tool_call>`/`<tool_response>` formatting.
+    fallback_tools: bool,
 }
 
 impl Template {
@@ -96,8 +100,15 @@ impl Template {
         let mut source = String::with_capacity(src.len());
         let mut offset = 0;
         let mut statement = false;
+        let mut handles_tools = false;
+        let mut handles_tool_calls = false;
         for item in tokenize(src, false, SyntaxConfig::default()) {
             let (token, span) = item?;
+            match token {
+                Token::Ident("tools") => handles_tools = true,
+                Token::Ident("tool_calls") | Token::Str("tool_calls") => handles_tool_calls = true,
+                _ => {}
+            }
             if statement {
                 let replacement = match token {
                     Token::Ident("generation") => Some("if true"),
@@ -120,7 +131,11 @@ impl Template {
                 context[key] = json!(s);
             }
         }
-        Ok(Self { env, context })
+        Ok(Self {
+            env,
+            context,
+            fallback_tools: !handles_tools && !handles_tool_calls,
+        })
     }
 
     pub(super) fn encode(
@@ -136,6 +151,11 @@ impl Template {
                 .extend(params);
         }
         let ordinary_slots = protect_ordinary_messages(&mut ctx, tok);
+        let msg_offset = if self.fallback_tools {
+            inject_fallback_tools(&mut ctx)
+        } else {
+            0
+        };
         ctx["add_generation_prompt"] = json!(true);
         let tmpl = self.env.get_template("chat")?;
         let text = tmpl.render(minijinja::value::Serde(&ctx))?;
@@ -159,7 +179,7 @@ impl Template {
             ctx["messages"]
                 .as_array_mut()
                 .ok_or_else(|| TokenizerError::Chat("missing messages".into()))?
-                .truncate(i + 1);
+                .truncate(i + 1 + msg_offset);
             if let Ok(prefix) = tmpl.render(minijinja::value::Serde(&ctx)) {
                 if text.starts_with(&prefix) {
                     // Thinking templates (e.g. Qwen3.5 with `enable_thinking=false`) append
@@ -186,6 +206,102 @@ impl Template {
         }
         prompt.cache_breakpoints.reverse();
         Ok(prompt)
+    }
+}
+
+fn format_fallback_tools_block(tools: &[Value]) -> String {
+    let mut out = String::from(
+        "# Tools\n\n\
+         You may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n\
+         <tools>",
+    );
+    for tool in tools {
+        out.push('\n');
+        out.push_str(&tool.to_string());
+    }
+    out.push_str(
+        "\n</tools>\n\n\
+         For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+         <tool_call>\n\
+         {\"name\": <function-name>, \"arguments\": <args-json-object>}\n\
+         </tool_call>",
+    );
+    out
+}
+
+/// Injects canonical `<tools>` / `<tool_call>` / `<tool_response>` framing into `ctx["messages"]`
+/// for Jinja templates that never reference `tools` or `tool_calls` (e.g. legacy Llama-3.0
+/// templates shipped in Llama-3.1 checkpoints). Returns `1` if a synthetic system turn was
+/// prepended (so prefix-cache truncation offsets by `+1`), otherwise `0`.
+fn inject_fallback_tools(ctx: &mut Value) -> usize {
+    let tools = ctx
+        .get("tools")
+        .and_then(Value::as_array)
+        .filter(|t| !t.is_empty())
+        .cloned();
+    let Some(msgs) = ctx.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    for m in msgs.iter_mut() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            let calls: Vec<Value> = m
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .filter(|c| !c.is_empty())
+                .cloned()
+                .unwrap_or_default();
+            if !calls.is_empty() {
+                let mut content = m
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                for call in &calls {
+                    let Some(func) = call.get("function") else {
+                        continue;
+                    };
+                    let name = func.get("name").and_then(Value::as_str).unwrap_or("");
+                    let arguments = func.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let call_json = json!({"name": name, "arguments": arguments});
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    content.push_str("<tool_call>\n");
+                    content.push_str(&call_json.to_string());
+                    content.push_str("\n</tool_call>");
+                }
+                m["content"] = Value::String(content);
+            }
+        } else if role == "tool" {
+            let body = m.get("content").and_then(Value::as_str).unwrap_or("");
+            let wrapped = format!("<tool_response>\n{body}\n</tool_response>");
+            m["role"] = Value::String("user".into());
+            m["content"] = Value::String(wrapped);
+        }
+    }
+    let Some(tools) = tools else {
+        return 0;
+    };
+    let block = format_fallback_tools_block(&tools);
+    if msgs
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        == Some("system")
+    {
+        let existing = msgs[0].get("content").and_then(Value::as_str).unwrap_or("");
+        let merged = if existing.is_empty() {
+            block
+        } else {
+            format!("{existing}\n\n{block}")
+        };
+        msgs[0]["content"] = Value::String(merged);
+        0
+    } else {
+        msgs.insert(0, json!({"role": "system", "content": block}));
+        1
     }
 }
 

@@ -841,3 +841,87 @@ fn gpu_argmax_top1_prob_f32_validates_two_stage_launch_and_schema() {
     assert_eq!(launches[3].group_count, GroupCount::d1(1));
     assert_eq!(launches[3].pod_bytes(0), Some(p4_bytes.as_slice()));
 }
+
+#[test]
+fn gqa_flash_decoding_routes_short_seq_through_split1_to_avoid_merge_hazard() {
+    let (cat, strict) = load_catalog();
+    let mut fx = Fixture::new(strict);
+    let attn = AttnKernels::new(&cat);
+    let b = fx.b;
+    let base = pod!(GqaFlashDecodeParams;
+        q_rot => b[5], k_pages => b[0], k_scales => b[1],
+        v_pages => b[2], v_scales => b[3], page_table => b[4],
+        attn_out => b[7], m => 1, pos_start_imm => 16, n_heads => 32, n_kv_heads => 8);
+
+    // M=1 at pos=16..=27 (seq_len=17..=28) must stay on SPLIT_KV=1; pos=28 (seq_len=29) switches to SPLIT_KV=16.
+    attn.gqa_flash_decoding(&mut fx.sink, &base, KvQuantMode::Q8_0, None, &[])
+        .unwrap();
+    xedeek_gpu::ComputeSink::append_barrier(&mut fx.sink).unwrap();
+    attn.gqa_flash_decoding(
+        &mut fx.sink,
+        &pod!(with base; pos_start_imm => 27),
+        KvQuantMode::Q8_0,
+        None,
+        &[],
+    )
+    .unwrap();
+    xedeek_gpu::ComputeSink::append_barrier(&mut fx.sink).unwrap();
+    attn.gqa_flash_decoding(
+        &mut fx.sink,
+        &pod!(with base; pos_start_imm => 28),
+        KvQuantMode::Q8_0,
+        None,
+        &[],
+    )
+    .unwrap();
+    xedeek_gpu::ComputeSink::append_barrier(&mut fx.sink).unwrap();
+    // M=4 multi-token verify at pos=27 (tok 0 has seq_len=28) stays on SPLIT_KV=1; pos=28 uses GQA-group.
+    attn.gqa_flash_decoding(
+        &mut fx.sink,
+        &pod!(with base; m => 4, pos_start_imm => 27),
+        KvQuantMode::Q8_0,
+        None,
+        &[],
+    )
+    .unwrap();
+    xedeek_gpu::ComputeSink::append_barrier(&mut fx.sink).unwrap();
+    attn.gqa_flash_decoding(
+        &mut fx.sink,
+        &pod!(with base; m => 4, pos_start_imm => 28),
+        KvQuantMode::Q8_0,
+        None,
+        &[],
+    )
+    .unwrap();
+    xedeek_gpu::ComputeSink::append_barrier(&mut fx.sink).unwrap();
+    // Ring-capped KV with kv_cap=28 also stays on SPLIT_KV=1 even at large pos_start_imm.
+    attn.gqa_flash_decoding(
+        &mut fx.sink,
+        &pod!(with base; pos_start_imm => 128, kv_cap => 28),
+        KvQuantMode::Q8_0,
+        None,
+        &[],
+    )
+    .unwrap();
+
+    let launches = fx.sink.launches();
+    assert_eq!(launches.len(), 6);
+    assert!(launches[0]
+        .kernel_name
+        .contains("launch_gqa_flash_decoding_slmILi1ELNS_11KvQuantModeE0EE"));
+    assert!(launches[1]
+        .kernel_name
+        .contains("launch_gqa_flash_decoding_slmILi1ELNS_11KvQuantModeE0EE"));
+    assert!(launches[2]
+        .kernel_name
+        .contains("launch_gqa_flash_decoding_slmILi16ELNS_11KvQuantModeE0EE"));
+    assert!(launches[3]
+        .kernel_name
+        .contains("launch_gqa_flash_decoding_slmILi1ELNS_11KvQuantModeE0EE"));
+    assert!(launches[4]
+        .kernel_name
+        .contains("launch_gqa_group_flash_decodingILi4ELi8ELNS_11KvQuantModeE0EE"));
+    assert!(launches[5]
+        .kernel_name
+        .contains("launch_gqa_flash_decoding_slmILi1ELNS_11KvQuantModeE0EE"));
+}
