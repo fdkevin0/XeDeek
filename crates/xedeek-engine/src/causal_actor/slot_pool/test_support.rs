@@ -1,0 +1,241 @@
+//! In-memory fake backend and request builders for offline `SlotPool` unit tests.
+
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use xedeek_runtime::api::{
+    GenMetrics, GenerateRequest, InferenceError, MultimodalEmbedding, MultimodalSpanKey,
+    PromptCachePlan, TokenBatch,
+};
+use xedeek_runtime::sampler::{SamplingParams, TokenSampler};
+
+use crate::causal_target::PrefixRestore;
+use crate::kv::paged::MultiSlotPagePool;
+use crate::lm_head::LM_VERIFY_TOPK;
+use crate::EngineError;
+
+use super::types::{
+    BatchSlotBackend, DecodeBatchItem, DraftPolicy, DraftProposal, PendingRequest,
+    PromptLookupSlotDrafter, SlotDrafter,
+};
+
+pub(crate) struct FakeBatchBackend {
+    pub(crate) max_ctx: usize,
+    pub(crate) kv: MultiSlotPagePool,
+    pub(crate) l1_invalidations: usize,
+    pub(crate) allow_l1_calls: Vec<(usize, bool)>,
+    pub(crate) prefill_chunks: Vec<(usize, usize, usize)>,
+    pub(crate) decode_batches: Vec<Vec<(usize, i32, usize)>>,
+    pub(crate) verify_calls: Vec<(usize, usize, Vec<i32>)>,
+    pub(crate) active_multimodal: Vec<Option<usize>>,
+    pub(crate) slot_policies: Vec<DraftPolicy>,
+    pub(crate) drafter_wrong_after: Option<usize>,
+}
+
+impl FakeBatchBackend {
+    pub(crate) fn new(max_pages: usize, per_slot_pages: usize, max_slots: usize) -> Self {
+        Self {
+            max_ctx: per_slot_pages * 64,
+            kv: MultiSlotPagePool::new(max_pages, per_slot_pages, max_slots).unwrap(),
+            l1_invalidations: 0,
+            allow_l1_calls: Vec::new(),
+            prefill_chunks: Vec::new(),
+            decode_batches: Vec::new(),
+            verify_calls: Vec::new(),
+            active_multimodal: vec![None; max_slots],
+            slot_policies: vec![DraftPolicy::None; max_slots],
+            drafter_wrong_after: None,
+        }
+    }
+}
+
+struct FixedOffsetDrafter {
+    max_draft_k: usize,
+    wrong_after: Option<usize>,
+}
+
+impl SlotDrafter for FixedOffsetDrafter {
+    fn policy(&self) -> DraftPolicy {
+        DraftPolicy::Neural {
+            max_draft_k: self.max_draft_k,
+        }
+    }
+
+    fn propose(
+        &mut self,
+        _slot_id: usize,
+        cur_tok: i32,
+        _pos: usize,
+        max_draft_k: usize,
+        _recent: &[i32],
+        _sampler: Option<&mut TokenSampler>,
+    ) -> Result<Option<DraftProposal>, EngineError> {
+        let k = self.max_draft_k.min(max_draft_k);
+        if k == 0 {
+            return Ok(None);
+        }
+        let mut tokens = Vec::with_capacity(1 + k);
+        tokens.push(cur_tok);
+        for i in 1..=k {
+            let wrong = self.wrong_after.is_some_and(|w| i > w);
+            tokens.push(if wrong { 9999 } else { cur_tok + i as i32 });
+        }
+        Ok(Some(DraftProposal {
+            tokens,
+            draft_dists: Vec::new(),
+            used_lookup: false,
+        }))
+    }
+}
+
+impl BatchSlotBackend for FakeBatchBackend {
+    fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+    fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
+        self.kv.can_fit_tokens(slot, total_tokens)
+    }
+    fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        self.kv.reset_slot(slot);
+        if let Some(m) = self.active_multimodal.get_mut(slot) {
+            *m = None;
+        }
+        Ok(())
+    }
+    fn attach_slot_drafter(
+        &mut self,
+        slot: usize,
+        _req: &GenerateRequest,
+    ) -> Option<Box<dyn SlotDrafter>> {
+        match self.slot_policies.get(slot).copied().unwrap_or_default() {
+            DraftPolicy::None => None,
+            DraftPolicy::PromptLookup { max_draft_k } => {
+                Some(Box::new(PromptLookupSlotDrafter::new(max_draft_k)))
+            }
+            DraftPolicy::Neural { max_draft_k } => Some(Box::new(FixedOffsetDrafter {
+                max_draft_k,
+                wrong_after: self.drafter_wrong_after,
+            })),
+        }
+    }
+    fn try_restore_prefix_slot(
+        &mut self,
+        slot: usize,
+        _prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+        _need_logits: bool,
+        allow_l1: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        self.allow_l1_calls.push((slot, allow_l1));
+        self.kv.reset_slot(slot);
+        Ok(PrefixRestore::default())
+    }
+    fn set_multimodal_inputs_slot(
+        &mut self,
+        slot: usize,
+        _prompt_len: usize,
+        _max_gen: usize,
+        inputs: Vec<MultimodalEmbedding>,
+    ) -> Result<(), EngineError> {
+        self.active_multimodal[slot] = (!inputs.is_empty()).then_some(inputs.len());
+        Ok(())
+    }
+    fn save_prefix_checkpoint_slot(
+        &mut self,
+        _slot: usize,
+        _prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+        _next_tok: Option<i32>,
+        _cache_plan: &PromptCachePlan,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn prefill_chunk_slot(
+        &mut self,
+        slot: usize,
+        toks: &[i32],
+        pos_start: usize,
+        _compute_logits: bool,
+        _want_logits: bool,
+    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+        self.kv.ensure_tokens(slot, pos_start + toks.len())?;
+        self.prefill_chunks.push((slot, pos_start, toks.len()));
+        Ok((100 + slot as i32, None))
+    }
+    fn decode_batch_slots(
+        &mut self,
+        inputs: &[DecodeBatchItem],
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        let mut rec = Vec::with_capacity(inputs.len());
+        for (bi, inp) in inputs.iter().enumerate() {
+            self.kv.ensure_tokens(inp.slot_id, inp.pos + 1)?;
+            rec.push((inp.slot_id, inp.tok_id, inp.pos));
+            out_topk_vals[bi * LM_VERIFY_TOPK] = 10.0;
+            out_topk_ids[bi * LM_VERIFY_TOPK] = inp.tok_id + 1;
+        }
+        self.decode_batches.push(rec);
+        Ok(())
+    }
+    fn verify_slot_spec(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        pos_start: usize,
+        _greedy: bool,
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.kv.ensure_tokens(slot, pos_start + tokens.len())?;
+        self.verify_calls.push((slot, pos_start, tokens.to_vec()));
+        for (i, &tok) in tokens.iter().enumerate() {
+            out_topk_vals[i * LM_VERIFY_TOPK] = 10.0;
+            out_topk_ids[i * LM_VERIFY_TOPK] = tok + 1;
+        }
+        Ok(())
+    }
+    fn commit_slot_spec(
+        &mut self,
+        slot: usize,
+        pos_before: usize,
+        emitted_tokens: &[i32],
+        _proposed_k: usize,
+        _used_lookup: bool,
+    ) -> Result<(), EngineError> {
+        self.kv
+            .truncate_to_tokens(slot, pos_before + emitted_tokens.len());
+        Ok(())
+    }
+    fn invalidate_l1(&mut self) {
+        self.l1_invalidations += 1;
+    }
+}
+
+pub(crate) type TestReqTuple = (
+    PendingRequest<()>,
+    mpsc::Receiver<TokenBatch>,
+    CancellationToken,
+    oneshot::Receiver<Result<GenMetrics, InferenceError>>,
+);
+
+pub(crate) fn make_pending_req(prompt_ids: Vec<i32>, max_tokens: usize) -> TestReqTuple {
+    let (tx, rx) = mpsc::channel(32);
+    let cancel = CancellationToken::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let pending = PendingRequest {
+        req: GenerateRequest {
+            prompt_ids,
+            max_tokens,
+            eos_id: -1,
+            stop_token_ids: Vec::new(),
+            sampling: SamplingParams::greedy(),
+            cache_plan: PromptCachePlan::default(),
+            multimodal_inputs: Vec::new(),
+        },
+        tx,
+        cancel: cancel.clone(),
+        reply: reply_tx,
+        guard: (),
+    };
+    (pending, rx, cancel, reply_rx)
+}

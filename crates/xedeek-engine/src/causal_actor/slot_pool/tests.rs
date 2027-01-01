@@ -1,0 +1,288 @@
+//! Unit tests for [`super::SlotPool`] scheduling, chunked prefill, speculative verification,
+//! cancellation reclamation, and multimodal slot lifecycle.
+
+use std::collections::VecDeque;
+
+use xedeek_runtime::api::{InferenceError, MultimodalEmbedding};
+
+use super::test_support::{make_pending_req, FakeBatchBackend};
+use super::{DraftPolicy, SlotPool};
+
+#[test]
+fn slot_pool_interleaves_chunked_prefill_batches_decode_and_reclaims_cancelled() {
+    let mut backend = FakeBatchBackend::new(6, 3, 2);
+    let mut pool = SlotPool::new(2).with_prefill_chunk_m(2);
+    let mut pending = VecDeque::new();
+
+    let (p0, _rx0, _c0, mut r0) = make_pending_req(vec![10, 11, 12, 13], 3);
+    let (p1, _rx1, _c1, mut r1) = make_pending_req(vec![100, 101], 3);
+    pending.push_back(p0);
+    pending.push_back(p1);
+
+    pool.admit_from_pending(&mut backend, &mut pending);
+    assert_eq!(pool.active_count(), 2);
+    assert_eq!(backend.allow_l1_calls, vec![(0, false), (1, false)]);
+    assert!(backend.l1_invalidations >= 2);
+
+    let b1 = pool.step_once(&mut backend);
+    assert_eq!(b1.prefill_tokens(), 2);
+    assert_eq!(backend.prefill_chunks, vec![(0, 0, 2)]);
+    assert_eq!(backend.decode_batches.len(), 0);
+
+    let b2 = pool.step_once(&mut backend);
+    assert_eq!((b2.prefill_tokens(), b2.decode_tokens()), (2, 1));
+    assert_eq!(backend.prefill_chunks, vec![(0, 0, 2), (0, 2, 2)]);
+    assert_eq!(backend.decode_batches.len(), 1);
+    assert_eq!(backend.decode_batches[0].len(), 1);
+
+    pool.step_once(&mut backend);
+    assert_eq!(backend.prefill_chunks.len(), 3);
+    assert_eq!(backend.decode_batches[1].len(), 2);
+    assert_eq!(
+        r0.try_recv().unwrap().unwrap().generated,
+        vec![100, 101, 102]
+    );
+    assert_eq!(pool.active_count(), 1);
+
+    pool.step_once(&mut backend);
+    assert_eq!(
+        r1.try_recv().unwrap().unwrap().generated,
+        vec![101, 102, 103]
+    );
+    assert_eq!(pool.active_count(), 0);
+    assert_eq!(backend.kv.free_pages(), 6);
+
+    let (p2, _rx2, cancel, mut r2) = make_pending_req(vec![50, 51], 5);
+    pending.push_back(p2);
+    pool.admit_from_pending(&mut backend, &mut pending);
+    pool.step_once(&mut backend);
+    assert_eq!(pool.active_count(), 1);
+    assert_eq!(backend.kv.free_pages(), 5);
+
+    cancel.cancel();
+    assert_eq!(pool.reap_cancelled(&mut backend), 1);
+    assert_eq!(pool.active_count(), 0);
+    assert_eq!(backend.kv.free_pages(), 6);
+    assert!(r2.try_recv().unwrap().unwrap().cancelled);
+}
+
+#[test]
+fn unified_step_batch_coexists_multi_slot_spec_decode_and_prefill_within_budget() {
+    let mut backend = FakeBatchBackend::new(32, 16, 4);
+    backend.slot_policies = vec![
+        DraftPolicy::Neural { max_draft_k: 3 },
+        DraftPolicy::Neural { max_draft_k: 2 },
+        DraftPolicy::None,
+        DraftPolicy::None,
+    ];
+    backend.drafter_wrong_after = Some(1);
+    let mut pool = SlotPool::new(4).with_token_budget(16);
+    let mut pending = VecDeque::new();
+
+    let (r0, _rx0, _c0, mut rep0) = make_pending_req(vec![1, 2], 8);
+    let (r1, _rx1, _c1, mut rep1) = make_pending_req(vec![3, 4], 7);
+    let (r2, _rx2, _c2, mut rep2) = make_pending_req(vec![5, 6], 4);
+    let (r3, _rx3, _c3, mut rep3) = make_pending_req(vec![7; 20], 2);
+    pending.extend([r0, r1, r2, r3]);
+
+    pool.admit_from_pending(&mut backend, &mut pending);
+    assert_eq!(pool.active_count(), 4);
+    assert_eq!(
+        pool.slot_draft_policy(0),
+        DraftPolicy::Neural { max_draft_k: 3 }
+    );
+    assert_eq!(
+        pool.slot_draft_policy(1),
+        DraftPolicy::Neural { max_draft_k: 2 }
+    );
+    assert_eq!(pool.slot_draft_policy(2), DraftPolicy::None);
+
+    // Step 1: Slot 0 prefills (2 toks) -> emits 100 -> immediately runs SpecVerify (1+3=4 toks).
+    let b1 = pool.step_once(&mut backend);
+    assert!(b1.total_tokens <= b1.token_budget);
+    assert_eq!((b1.prefill_tokens(), b1.spec_verify_slots()), (2, 1));
+
+    // Step 2: Slot 1 prefills (2 toks) -> Slot 0 + Slot 1 BOTH run SpecVerify concurrently!
+    let b2 = pool.step_once(&mut backend);
+    assert!(b2.total_tokens <= b2.token_budget);
+    assert_eq!(b2.spec_verify_slots(), 2);
+
+    // Step 3: Slot 2 prefills (2 toks) -> Slot 0 + Slot 1 SpecVerify + Slot 2 Decode coexist!
+    let b3 = pool.step_once(&mut backend);
+    assert!(b3.total_tokens <= b3.token_budget);
+    assert_eq!((b3.decode_tokens(), b3.spec_verify_slots()), (1, 2));
+
+    // Step 4+: Slot 3 prefills bounded by budget alongside active slots until all complete.
+    let b4 = pool.step_once(&mut backend);
+    assert!(b4.total_tokens <= b4.token_budget);
+    let b5 = pool.step_once(&mut backend);
+    assert!(b5.total_tokens <= b5.token_budget);
+    let b6 = pool.step_once(&mut backend);
+    assert!(b6.total_tokens <= b6.token_budget);
+    assert_eq!(pool.active_count(), 0);
+    assert_eq!(backend.kv.free_pages(), 32);
+
+    let m0 = rep0.try_recv().unwrap().unwrap();
+    let m1 = rep1.try_recv().unwrap().unwrap();
+    let m2 = rep2.try_recv().unwrap().unwrap();
+    let m3 = rep3.try_recv().unwrap().unwrap();
+    assert_eq!(m0.generated, vec![100, 101, 102, 103, 104, 105, 106, 107]);
+    assert_eq!(m1.generated, vec![101, 102, 103, 104, 105, 106, 107]);
+    assert_eq!(m2.generated, vec![102, 103, 104, 105]);
+    assert_eq!(m3.generated, vec![103, 104]);
+    assert!(m0.spec_proposed_tokens > 0 && m0.spec_accepted_tokens > 0);
+    assert!(m1.spec_proposed_tokens > 0 && m1.spec_accepted_tokens > 0);
+}
+
+#[test]
+fn prompt_lookup_slot_drafter_rolls_back_rejected_kv_pages_losslessly() {
+    let mut backend = FakeBatchBackend::new(8, 4, 2);
+    backend.slot_policies = vec![
+        DraftPolicy::PromptLookup { max_draft_k: 3 },
+        DraftPolicy::None,
+    ];
+    let mut pool = SlotPool::new(2).with_token_budget(64);
+    let mut pending = VecDeque::new();
+
+    // Repeated 8-token suffix `[1..=7, 100]` followed by `[101, 999, 103]` exercises match + rollback.
+    let prompt = vec![1, 2, 3, 4, 5, 6, 7, 100, 101, 999, 103, 1, 2, 3, 4, 5, 6, 7];
+    let (r0, _rx0, _c0, mut rep0) = make_pending_req(prompt, 5);
+    pending.push_back(r0);
+    pool.admit_from_pending(&mut backend, &mut pending);
+
+    let b1 = pool.step_once(&mut backend);
+    assert_eq!(b1.spec_verify_slots(), 1);
+    let b2 = pool.step_once(&mut backend);
+    let b3 = pool.step_once(&mut backend);
+    assert!(b2.total_tokens <= b2.token_budget && b3.total_tokens <= b3.token_budget);
+    let m0 = rep0.try_recv().unwrap().unwrap();
+    assert_eq!(m0.generated, vec![100, 101, 102, 103, 104]);
+    assert_eq!((m0.spec_proposed_tokens, m0.spec_accepted_tokens), (3, 1));
+    assert_eq!(pool.active_count(), 0);
+    assert_eq!(backend.kv.free_pages(), 8);
+}
+
+#[test]
+fn slot_pool_uses_full_chunk_when_idle_and_256_when_decoding() {
+    let mut backend = FakeBatchBackend::new(32, 16, 4);
+    let mut pool = SlotPool::new(4).with_idle_prefill_chunk_m(512);
+    let mut pending = VecDeque::new();
+
+    let (req0, _rx0, _c0, _rep0) = make_pending_req(vec![1; 512], 5);
+    pending.push_back(req0);
+    pool.admit_from_pending(&mut backend, &mut pending);
+    assert_eq!(pool.active_count(), 1);
+    assert_eq!(backend.allow_l1_calls, vec![(0, true)]);
+
+    pool.step_once(&mut backend);
+    assert_eq!(backend.prefill_chunks, vec![(0, 0, 512)]);
+    assert_eq!(backend.decode_batches, vec![vec![(0, 100, 512)]]);
+
+    let (req1, _rx1, _c1, _rep1) = make_pending_req(vec![2; 512], 3);
+    pending.push_back(req1);
+    pool.admit_from_pending(&mut backend, &mut pending);
+    assert_eq!(pool.active_count(), 2);
+    assert!(backend.l1_invalidations >= 1);
+
+    pool.step_once(&mut backend);
+    assert_eq!(backend.prefill_chunks, vec![(0, 0, 512), (1, 0, 256)]);
+    assert_eq!(
+        backend.decode_batches,
+        vec![vec![(0, 100, 512)], vec![(0, 101, 513)]]
+    );
+
+    pool.step_once(&mut backend);
+    assert_eq!(
+        backend.prefill_chunks,
+        vec![(0, 0, 512), (1, 0, 256), (1, 256, 256)]
+    );
+    assert_eq!(
+        backend.decode_batches,
+        vec![
+            vec![(0, 100, 512)],
+            vec![(0, 101, 513)],
+            vec![(0, 102, 514), (1, 101, 512)],
+        ]
+    );
+}
+
+#[test]
+fn grammar_waits_even_when_a_slot_is_free() {
+    let mut backend = FakeBatchBackend::new(16, 8, 2);
+    let mut pool = SlotPool::new(2);
+    let (text, _rx0, _, _rep0) = make_pending_req(vec![1], 3);
+    let (mut grammar, _rx1, _, _rep1) = make_pending_req(vec![2], 4);
+    grammar.req.sampling.response_format = xedeek_runtime::api::ResponseFormatMode::JsonObject;
+    let mut pending = VecDeque::from([text, grammar]);
+    pool.admit_from_pending(&mut backend, &mut pending);
+    assert_eq!(pool.active_count(), 1);
+    assert_eq!(pending.front().unwrap().req.prompt_ids, [2]);
+}
+
+#[test]
+fn admit_from_pending_batches_concurrent_multimodal_slots_and_clears_independently() {
+    let mut backend = FakeBatchBackend::new(16, 8, 4);
+    let mut pool = SlotPool::new(4).with_prefill_chunk_m(8);
+    let mut pending = VecDeque::new();
+
+    let mk_mm = |offset: usize, hash: u8| MultimodalEmbedding {
+        token_offset: offset,
+        grid_thw: [1, 2, 2],
+        content_hash: [hash; 16],
+        payload: xedeek_runtime::api::MultimodalPayload::Encoded(std::sync::Arc::from([0u16; 4])),
+    };
+
+    let (mut mm0, _rx0, _c0, mut rep0) = make_pending_req(vec![10, 11, 12, 13], 2);
+    mm0.req.multimodal_inputs.push(mk_mm(1, 0x11));
+    let (mut mm1, _rx1, _c1, mut rep1) = make_pending_req(vec![20, 21, 22, 23], 3);
+    mm1.req.multimodal_inputs.push(mk_mm(2, 0x22));
+    let (text2, _rx2, _c2, mut rep2) = make_pending_req(vec![30, 31], 2);
+    pending.push_back(mm0);
+    pending.push_back(mm1);
+    pending.push_back(text2);
+
+    pool.admit_from_pending(&mut backend, &mut pending);
+    assert_eq!((pool.active_count(), pending.len()), (3, 0));
+    assert_eq!(
+        backend.active_multimodal,
+        vec![Some(1), Some(1), None, None]
+    );
+
+    // Step 1: prefill slot 0 + decode slot 0 (reaches max_gen=2 -> finishes & clears slot 0 only).
+    pool.step_once(&mut backend);
+    assert_eq!(rep0.try_recv().unwrap().unwrap().generated, vec![100, 101]);
+    assert_eq!(backend.active_multimodal, vec![None, Some(1), None, None]);
+
+    // Step 2: prefill slot 1 + decode slot 1 (2/3 tokens).
+    pool.step_once(&mut backend);
+    assert_eq!(backend.active_multimodal, vec![None, Some(1), None, None]);
+
+    // Step 3: prefill slot 2 + batched decode slots 1 and 2 (both finish & clear).
+    pool.step_once(&mut backend);
+    assert_eq!(
+        rep1.try_recv().unwrap().unwrap().generated,
+        vec![101, 102, 103]
+    );
+    assert_eq!(rep2.try_recv().unwrap().unwrap().generated, vec![102, 103]);
+    assert_eq!(pool.active_count(), 0);
+    assert_eq!(backend.active_multimodal, vec![None, None, None, None]);
+
+    // CachedPrefixSkip without restored prefix fails cleanly with MultimodalPrefixEvicted.
+    let (mut skip_req, _rx3, _c3, mut rep3) = make_pending_req(vec![40, 41, 42], 2);
+    skip_req.req.multimodal_inputs.push(MultimodalEmbedding {
+        token_offset: 1,
+        grid_thw: [1, 2, 2],
+        content_hash: [0x33; 16],
+        payload: xedeek_runtime::api::MultimodalPayload::CachedPrefixSkip,
+    });
+    pending.push_back(skip_req);
+    pool.admit_from_pending(&mut backend, &mut pending);
+    assert_eq!(pool.active_count(), 0);
+    assert!(matches!(
+        rep3.try_recv().unwrap(),
+        Err(InferenceError::MultimodalPrefixEvicted {
+            required: 2,
+            actual: 0
+        })
+    ));
+}
