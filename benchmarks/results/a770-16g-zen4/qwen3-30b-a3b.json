@@ -1,35 +1,24 @@
 {
-  "git_sha": "746df39",
+  "git_sha": "b64be52",
   "hardware": {
-    "family": "HybridMoe",
+    "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
+    "family": "hybrid-moe",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
-    "hot_cap": 119,
-    "kv_quant": "q8"
+    "hot_cap": "117/128",
+    "weight_precision": "native (W4A16_G128)"
   },
   "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
-      "tg128@d0": 140.59,
-      "tg128@d4096": 89.78
+      "tg128@d0": 136.57,
+      "tg128@d4096": 111.6
     },
-    "load_s": 8.27,
-    "peak_rss_gib": 16.11,
-    "peak_vram_gib": 15.28,
+    "load_s": 8.42,
+    "peak_rss_gib": 14.97,
+    "peak_vram_gib": 15.36,
     "prefill_tok_s": {
-      "pp2048": 869.8,
-      "pp512": 891.4
-    }
-  },
-  "layer2": {
-    "pure": {
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 7.16,
-      "tok_s_per_user_mean": 140.47,
-      "tok_s_per_user_p50": 139.72,
-      "tok_s_total": 133.69,
-      "ttft_p50_ms": 63.8,
-      "vram_gib": 15.28
+      "pp2048": 1042.91,
+      "pp512": 1067.68
     }
   },
   "layer3": {
@@ -43,11 +32,11 @@
       "tools": true
     },
     "ok": true,
-    "peak_rss_gib": 15.804,
-    "peak_vram_gib": 15.294
+    "peak_rss_gib": 16.87,
+    "peak_vram_gib": 15.36
   },
   "model": "qwen3-30b-a3b",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-08T04:22:31Z"
+  "timestamp_utc": "2027-01-01T05:07:53Z"
 }

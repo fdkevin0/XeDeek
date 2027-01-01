@@ -1,61 +1,25 @@
 {
-  "git_sha": "ce913d0",
+  "git_sha": "b64be52",
   "hardware": {
-    "backing": "heap + direct_io_uring",
+    "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
+    "family": "flash-next-moe",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
-    "hot_cap": 108
+    "hot_cap": "59/512",
+    "weight_precision": "native (W4A16_G128)"
   },
   "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
-      "tg128@d0": 54.0,
-      "tg128@d4096": 42.76
+      "tg128@d0": 26.74,
+      "tg128@d4096": 24.24
     },
-    "load_s": 45.09,
+    "load_s": 46.4,
     "majflt": 0,
-    "peak_rss_gib": 63.33,
+    "peak_rss_gib": 61.82,
     "peak_vram_gib": 15.21,
     "prefill_tok_s": {
-      "pp2048": 697.0,
-      "pp512": 446.0
-    }
-  },
-  "layer2": {
-    "dflash2": {
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 33.34,
-      "tok_s_per_user_mean": 30.13,
-      "tok_s_per_user_p50": 29.99,
-      "tok_s_total": 24.8,
-      "tokens_per_step": 1.91,
-      "ttft_mean_ms": 1051.4,
-      "ttft_p50_ms": 881.1,
-      "vram_gib": 15.31
-    },
-    "mtp": {
-      "accept_rate": 0.695,
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 21.15,
-      "tok_s_per_user_mean": 47.19,
-      "tok_s_per_user_p50": 47.29,
-      "tok_s_total": 37.07,
-      "tokens_per_step": 1.69,
-      "ttft_mean_ms": 1063.4,
-      "ttft_p50_ms": 891.4,
-      "vram_gib": 15.46
-    },
-    "pure": {
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 23.65,
-      "tok_s_per_user_mean": 42.75,
-      "tok_s_per_user_p50": 42.28,
-      "tok_s_total": 38.21,
-      "ttft_mean_ms": 560.4,
-      "ttft_p50_ms": 531.5,
-      "vram_gib": 15.33
+      "pp2048": 389.53,
+      "pp512": 296.56
     }
   },
   "layer3": {
@@ -69,11 +33,11 @@
       "tools": true
     },
     "ok": true,
-    "peak_rss_gib": 63.71,
-    "peak_vram_gib": 15.31
+    "peak_rss_gib": 60.78,
+    "peak_vram_gib": 15.21
   },
   "model": "qwen3.8-flash-next",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-07T10:12:42Z"
+  "timestamp_utc": "2027-01-01T06:13:12Z"
 }

@@ -1,44 +1,23 @@
 {
-  "git_sha": "a761cf8",
+  "git_sha": "b64be52",
   "hardware": {
-    "family": "Qwen3Dense",
+    "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
+    "family": "qwen3-dense",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
-    "kv_quant": "q8"
+    "weight_precision": "native (W4A16_G128)"
   },
   "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
-      "tg128@d0": 80.88,
-      "tg128@d4096": 65.78
+      "tg128@d0": 73.7,
+      "tg128@d4096": 66.7
     },
-    "load_s": 3.59,
-    "peak_rss_gib": 2.88,
-    "peak_vram_gib": 5.13,
+    "load_s": 5.58,
+    "peak_rss_gib": 1.69,
+    "peak_vram_gib": 5.71,
     "prefill_tok_s": {
-      "pp2048": 3226.7,
-      "pp512": 3590.6
-    }
-  },
-  "layer2": {
-    "dflash": {
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 22.5,
-      "tok_s_per_user_mean": 51.04,
-      "tok_s_per_user_p50": 44.45,
-      "tok_s_total": 46.5,
-      "ttft_p50_ms": 123.1,
-      "vram_gib": 5.75
-    },
-    "pure": {
-      "completed_requests": 24,
-      "error_rate_pct": 0.0,
-      "itl_p50_ms": 12.43,
-      "tok_s_per_user_mean": 80.57,
-      "tok_s_per_user_p50": 80.45,
-      "tok_s_total": 78.95,
-      "ttft_p50_ms": 46.2,
-      "vram_gib": 5.13
+      "pp2048": 3581.42,
+      "pp512": 3996.45
     }
   },
   "layer3": {
@@ -54,11 +33,11 @@
       "tools": true
     },
     "ok": false,
-    "peak_rss_gib": 2.88,
-    "peak_vram_gib": 5.13
+    "peak_rss_gib": 5.16,
+    "peak_vram_gib": 5.71
   },
   "model": "qwen3-8b",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-08T04:04:35Z"
+  "timestamp_utc": "2027-01-01T06:04:54Z"
 }
