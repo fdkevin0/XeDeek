@@ -530,13 +530,13 @@ impl EmbeddedMtpRunner {
                 .dispatch(cat, list, x, out, TypedResidual::None, 1)?;
             (d.logits_f16.addr(), lm.out_features)
         };
-        let eff_mask = if use_pruned_mask {
-            Some(pruned_mask.as_slice())
-        } else if full || self.w.vocab_map.is_empty() {
-            bitmask
-        } else {
-            Some(pruned_mask.as_slice())
-        };
+        let eff_mask = bitmask.map(|bm| {
+            if use_pruned_mask || (!full && !self.w.vocab_map.is_empty()) {
+                pruned_mask.as_slice()
+            } else {
+                bm
+            }
+        });
         let eff_readout = if eff_mask.is_some() {
             MtpReadoutMode::TopK64
         } else {

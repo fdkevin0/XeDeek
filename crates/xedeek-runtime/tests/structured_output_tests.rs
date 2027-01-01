@@ -1072,3 +1072,72 @@ args: %json {"type":"object","properties":{"city":{"type":"string"}},"required":
     let all_allowed = vec![(1u32 << vocab.len()) - 1];
     assert_lookahead_rows(&mut text_mask, &[8], &[all_allowed.clone(), all_allowed]);
 }
+
+fn greedy_encode_pieces(vocab: &[Vec<u8>], text: &str) -> Vec<u32> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let mut best: Option<(usize, u32)> = None;
+        for (id, piece) in vocab.iter().enumerate() {
+            if !piece.is_empty()
+                && bytes[off..].starts_with(piece)
+                && best.is_none_or(|(len, _)| piece.len() > len)
+            {
+                best = Some((piece.len(), id as u32));
+            }
+        }
+        let Some((len, id)) = best else {
+            return Vec::new();
+        };
+        out.push(id);
+        off += len;
+    }
+    out
+}
+
+#[test]
+fn canonical_encoder_enables_multi_token_llguidance_compute_ff_tokens() {
+    let vocab: Vec<Vec<u8>> = vec![
+        b"{".to_vec(),       // 0
+        b"\"".to_vec(),      // 1
+        b":".to_vec(),       // 2
+        b"}".to_vec(),       // 3
+        b"a".to_vec(),       // 4
+        b"k".to_vec(),       // 5
+        b"v".to_vec(),       // 6
+        b"c".to_vec(),       // 7 (prefix ambiguity -> popcount > 1!)
+        b"cl".to_vec(),      // 8
+        b"clus".to_vec(),    // 9
+        b"ter".to_vec(),     // 10
+        b"cluster".to_vec(), // 11
+        b"_name".to_vec(),   // 12
+        b"1".to_vec(),       // 13
+        b"2".to_vec(),       // 14
+        Vec::new(),          // 15: EOS
+    ];
+    let schema = json!({
+        "type": "object",
+        "properties": { "cluster_name": { "type": "integer", "enum": [1, 2] } },
+        "required": ["cluster_name"],
+        "additionalProperties": false
+    });
+    let approx = StructuredOutputFactory::new(&vocab, Some(15)).expect("approx");
+    let mut approx_mask = approx.json_schema_mask(&schema).expect("approx mask");
+    assert!(approx_mask.advance_token(0)); // {
+    assert!(approx_mask.advance_token(1)); // "
+    assert!(approx_mask.popcount().unwrap_or(0) > 1);
+    assert_eq!(approx_mask.compute_ff_tokens(), [] as [u32; 0]);
+
+    let vocab_arc = std::sync::Arc::new(vocab.clone());
+    let enc: xedeek_runtime::sampler::CanonicalByteEncoder =
+        std::sync::Arc::new(move |s| greedy_encode_pieces(&vocab_arc, s));
+    let canon =
+        StructuredOutputFactory::new_with_encoder(&vocab, Some(15), Some(enc)).expect("canonical");
+    let mut canon_mask = canon.json_schema_mask(&schema).expect("canon mask");
+    assert!(canon_mask.advance_token(0)); // {
+    assert!(canon_mask.advance_token(1)); // "
+    assert_eq!(canon_mask.popcount(), Some(1));
+    let ff = canon_mask.compute_ff_tokens();
+    assert_eq!(ff, vec![11, 12, 1]);
+}

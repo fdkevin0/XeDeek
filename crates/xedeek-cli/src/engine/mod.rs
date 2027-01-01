@@ -43,6 +43,14 @@ impl<T: CausalTarget + 'static> ManagedEngine for ManagedCausalEngine<T> {
     ) -> std::result::Result<(), InferenceError> {
         Self::set_vocab_pieces(self, vocab).map_err(|e| InferenceError::Execution(e.to_string()))
     }
+    fn set_structured_vocab(
+        &self,
+        vocab: Arc<Vec<Vec<u8>>>,
+        encoder: Option<xedeek_runtime::sampler::CanonicalByteEncoder>,
+    ) -> std::result::Result<(), InferenceError> {
+        Self::set_structured_vocab(self, vocab, encoder)
+            .map_err(|e| InferenceError::Execution(e.to_string()))
+    }
     fn profile_decode_ops(
         &self,
         prompt_ids: &[i32],
@@ -166,23 +174,29 @@ fn load_embedded_gguf_tokenizer(path: &Path, spec: &ModelSpec) -> Result<ModelTo
     })
 }
 
-fn extract_vocab_pieces_for_spec(model_id: &str, spec: &ModelSpec) -> Option<Vec<Vec<u8>>> {
+fn extract_structured_bpe_for_spec(
+    model_id: &str,
+    spec: &ModelSpec,
+) -> Option<xedeek_frontend::tokenizer::BpeTokenizer> {
     let explicit = normalize_optional_path(spec.tokenizer.as_deref());
     let (res, label) = if explicit.is_none() && is_gguf_model_path(&spec.model) {
         (
-            load_embedded_gguf_tokenizer(&spec.model, spec).map(|t| t.vocab_pieces()),
+            load_embedded_gguf_tokenizer(&spec.model, spec).map(|t| t.bpe().clone()),
             "embedded GGUF tokenizer",
         )
     } else {
         let p = resolve_tokenizer_path(&spec.model, explicit)?;
         (
-            xedeek_frontend::tokenizer::BpeTokenizer::from_file(&p)
-                .map(|t| t.vocab_pieces())
-                .map_err(anyhow::Error::new),
+            xedeek_frontend::tokenizer::BpeTokenizer::from_file(&p).map_err(anyhow::Error::new),
             "tokenizer.json",
         )
     };
-    res.map_err(|err| tracing::warn!(model = %model_id, error = %err, "failed to extract vocab pieces from {label}")).ok()
+    res.map_err(|err| tracing::warn!(model = %model_id, error = %err, "failed to extract tokenizer from {label}")).ok()
+}
+
+#[cfg(test)]
+fn extract_vocab_pieces_for_spec(model_id: &str, spec: &ModelSpec) -> Option<Vec<Vec<u8>>> {
+    extract_structured_bpe_for_spec(model_id, spec).map(|t| t.vocab_pieces())
 }
 
 fn finalize_loaded_engine(
@@ -191,9 +205,20 @@ fn finalize_loaded_engine(
     spec: &ModelSpec,
     engine: Arc<dyn ManagedEngine>,
 ) -> Arc<dyn ManagedEngine> {
-    if let Some(pieces) = extract_vocab_pieces_for_spec(model_id, spec).filter(|p| !p.is_empty()) {
-        if let Err(err) = engine.set_vocab_pieces(Arc::new(pieces)) {
-            tracing::warn!(model = %model_id, error = %err, "failed to attach tokenizer vocab pieces for json_object grammar masking");
+    if let Some(bpe) = extract_structured_bpe_for_spec(model_id, spec) {
+        let pieces = bpe.vocab_pieces();
+        if !pieces.is_empty() {
+            let bpe = Arc::new(bpe);
+            let encoder: xedeek_runtime::sampler::CanonicalByteEncoder = Arc::new(move |text| {
+                bpe.encode(text).map_or_default(|ids| {
+                    ids.into_iter()
+                        .filter_map(|id| u32::try_from(id).ok())
+                        .collect()
+                })
+            });
+            if let Err(err) = engine.set_structured_vocab(Arc::new(pieces), Some(encoder)) {
+                tracing::warn!(model = %model_id, error = %err, "failed to attach tokenizer vocab pieces for structured output masking");
+            }
         }
     }
     let info = engine.runtime_info();

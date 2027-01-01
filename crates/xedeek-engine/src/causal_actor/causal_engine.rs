@@ -65,6 +65,7 @@ enum ActorCmd<T: CausalTarget> {
     },
     SetVocabPieces {
         vocab: Arc<Vec<Vec<u8>>>,
+        encoder: Option<xedeek_runtime::sampler::CanonicalByteEncoder>,
         reply: std_mpsc::SyncSender<Result<(), EngineError>>,
     },
     ForwardGreedyParity {
@@ -148,8 +149,12 @@ fn handle_actor_control<T: CausalTarget>(
             let _ = reply.send(Ok(()));
             false
         }
-        ActorCmd::SetVocabPieces { vocab, reply } => {
-            st.structured_cache.set_vocab_pieces(vocab);
+        ActorCmd::SetVocabPieces {
+            vocab,
+            encoder,
+            reply,
+        } => {
+            st.structured_cache.set_vocab_with_encoder(vocab, encoder);
             let _ = reply.send(Ok(()));
             false
         }
@@ -1209,7 +1214,21 @@ impl<T: CausalTarget> ManagedCausalEngine<T> {
 
     /// Attaches per-token decoded UTF-8/byte vocabulary pieces used by `response_format: json_object`.
     pub fn set_vocab_pieces(&self, vocab: Arc<Vec<Vec<u8>>>) -> Result<(), EngineError> {
-        self.rpc(|reply| ActorCmd::SetVocabPieces { vocab, reply })
+        self.set_structured_vocab(vocab, None)
+    }
+
+    /// Attaches per-token vocabulary pieces and an optional canonical UTF-8 BPE encoder enabling
+    /// multi-token `llguidance` fast-forward jump-forward decoding.
+    pub fn set_structured_vocab(
+        &self,
+        vocab: Arc<Vec<Vec<u8>>>,
+        encoder: Option<xedeek_runtime::sampler::CanonicalByteEncoder>,
+    ) -> Result<(), EngineError> {
+        self.rpc(|reply| ActorCmd::SetVocabPieces {
+            vocab,
+            encoder,
+            reply,
+        })
     }
 
     /// Runs `f` with exclusive mutable access to the underlying `CausalTarget`.

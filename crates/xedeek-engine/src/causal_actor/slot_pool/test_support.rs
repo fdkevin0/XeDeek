@@ -60,7 +60,8 @@ impl FakeBatchBackend {
     }
 
     pub(crate) fn set_vocab(&mut self, vocab: Vec<Vec<u8>>, logits: Vec<f32>) {
-        self.structured_cache.set_vocab_pieces(Arc::new(vocab));
+        self.structured_cache
+            .set_vocab_with_encoder(Arc::new(vocab), None);
         self.scripted_logits = logits;
     }
 

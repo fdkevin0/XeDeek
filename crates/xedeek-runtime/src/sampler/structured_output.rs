@@ -9,7 +9,54 @@ use llguidance::{JsonCompileOptions, Logger, Matcher, ParserFactory};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
-use toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie};
+use toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenizerEnv};
+
+/// Canonical UTF-8 text-to-token encoder callback used by `llguidance` fast-forward
+/// (`compute_ff_tokens()`) to preserve exact model BPE boundaries.
+pub type CanonicalByteEncoder = Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
+
+struct CanonicalTokEnv {
+    trie: TokTrie,
+    encode: CanonicalByteEncoder,
+    vocab_len: usize,
+}
+
+impl TokenizerEnv for CanonicalTokEnv {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<u32> {
+        if let Ok(text) = std::str::from_utf8(s) {
+            let ids = (self.encode)(text);
+            if !ids.is_empty()
+                && ids.iter().all(|&id| (id as usize) < self.vocab_len)
+                && self.trie.decode_raw(&ids) == s
+            {
+                return ids;
+            }
+        }
+        self.trie.greedy_tokenize(s)
+    }
+
+    fn tokenize_is_canonical(&self) -> bool {
+        true
+    }
+}
+
+fn encoder_is_byte_canonical(
+    trie: &TokTrie,
+    vocab_len: usize,
+    encode: &CanonicalByteEncoder,
+) -> bool {
+    const PROBES: [&str; 2] = ["a", "{\"k\":\"v\"}"];
+    PROBES.iter().all(|&probe| {
+        let ids = encode(probe);
+        !ids.is_empty()
+            && ids.iter().all(|&id| (id as usize) < vocab_len)
+            && trie.decode_raw(&ids) == probe.as_bytes()
+    })
+}
 
 /// Token-ID boundaries allowing unconstrained reasoning (e.g. `[THINK]...[/THINK]` or
 /// `<think>...</think>`) before activating a structured-output grammar mask, with an optional
@@ -258,6 +305,25 @@ impl StructuredOutputFactory {
         vocab_pieces: &[Vec<u8>],
         eos_id: Option<u32>,
     ) -> Result<Self, StructuredOutputError> {
+        Self::new_with_encoder(vocab_pieces, eos_id, None)
+    }
+
+    /// Builds a reusable [`StructuredOutputFactory`] with an optional canonical UTF-8 BPE encoder
+    /// enabling multi-token `llguidance` fast-forward (`compute_ff_tokens()`).
+    ///
+    /// When `encoder` is `Some` and passes exact byte round-trip verification (ruling out
+    /// prefix-space-injecting tokenizers), `llguidance` uses it for BPE-boundary-safe jump-forward;
+    /// otherwise falls back cleanly to [`ApproximateTokEnv`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructuredOutputError::InitFailed`] if the vocabulary size exceeds `TokTrie`'s
+    /// 24-bit token limit (`0x00FF_FFFF`) or `llguidance` fails to initialize its bias slicer.
+    pub fn new_with_encoder(
+        vocab_pieces: &[Vec<u8>],
+        eos_id: Option<u32>,
+        encoder: Option<CanonicalByteEncoder>,
+    ) -> Result<Self, StructuredOutputError> {
         let vocab_len = vocab_pieces.len();
         let real_eos = eos_id.filter(|&id| (id as usize) < vocab_len);
         let total_tokens = vocab_len
@@ -296,7 +362,16 @@ impl StructuredOutputFactory {
                 think_allowed.allow_token(idx as u32);
             }
         }
-        let tok_env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
+        let tok_env: TokEnv = match encoder {
+            Some(encode) if encoder_is_byte_canonical(&trie, vocab_len, &encode) => {
+                Arc::new(CanonicalTokEnv {
+                    trie,
+                    encode,
+                    vocab_len,
+                })
+            }
+            _ => Arc::new(ApproximateTokEnv::new(trie)),
+        };
         let mut factory = ParserFactory::new_simple(&tok_env)
             .map_err(|err| StructuredOutputError::InitFailed(err.to_string()))?;
         factory.quiet();

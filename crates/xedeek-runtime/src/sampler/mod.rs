@@ -30,8 +30,8 @@ pub use params::{
     DraftDist, ResponseFormatMode, SamplingParams, SamplingParamsError, SpecVerifyResult,
 };
 pub use structured_output::{
-    validate_json_schema, validate_lark_grammar, StructuredOutputError, StructuredOutputFactory,
-    StructuredOutputMask, ThinkFence,
+    validate_json_schema, validate_lark_grammar, CanonicalByteEncoder, StructuredOutputError,
+    StructuredOutputFactory, StructuredOutputMask, ThinkFence,
 };
 
 use crate::sampler::leviathan::verify_from_distribution;

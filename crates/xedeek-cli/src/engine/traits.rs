@@ -29,6 +29,16 @@ pub trait ManagedEngine: InferenceEngine {
         Ok(())
     }
 
+    /// Attaches decoded per-token byte pieces and an optional canonical BPE encoder enabling
+    /// multi-token `llguidance` fast-forward jump-forward decoding.
+    fn set_structured_vocab(
+        &self,
+        vocab: Arc<Vec<Vec<u8>>>,
+        _encoder: Option<xedeek_runtime::sampler::CanonicalByteEncoder>,
+    ) -> std::result::Result<(), InferenceError> {
+        self.set_vocab_pieces(vocab)
+    }
+
     /// Run a calibrated per-op GPU hardware timestamp waterfall across warm `M=1` decode
     /// (`batch_m == 1`) or `M=2..=8` speculative verify (`batch_m > 1`) steps.
     ///

@@ -20,8 +20,8 @@ use xedeek_runtime::api::{
     ResponseFormatMode, TokenBatch,
 };
 use xedeek_runtime::sampler::{
-    compute_token_logprob, SamplingParams, StructuredOutputFactory, StructuredOutputMask,
-    TokenLogprob, TokenSampler,
+    compute_token_logprob, CanonicalByteEncoder, SamplingParams, StructuredOutputFactory,
+    StructuredOutputMask, TokenLogprob, TokenSampler,
 };
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
@@ -1495,6 +1495,7 @@ pub fn requires_full_logits(sampling: &SamplingParams) -> bool {
 #[derive(Default)]
 pub(crate) struct StructuredOutputCache {
     vocab_pieces: Option<Arc<Vec<Vec<u8>>>>,
+    encoder: Option<CanonicalByteEncoder>,
     cached_factory: Option<(Option<u32>, Arc<StructuredOutputFactory>)>,
 }
 
@@ -1503,12 +1504,18 @@ impl StructuredOutputCache {
     pub(crate) const fn new() -> Self {
         Self {
             vocab_pieces: None,
+            encoder: None,
             cached_factory: None,
         }
     }
 
-    pub(crate) fn set_vocab_pieces(&mut self, vocab: Arc<Vec<Vec<u8>>>) {
+    pub(crate) fn set_vocab_with_encoder(
+        &mut self,
+        vocab: Arc<Vec<Vec<u8>>>,
+        encoder: Option<CanonicalByteEncoder>,
+    ) {
         self.vocab_pieces = Some(vocab);
+        self.encoder = encoder;
         self.cached_factory = None;
     }
 
@@ -1527,8 +1534,12 @@ impl StructuredOutputCache {
         let needs_rebuild =
             !matches!(self.cached_factory, Some((cached_eos, _)) if cached_eos == eos);
         if needs_rebuild {
-            let factory = StructuredOutputFactory::new(vocab.as_slice(), eos)
-                .map_err(|err| EngineError::InvalidInput(err.to_string()))?;
+            let factory = StructuredOutputFactory::new_with_encoder(
+                vocab.as_slice(),
+                eos,
+                self.encoder.clone(),
+            )
+            .map_err(|err| EngineError::InvalidInput(err.to_string()))?;
             self.cached_factory = Some((eos, Arc::new(factory)));
         }
         let (_, ref factory) = self.cached_factory.as_ref().ok_or_else(|| {
