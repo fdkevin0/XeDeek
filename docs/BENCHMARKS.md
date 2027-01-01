@@ -35,7 +35,7 @@ Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetit
 | [`Qwen3-30B-A3B`](https://huggingface.co/Intel/Qwen3-30B-A3B-Instruct-2507-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.4 s` | `1,067.7 tok/s` | `1,042.9 tok/s` | `136.6 tok/s` | `111.6 tok/s` | `15.36 GiB` |
 | [`Qwen3.5-27B`](https://huggingface.co/Intel/Qwen3.5-27B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `10.4 s` | `974.6 tok/s` | `939.8 tok/s` | `23.9 tok/s` | `22.9 tok/s` | `15.35 GiB` |
 | [`Qwen3-8B`](https://huggingface.co/Intel/Qwen3-8B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `5.6 s` | `3,996.4 tok/s` | `3,581.4 tok/s` | `73.7 tok/s` | `66.7 tok/s` | `5.71 GiB` |
-| [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `NVFP4_G16` | `a770-16g-zen4` | `22.1 s` | `309.6 tok/s` | `306.3 tok/s` | `55.0 tok/s` | `47.6 tok/s` | `14.19 GiB` |
+| [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `NVFP4_G16` | `a770-16g-zen4` | `17.7 s` | `644.1 tok/s` | `607.6 tok/s` | `59.5 tok/s` | `50.5 tok/s` | `15.27 GiB` |
 | [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32+F16` | `a770-16g-zen4` | `13.5 s` | `458.6 tok/s` | `458.5 tok/s` | `80.3 tok/s` | `72.9 tok/s` | `11.99 GiB` |
 | [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `W4A16+F16` | `a770-16g-zen4` | `9.3 s` | `476.2 tok/s` | `443.7 tok/s` | `61.3 tok/s` | `56.6 tok/s` | `15.23 GiB` |
 
@@ -75,7 +75,7 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen3-30B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.36 GiB` |
 | `Qwen3.5-27B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.35 GiB` |
 | `Qwen3-8B` | `a770-16g-zen4` | `FAIL` | `5/6` | `5.71 GiB` |
-| `Inkling-2-Mini` | `a770-16g-zen4` | `PASS` | `6/6` | `14.19 GiB` |
+| `Inkling-2-Mini` | `a770-16g-zen4` | `PASS` | `6/6` | `15.27 GiB` |
 | `gpt-oss-20b` | `a770-16g-zen4` | `PASS` | `6/6` | `11.99 GiB` |
 | `GLM-4.7-Flash` | `a770-16g-zen4` | `PASS` | `6/6` | `15.23 GiB` |
 <!-- BENCHMARK_MATRIX:END -->

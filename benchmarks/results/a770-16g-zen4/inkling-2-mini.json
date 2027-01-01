@@ -1,24 +1,24 @@
 {
-  "git_sha": "b64be52",
+  "git_sha": "1e62ae5",
   "hardware": {
     "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
     "family": "inkling-moe",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
-    "hot_cap": "128/128",
+    "hot_cap": "128/128 (NVFP4) + 95/128 (MXFP8)",
     "weight_precision": "native (NVFP4_G16+MXFP8)"
   },
   "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
-      "tg128@d0": 55.04,
-      "tg128@d4096": 47.56
+      "tg128@d0": 59.45,
+      "tg128@d4096": 50.47
     },
-    "load_s": 22.09,
-    "peak_rss_gib": 4.5,
-    "peak_vram_gib": 14.19,
+    "load_s": 17.71,
+    "peak_rss_gib": 4.36,
+    "peak_vram_gib": 15.27,
     "prefill_tok_s": {
-      "pp2048": 306.3,
-      "pp512": 309.58
+      "pp2048": 607.57,
+      "pp512": 644.15
     }
   },
   "layer3": {
@@ -32,11 +32,11 @@
       "tools": true
     },
     "ok": true,
-    "peak_rss_gib": 5.58,
-    "peak_vram_gib": 14.19
+    "peak_rss_gib": 4.36,
+    "peak_vram_gib": 15.27
   },
   "model": "inkling-2-mini",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2027-01-01T06:08:24Z"
+  "timestamp_utc": "2027-01-01T14:23:41Z"
 }
