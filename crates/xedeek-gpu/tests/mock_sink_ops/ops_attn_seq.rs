@@ -1,6 +1,6 @@
 //! Schema-validated dispatch coverage for attention, sequence, and auxiliary op families:
-//! `AttnKernels`, `Gqa64SinkKernels`, `GdnKernels`, `MlaKernels`, `NemoChonkKernels`,
-//! `MiscKernels`, `LoopKernels`, and `Dflash2Kernels`.
+//! `AttnKernels`, `GdnKernels`, `MlaKernels`, `NemoChonkKernels`, `MiscKernels`, `LoopKernels`,
+//! and `Dflash2Kernels`.
 
 use super::{load_catalog, Fixture};
 use xedeek_gpu::{
@@ -11,19 +11,18 @@ use xedeek_gpu::{
     DhcWeightFormat, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams,
     Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams,
     GdnConv1dArgs, GdnKernels, GdnRecurrentBatchedParams, GdnRestoreReplay36lParams,
-    GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkKernels, Gqa64SinkParams, GqaFlashDecodeParams,
-    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, GroupCount,
-    GroupSize, InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
-    InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams, InklingOProjSconvResParams,
-    InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, KernelCatalog, KvQuantMode,
-    LayerNormF16Args, LoopKernels, Mamba2Conv1dParams, Mamba2GatedGroupRmsNormParams,
-    Mamba2Kernels, Mamba2SsdScanParams, MiscKernels, MlaAbsorbedDecodeParams,
-    MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
-    MoeDownSconvResParams, MoeM1GateUpParams, NemoChonkGdpStepParams, NemoChonkKernels,
-    NemoChonkRouterParams, QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params,
-    QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, RealPleGateConvAddParams,
-    SwaAttnDecodeParams, SwaAttnVerifyParams, WideResReadRmsNormArgs, WideResWriteArgs,
-    INKLING_HIDDEN,
+    GpuArgmaxTop1ProbParams, Gqa256Params, GqaFlashDecodeParams, GqaSparseDecode256Params,
+    GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, GroupCount, GroupSize,
+    InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
+    InklingF16SoftcapArgmaxArgs, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
+    InklingSconvResBatchedArgs, KernelCatalog, KvQuantMode, LayerNormF16Args, LoopKernels,
+    Mamba2Conv1dParams, Mamba2GatedGroupRmsNormParams, Mamba2Kernels, Mamba2SsdScanParams,
+    MiscKernels, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels, MlaRopeKvWriteParams,
+    MlaRouterNoAuxTcParams, MoeDownSconvResParams, MoeKernels, MoeM1GateUpParams,
+    MoeRouter512Stage2Params, NemoChonkGdpStepParams, NemoChonkKernels,
+    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
+    QsaIndexerScoreTopkParams, RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    WideResReadRmsNormArgs, WideResWriteArgs, INKLING_HIDDEN,
 };
 
 #[expect(
@@ -31,13 +30,14 @@ use xedeek_gpu::{
     reason = "existing long integration test function"
 )]
 fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
-    let (attn, gqa64) = (AttnKernels::new(cat), Gqa64SinkKernels::new(cat));
+    let (attn, misc) = (AttnKernels::new(cat), MiscKernels::new(cat));
     let (b, kv, kvh) = (fx.b, fx.kv, fx.kv_host);
     let scratch = fx
         .sink
         .alloc(
             "split_scratch",
-            AttnKernels::gqa_decode_256_split_scratch_bytes(2, 24) as u64,
+            AttnKernels::gqa_decode_256_split_scratch_bytes(2, 24)
+                .max(AttnKernels::gqa_decode_128_split_scratch_bytes(1, 32)) as u64,
         )
         .unwrap();
 
@@ -65,7 +65,7 @@ fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
         }
     }
 
-    let gqa_base = pod!(Gqa256Params; q_rot => b[5], attn_gate => b[6], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, out => b[7], m => 2, pos_start_imm => 512, n_heads => 16, n_kv_heads => 2);
+    let gqa_base = pod!(Gqa256Params; q_rot => b[5], attn_gate => b[6], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, sinks => b[10], out => b[7], m => 2, pos_start_imm => 512, n_heads => 16, n_kv_heads => 2);
     for kv_quant in ALL_KV_MODES {
         dispatched!(
             fx,
@@ -162,8 +162,8 @@ fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
         }
     }
 
-    let flash = pod!(GqaFlashDecodeParams; q_rot => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, attn_out => b[7], m => 1, pos_start_imm => 128, n_heads => 16, n_kv_heads => 4);
-    let xmx = pod!(GqaXmxPrefill128Params; q_rot => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, attn_out => b[7], m => 64, pos_start => 0, n_heads => 16, n_kv_heads => 4);
+    let flash = pod!(GqaFlashDecodeParams; q_rot => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, sinks => b[10], attn_out => b[7], m => 1, pos_start_imm => 128, n_heads => 16, n_kv_heads => 4);
+    let xmx = pod!(GqaXmxPrefill128Params; q_rot => b[5], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, sinks => b[10], attn_out => b[7], m => 64, pos_start => 0, n_heads => 16, n_kv_heads => 4);
     for kv_quant in ALL_KV_MODES {
         for (m, pos) in [(1, 128), (1, 1024), (4, 128)] {
             dispatched!(
@@ -177,6 +177,17 @@ fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
                 )
             );
         }
+        dispatched!(
+            fx,
+            attn.gqa_decode_128_split(
+                &mut fx.sink,
+                &pod!(with flash; pos_start_imm => 512),
+                scratch,
+                kv_quant,
+                None,
+                &[]
+            )
+        );
         dispatched!(
             fx,
             attn.gqa_xmx_prefill_128(&mut fx.sink, &xmx, kv_quant, None, &[])
@@ -202,24 +213,29 @@ fn run_attn_and_gqa64(cat: &KernelCatalog, fx: &mut Fixture) {
     let qkv64 = pod!(QkvBiasRopeKvwrite64Params; qkv => b[0], qkv_bias => b[1], rope_cos => b[2], rope_sin => b[3], q_out => b[4], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, pos_start => 0, n_heads => 32, n_kv => 8, swa_ring_cap => 128);
     dispatched!(
         fx,
-        gqa64.qkv_bias_rope_kvwrite_64(&mut fx.sink, &qkv64, 2, None, &[])
+        attn.qkv_bias_rope_kvwrite_64(&mut fx.sink, &qkv64, 2, None, &[])
     );
-    let gqa64_base = pod!(Gqa64SinkParams; q_rot => b[4], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, sinks => b[5], out => b[6], m => 1, n_heads => 32, n_kv => 8);
+    let gqa64_base = pod!(GqaFlashDecodeParams; q_rot => b[4], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, sinks => b[5], attn_out => b[6], m => 1, n_heads => 32, n_kv_heads => 8, q_dim => 32 * 64);
     for pos in [16, 100, 300, 1200] {
         dispatched!(
             fx,
-            gqa64.gqa64_sink_decode(
+            attn.gqa_flash_decoding(
                 &mut fx.sink,
-                &pod!(with gqa64_base; pos_start => pos),
+                &pod!(with gqa64_base; pos_start_imm => pos),
+                KvQuantMode::Q8_0,
                 None,
                 &[]
             )
         );
     }
-    dispatched!(fx, gqa64.gqa64_sink_prefill(&mut fx.sink, &pod!(with gqa64_base; sinks => 0, m => 128, pos_start => 0, swa_window => 128, swa_ring_cap => 128), None, &[]));
+    let gqa64_pf = pod!(GqaXmxPrefill128Params; q_rot => b[4], k_pages => kv.k_pages, k_scales => kv.k_scales, v_pages => kv.v_pages, v_scales => kv.v_scales, page_table => kv.page_table, sinks => b[5], attn_out => b[6], m => 128, pos_start => 0, n_heads => 32, n_kv_heads => 8, q_dim => 32 * 64, swa_window => 128, swa_ring_cap => 128);
     dispatched!(
         fx,
-        gqa64.zero_pad_rows_f16(&mut fx.sink, b[0], b[1], 4, 256, 512, None, &[])
+        attn.gqa_xmx_prefill_128(&mut fx.sink, &gqa64_pf, KvQuantMode::Q8_0, None, &[])
+    );
+    dispatched!(
+        fx,
+        misc.zero_pad_rows_f16(&mut fx.sink, b[0], b[1], 4, 256, 512, None, &[])
     );
 }
 
@@ -416,12 +432,16 @@ fn run_gdn_and_mla(cat: &KernelCatalog, fx: &mut Fixture) {
     reason = "existing long integration test function"
 )]
 fn run_nemochonk_and_misc(cat: &KernelCatalog, fx: &mut Fixture) {
-    let (nc, misc) = (NemoChonkKernels::new(cat), MiscKernels::new(cat));
+    let (nc, misc, moe) = (
+        NemoChonkKernels::new(cat),
+        MiscKernels::new(cat),
+        MoeKernels::new(cat),
+    );
     let b = fx.b;
 
     dispatched!(
         fx,
-        nc.clamped_relu2_inplace(&mut fx.sink, b[0], 2048, 16.0, None, &[])
+        misc.clamped_relu2_inplace(&mut fx.sink, b[0], 2048, 16.0, None, &[])
     );
     dispatched!(
         fx,
@@ -429,11 +449,14 @@ fn run_nemochonk_and_misc(cat: &KernelCatalog, fx: &mut Fixture) {
     );
     dispatched!(fx, nc.wide_res_read_rmsnorm(&mut fx.sink, &args!(WideResReadRmsNormArgs; streams => b[1], read_w => b[2], norm_w => b[3], out => b[4], m => 2, dim => 2048, eps => 1e-5), None, &[]));
     dispatched!(fx, nc.wide_res_write(&mut fx.sink, &args!(WideResWriteArgs; streams => b[1], u => b[4], extra => Some(b[5]), ret_w => b[2], write_w => b[3], m => 2, dim => 2048), None, &[]));
-    let nc_r = pod!(NemoChonkRouterParams; x => b[4], router_w => b[2], router_bias => b[3], out_ids => b[6], out_wts => b[7], num_experts => 512, hidden => 2048, top_k => 8, routed_scale => 3.16, bias_in_score_space => 1, m => 2);
-    dispatched!(fx, nc.router_topk(&mut fx.sink, &nc_r, None, &[]));
+    let nc_r = pod!(MoeRouter512Stage2Params; x => b[4], logits_scratch => b[5], score_bias => b[3], out_ids => b[6], out_wts => b[7], m => 2, num_experts => 512, hidden => 2048, top_k => 8, moe_min_k => 8, use_sigmoid => 1, norm_topk_prob => 1, route_scale => 3.16, moe_top_p => 1.0);
+    dispatched!(
+        fx,
+        moe.moe_router_512_topk_prefill(&mut fx.sink, b[2], None, &nc_r)
+    );
     let gdp = pod!(NemoChonkGdpStepParams; qkv_in => b[0], dbg_in => b[5], a_log => b[2], dt_bias => b[3], o_norm_w => b[2], state => b[1], out => b[4], m => 2, n_heads => 24, norm_eps => 1e-5, decay_lb => -1e30);
     dispatched!(fx, nc.gdp_step(&mut fx.sink, &gdp, None, &[]));
-    dispatched!(fx, nc.layernorm_f16(&mut fx.sink, &args!(LayerNormF16Args; x => b[0], w => b[2], b => b[3], out => b[4], m => 2, dim => 2048, eps => 1e-6), None, &[]));
+    dispatched!(fx, misc.layernorm_f16(&mut fx.sink, &args!(LayerNormF16Args; x => b[0], w => b[2], b => b[3], out => b[4], m => 2, dim => 2048, eps => 1e-6), None, &[]));
     dispatched!(fx, nc.dsa_kv_scatter(&mut fx.sink, &args!(DsaKvScatterArgs; qkv_in => b[0], k_cache => b[8], v_cache => b[9], m => 2, q_dim => 2048, head_dim => 256, qkv_stride => 2560, start_pos => 0), None, &[]));
     dispatched!(fx, nc.dsa_indexer_scores(&mut fx.sink, &args!(DsaIndexerScoresArgs; iq => b[0], ik_cache => b[8], iw => b[2], scores_out => b[4], q_len => 2, kv_len => 64, start_pos => 62, score_stride => 64, iw_stride => 4, inv_sqrt_hd => 0.044_194_173), None, &[]));
     dispatched!(
@@ -774,8 +797,11 @@ fn run_loop_and_dflash2(cat: &KernelCatalog, fx: &mut Fixture) {
     }
     let oproj = pod!(InklingOProjSconvResParams; x => b[0], o_w => b[1], o_s => b[2], w_static => b[3], ring => b[4], res_in => b[5], out => b[6], hidden => INKLING_HIDDEN, q_dim => 2048, pos_imm => 12);
     dispatched!(fx, loops.inkling_o_proj_sconv_res(&mut fx.sink, &oproj));
-    let irouter = pod!(InklingMoeRouterTopkParams; x => b[0], router_weight => b[1], router_bias => b[2], out_expert_ids => b[3], out_expert_weights => b[4], num_experts => 128, hidden => 2048, top_k => 8, route_scale => 1.0, logits_scratch => b[5], min_k => 8);
-    dispatched!(fx, loops.inkling_moe_router_topk(&mut fx.sink, &irouter, 2));
+    let irouter = pod!(MoeRouter512Stage2Params; x => b[0], logits_scratch => b[5], score_bias => b[2], out_ids => b[3], out_wts => b[4], out_k_eff => b[6], m => 2, num_experts => 128, hidden => 2048, top_k => 8, moe_min_k => 4, use_sigmoid => 1, norm_topk_prob => 1, accum_k_eff => 1, route_scale => 1.0, moe_top_p => 0.9);
+    dispatched!(
+        fx,
+        MoeKernels::new(cat).moe_router_512_topk_prefill(&mut fx.sink, b[1], None, &irouter)
+    );
     let igu = pod!(MoeM1GateUpParams; x => b[0], experts_qw => b[1], experts_sc => b[2], active_expert_ids => b[3], out_mid => b[4], inter => 1024, act_p0 => 7.0, act_p1 => 7.0);
     dispatched!(
         fx,
@@ -988,4 +1014,62 @@ fn gqa_flash_decoding_routes_short_seq_through_split1_to_avoid_merge_hazard() {
     assert!(launches[5]
         .kernel_name
         .contains("launch_gqa_flash_decoding_slmILi1ELNS_11KvQuantModeE0EE"));
+}
+
+#[test]
+fn gqa_hd64_and_split128_forward_sinks_and_split_policy() {
+    let (cat, strict) = load_catalog();
+    let mut fx = Fixture::new(strict);
+    let attn = AttnKernels::new(&cat);
+    let b = fx.b;
+    let scratch = fx
+        .sink
+        .alloc(
+            "split128_scratch",
+            AttnKernels::gqa_decode_128_split_scratch_bytes(1, 16) as u64,
+        )
+        .unwrap();
+    let hd64 = pod!(GqaFlashDecodeParams;
+        q_rot => b[5], k_pages => b[0], k_scales => b[1],
+        v_pages => b[2], v_scales => b[3], page_table => b[4],
+        sinks => b[6], attn_out => b[7], m => 1, pos_start_imm => 16,
+        n_heads => 32, n_kv_heads => 8, q_dim => 32 * 64, swa_window => 128, swa_ring_cap => 256);
+    let hd128 = pod!(GqaFlashDecodeParams;
+        q_rot => b[5], k_pages => b[0], k_scales => b[1],
+        v_pages => b[2], v_scales => b[3], page_table => b[4],
+        sinks => b[6], attn_out => b[7], m => 1, pos_start_imm => 512,
+        n_heads => 16, n_kv_heads => 4);
+
+    attn.gqa_flash_decoding(&mut fx.sink, &hd64, KvQuantMode::Q8_0, None, &[])
+        .unwrap();
+    xedeek_gpu::ComputeSink::append_barrier(&mut fx.sink).unwrap();
+    attn.gqa_flash_decoding(
+        &mut fx.sink,
+        &pod!(with hd64; pos_start_imm => 63),
+        KvQuantMode::Q8_0,
+        None,
+        &[],
+    )
+    .unwrap();
+    xedeek_gpu::ComputeSink::append_barrier(&mut fx.sink).unwrap();
+    attn.gqa_decode_128_split(&mut fx.sink, &hd128, scratch, KvQuantMode::Q8_0, None, &[])
+        .unwrap();
+
+    let launches = fx.sink.launches();
+    assert_eq!(launches.len(), 4);
+    assert!(launches[0]
+        .kernel_name
+        .contains("launch_gqa_flash_decoding_slmILi1ELNS_11KvQuantModeE0EE"));
+    assert!(launches[1]
+        .kernel_name
+        .contains("launch_gqa_flash_decoding_slmILi16ELNS_11KvQuantModeE0EE"));
+    assert!(launches[2]
+        .kernel_name
+        .contains("launch_gqa_decode_128_split_s1"));
+    let s1_pod = launches[2].pod_bytes(0).expect("split128 s1 pod");
+    let sinks_off = core::mem::offset_of!(GqaFlashDecodeParams, sinks);
+    assert_eq!(
+        u64::from_le_bytes(s1_pod[sinks_off..sinks_off + 8].try_into().unwrap()),
+        b[6]
+    );
 }

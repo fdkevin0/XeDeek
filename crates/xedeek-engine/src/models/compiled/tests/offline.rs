@@ -762,14 +762,14 @@ fn compiled_engine_decode_prefill_strict_boundaries_and_continuous_batching() {
     check_run!(
         h.env,
         h.run_single(0, 1, 12),
-        "gqa64_sink_decode moe_mxfp4_gate_up_swiglu_impl",
+        "gqa_flash_decoding moe_mxfp4_gate_up_swiglu_impl",
         "zero_pad_rows_f16"
     );
     check_run!(
         h.env,
         h.run_single(0, 16, 0),
-        "zero_pad_rows_f16 gqa64_sink_prefill moe_mxfp4_gate_up_swiglu_grouped",
-        "gqa64_sink_decode"
+        "zero_pad_rows_f16 xmx_prefill_forward_impl moe_mxfp4_gate_up_swiglu_grouped",
+        "gqa_flash_decoding"
     );
 
     // Continuous batching B = 2 across distinct StateArena slots [0, 1] at positions [5, 19].
@@ -777,10 +777,10 @@ fn compiled_engine_decode_prefill_strict_boundaries_and_continuous_batching() {
     h.run_batch(&[0, 1], &[5, 19]).unwrap();
     h.env.assert_branches(
         start,
-        "zero_pad_rows_f16 qkv_bias_rope_kvwrite_64 gqa64_sink_decode moe_mxfp4_gate_up_swiglu_grouped",
-        "gqa64_sink_prefill",
+        "zero_pad_rows_f16 qkv_bias_rope_kvwrite_64 gqa_flash_decoding moe_mxfp4_gate_up_swiglu_grouped",
+        "xmx_prefill_forward_impl",
     );
-    assert_eq!(count_launches(&h, start, "gqa64_sink_decode"), 4);
+    assert_eq!(count_launches(&h, start, "gqa_flash_decoding"), 4);
     assert_eq!(count_launches(&h, start, "qkv_bias_rope_kvwrite_64"), 4);
 
     assert_strict_boundaries!(
@@ -833,8 +833,8 @@ fn compiled_engine_rewind_keep_l2_nvme_dc_box_profiler_and_graph_bindings() {
     check_run!(
         h.env,
         h.run_single(0, 1, 450),
-        "gqa64_sink_decode",
-        "gqa64_sink_prefill"
+        "gqa_flash_decoding",
+        "xmx_prefill_forward_impl"
     );
 
     // 4. OpProfiler per-token bytes accounting covers all active op classes.
@@ -1163,7 +1163,7 @@ fn compiled_attnres_strict_decode_prefill_batch_l1_nvme_profiler_k8v4() {
                 write_logits_f32: false,
             },
         ),
-        "inkling_depth_norm inkling_controller_v2 inkling_qrgs_kv_w4a16 inkling_attn_prep_store_q8 inkling_attn_decode_q8 inkling_o_proj_sconv_res inkling_moe_router_topk moe_nvfp4_gate_up_swiglu moe_nvfp4_down_sconv_res inkling_moe_gate_up_swiglu inkling_moe_down_sconv_res moe_mxfp8_gate_up_swiglu moe_mxfp8_down_accum inkling_sconv_res_batched inkling_f16_softcap_argmax",
+        "inkling_depth_norm inkling_controller_v2 inkling_qrgs_kv_w4a16 inkling_attn_prep_store_q8 inkling_attn_decode_q8 inkling_o_proj_sconv_res moe_router_512_topk_stage1 moe_router_512_topk_stage2 moe_nvfp4_gate_up_swiglu moe_nvfp4_down_sconv_res inkling_moe_gate_up_swiglu inkling_moe_down_sconv_res moe_mxfp8_gate_up_swiglu moe_mxfp8_down_accum inkling_sconv_res_batched inkling_f16_softcap_argmax",
         "inkling_attn_verify_q8"
     );
     check_run!(
@@ -1839,7 +1839,7 @@ fn mutable_decode_patches_match_direct_pod_args_and_gate_split_k_transitions() {
         .iter()
         .filter(|l| {
             l.kernel_name.contains("qkv_bias_rope_kvwrite_64")
-                || l.kernel_name.contains("gqa64_sink_decode")
+                || l.kernel_name.contains("gqa_flash_decoding")
         })
         .map(|l| l.args[0].as_scalar_bytes().unwrap().to_vec())
         .collect();

@@ -8,12 +8,12 @@ use crate::hot_kernels::{HotKernel, GQA256_SPLITS};
 use crate::launch_args;
 use crate::module::LaunchArgs;
 use crate::ops_common::{
-    ceil_div, check_gqa_dims, check_grid_u32, check_non_null_ptrs, resolve_gate,
+    ceil_div, check_gqa_dims, check_grid_u32, check_non_null_ptrs, resolve_gate, SplitKPolicy,
 };
 use crate::pack::pod_abi::{
     FusedQknormRopeKvwriteParams, Gqa256Params, GqaFlashDecodeParams, GqaSparseDecode256Params,
     GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, QknormPropeKvwriteWithIdxParams,
-    QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
+    QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams, QsaIndexerScoreTopkParams, QsaStepBuffer,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
@@ -53,6 +53,51 @@ define_kernel_facade!(
     /// Zero-cost borrowed facade for GQA/QSA and dense FlashAttention kernels.
     AttnKernels
 );
+
+impl QkvBiasRopeKvwrite64Params {
+    /// Populates derived head/dimension fields at `pos_start` matching `launch_qkv_bias_rope_kvwrite_64`.
+    #[inline]
+    #[must_use]
+    pub const fn finalized_at_pos(&self, pos_start: i32) -> Self {
+        let (q_dim, total_heads) = (self.n_heads * 64, self.n_heads + 2 * self.n_kv);
+        Self {
+            pos_start,
+            total_heads,
+            qkv_dim: q_dim + 2 * self.n_kv * 64,
+            q_dim,
+            pad: 0,
+            ..*self
+        }
+    }
+}
+
+impl GqaFlashDecodeParams {
+    /// Populates derived `M = 1`, `head_dim = 64` decode fields at `pos_start` and returns `(params, split_k)`.
+    #[inline]
+    #[must_use]
+    pub const fn finalized_hd64_decode_at_pos(&self, pos_start: i32) -> (Self, i32) {
+        let raw_seq = pos_start + 1;
+        let seq_len = if self.kv_cap > 0 && raw_seq > self.kv_cap {
+            self.kv_cap
+        } else {
+            raw_seq
+        };
+        let win_len = if self.swa_window > 0 && seq_len > self.swa_window {
+            self.swa_window
+        } else {
+            seq_len
+        };
+        let p = Self {
+            m: 1,
+            pos_start_imm: pos_start,
+            gqa_ratio: self.n_heads / self.n_kv_heads,
+            q_dim: self.n_heads * 64,
+            inv_sqrt_d: 0.125f32,
+            ..*self
+        };
+        (p, SplitKPolicy::attn_window_sk(win_len))
+    }
+}
 
 macro_rules! check_kvwrite_params {
     ($op:literal, $p:expr) => {{
@@ -486,7 +531,6 @@ impl AttnKernels<'_> {
         );
         let mut s1 = *p;
         s1.attn_out = split_scratch;
-        s1.total_items = (p.m as u64) * (p.n_heads as u64);
         s1.gqa_ratio = gqa_ratio;
         s1.q_dim = p.n_heads * 128;
         s1.inv_sqrt_d = 1.0f32 / (128.0f32).sqrt();
@@ -505,7 +549,33 @@ impl AttnKernels<'_> {
         )
     }
 
-    /// Launch `head_dim=128` GQA FlashDecoding over `Q8_0`, `Q4_0`, or `K8V4` paged KV.
+    /// Launch fused QKV bias + full head-dim=64 RoPE + Q8_0 paged/SWA-ring KV cache write.
+    pub fn qkv_bias_rope_kvwrite_64<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &QkvBiasRopeKvwrite64Params,
+        m: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        check_gqa_dims("qkv_bias_rope_kvwrite_64", m, p.n_heads, p.n_kv)?;
+        ensure_l0_arg!(
+            p.pos_start >= 0,
+            "qkv_bias_rope_kvwrite_64 invalid pos_start={}",
+            p.pos_start
+        );
+        let params = p.finalized_at_pos(p.pos_start);
+        dispatch_pod!(
+            self.0, sink, hot: HotKernel::QkvBiasRopeKvwrite64,
+            2d((16, 1), (ceil_div(params.total_heads, 16) as u32, m as u32)),
+            &params, signal, wait
+        )
+    }
+
+    /// Launch `head_dim ∈ {64, 128}` GQA FlashDecoding over paged/ring KV with optional learned sinks.
+    ///
+    /// Selects `head_dim = 64` (Q8_0 with optional SWA window/ring) when `p.q_dim == p.n_heads * 64`;
+    /// otherwise selects `head_dim = 128` (`Q8_0`, `Q4_0`, or `K8V4`).
     pub fn gqa_flash_decoding<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -515,27 +585,46 @@ impl AttnKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         check_gqa_dims("gqa_flash_decoding", p.m, p.n_heads, p.n_kv_heads)?;
+        let is_hd64 = p.q_dim == p.n_heads * 64;
+        ensure_l0_arg!(
+            !is_hd64 || kv_quant == KvQuantMode::Q8_0,
+            "gqa_flash_decoding head_dim=64 requires Q8_0 KV quant (got {kv_quant:?})"
+        );
+        let head_dim = if is_hd64 { 64 } else { 128 };
         let (gqa_ratio, q_dim, inv_sqrt_d) = (
             p.n_heads / p.n_kv_heads,
-            p.n_heads * 128,
-            1.0f32 / (128.0f32).sqrt(),
+            p.n_heads * head_dim,
+            1.0f32 / (head_dim as f32).sqrt(),
         );
         // `launch_gqa_flash_decoding_slm<16>` and `launch_gqa_group_flash_decoding<*, 8>` merge
         // across `kMergeThreads = 8` threads (`s = 0..7`). In the precompiled DG2 `.zebin_pack`,
         // IGC omits SWSB RAW dependencies on the short `kv_begin >= kv_end` inactive edge into
         // `attn_out` address formation; when any token has `seq_len <= 28` (`total_blks < 8`),
         // merge threads `s in total_blks..7` take that edge and can store through stale register
-        // bits (CCS CAT error). Keep any batch with `min_seq <= 28` on `SPLIT_KV = 1`.
+        // bits (CCS CAT error). Keep any batch with `min_seq <= 28` (or `hd64` window `< 64`) on `SPLIT_KV = 1`.
         let use_split1 = p.pos_start_dev == 0 && {
             let min_raw = p.pos_start_imm + 1;
-            (if p.kv_cap > 0 {
+            let eff_seq = if p.kv_cap > 0 {
                 min_raw.min(p.kv_cap)
             } else {
                 min_raw
-            }) <= 28
+            };
+            if is_hd64 {
+                let win_len = if p.swa_window > 0 && eff_seq > p.swa_window {
+                    p.swa_window
+                } else {
+                    eff_seq
+                };
+                SplitKPolicy::attn_window_sk(win_len) == 1
+            } else {
+                eff_seq <= 28
+            }
         };
-        let use_group =
-            !use_split1 && p.m > 1 && p.m * p.n_kv_heads >= 32 && matches!(gqa_ratio, 2 | 4 | 5);
+        let use_group = !is_hd64
+            && !use_split1
+            && p.m > 1
+            && p.m * p.n_kv_heads >= 32
+            && matches!(gqa_ratio, 2 | 4 | 5);
         let total_items = (p.m as u64) * (p.n_heads as u64);
         let kv_idx = kv_quant.index();
 
@@ -567,14 +656,14 @@ impl AttnKernels<'_> {
             )
         };
         let mut params = *p;
-        params.total_items = total_items;
         params.gqa_ratio = gqa_ratio;
         params.q_dim = q_dim;
         params.inv_sqrt_d = inv_sqrt_d;
         dispatch_pod!(self.0, sink, hot: key, 1d(local, groups), &params, signal, wait)
     }
 
-    /// Launch 64-query SLM-tiled XMX `dpas<8,4>` causal GQA prefill (`head_dim=128`, `Q8_0`/`Q4_0`/`K8V4`).
+    /// Launch 64-query SLM-tiled XMX `dpas<8,4>` causal GQA prefill (`head_dim ∈ {64, 128}`, `Q8_0`/`Q4_0`/`K8V4`,
+    /// optional SWA window/ring, and optional learned softmax sinks).
     pub fn gqa_xmx_prefill_128<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -584,12 +673,18 @@ impl AttnKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         check_gqa_dims("gqa_xmx_prefill_128", p.m, p.n_heads, p.n_kv_heads)?;
+        let is_hd64 = p.q_dim == p.n_heads * 64;
+        ensure_l0_arg!(
+            !is_hd64 || kv_quant == KvQuantMode::Q8_0,
+            "gqa_xmx_prefill_128 head_dim=64 requires Q8_0 KV quant (got {kv_quant:?})"
+        );
+        let head_dim = if is_hd64 { 64 } else { 128 };
         let q_wg_tiles = ceil_div(p.m, 64);
         let mut params = *p;
         params.gqa_ratio = p.n_heads / p.n_kv_heads;
-        params.q_dim = p.n_heads * 128;
+        params.q_dim = p.n_heads * head_dim;
         params.q_wg_tiles = q_wg_tiles;
-        params.inv_sqrt_d = 1.0f32 / (128.0f32).sqrt();
+        params.inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
         dispatch_pod!(
             self.0, sink, hot: HotKernel::GqaXmxPrefill128 { kv_idx: kv_quant.index() },
             1d(16, (p.n_heads * q_wg_tiles) as u32), &params, signal, wait

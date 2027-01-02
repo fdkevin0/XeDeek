@@ -792,12 +792,13 @@ pub(crate) fn router_s2_params(
     sig: bool,
 ) -> MoeRouter512Stage2Params {
     pod!(exact MoeRouter512Stage2Params;
-        x = xl.0, logits_scratch = xl.1, out_ids = iwk.0, out_wts = iwk.1, out_k_eff = iwk.2,
-        shared_gate_w = sh.0, mlp_hc_post = sh.1, out_shared_hc_post = sh.2, slot_table_layer = hot.0,
-        out_hot_slots = hot.1, out_hot_wts = hot.2, out_batch_meta = 0, m = 1, num_experts = d.0 as i32,
-        hidden = d.1 as i32, num_c32 = (d.1 / 32) as i32, top_k = d.2 as i32, moe_min_k = d.3 as i32,
-        use_sigmoid = u32::from(sig), norm_topk_prob = 1, broadcast_mlp_post = 0, route_scale = 1.0,
-        moe_top_p = 1.0, pad = 0)
+        x = xl.0, logits_scratch = xl.1, score_bias = 0, out_ids = iwk.0, out_wts = iwk.1,
+        out_k_eff = iwk.2, shared_gate_w = sh.0, mlp_hc_post = sh.1, out_shared_hc_post = sh.2,
+        slot_table_layer = hot.0, out_hot_slots = hot.1, out_hot_wts = hot.2, out_batch_meta = 0,
+        m = 1, num_experts = d.0 as i32, hidden = d.1 as i32, num_c32 = (d.1 / 32) as i32,
+        top_k = d.2 as i32, moe_min_k = d.3 as i32, use_sigmoid = u32::from(sig),
+        norm_topk_prob = 1, broadcast_mlp_post = 0, route_scale = 1.0, moe_top_p = 1.0,
+        accum_k_eff = 0)
 }
 
 pub(crate) fn router_s2_meta_params(
@@ -809,10 +810,11 @@ pub(crate) fn router_s2_meta_params(
     sig: bool,
 ) -> MoeRouter512Stage2Params {
     pod!(exact MoeRouter512Stage2Params;
-        x = xl.0, logits_scratch = xl.1, out_ids = iwk.0, out_wts = iwk.1, out_k_eff = iwk.2,
-        shared_gate_w = sh.0, mlp_hc_post = sh.1, out_shared_hc_post = sh.2, slot_table_layer = sm.0,
-        out_hot_slots = 0, out_hot_wts = 0, out_batch_meta = sm.1, m = 0, num_experts = d.0 as i32,
-        hidden = d.1 as i32, num_c32 = (d.1 / 32) as i32, top_k = d.2 as i32, moe_min_k = d.3 as i32,
-        use_sigmoid = u32::from(sig), norm_topk_prob = 1, broadcast_mlp_post = 0, route_scale = 1.0,
-        moe_top_p = 1.0, pad = 0)
+        x = xl.0, logits_scratch = xl.1, score_bias = 0, out_ids = iwk.0, out_wts = iwk.1,
+        out_k_eff = iwk.2, shared_gate_w = sh.0, mlp_hc_post = sh.1, out_shared_hc_post = sh.2,
+        slot_table_layer = sm.0, out_hot_slots = 0, out_hot_wts = 0, out_batch_meta = sm.1, m = 0,
+        num_experts = d.0 as i32, hidden = d.1 as i32, num_c32 = (d.1 / 32) as i32,
+        top_k = d.2 as i32, moe_min_k = d.3 as i32, use_sigmoid = u32::from(sig),
+        norm_topk_prob = 1, broadcast_mlp_post = 0, route_scale = 1.0, moe_top_p = 1.0,
+        accum_k_eff = 0)
 }

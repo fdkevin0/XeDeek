@@ -1,6 +1,5 @@
 //! Mistral 5 (`NemoChonk`) ESIMD kernel launchers (`esimd_nemochonk.cpp`):
-//! Wide Residual (FP32 3-stream), GDP Householder=3 recurrence, DSA indexer/MQA-1,
-//! clamped squared-ReLU, LayerNorm, and 512-expert sigmoid router.
+//! Wide Residual (FP32 3-stream), GDP Householder=3 recurrence, and DSA indexer/MQA-1.
 
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
@@ -8,7 +7,7 @@ use crate::event::Event;
 use crate::hazard::{bytes_2d_i32, bytes_i32};
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::ceil_div;
-use crate::pack::pod_abi::{DsaMqa256FwdParams, NemoChonkGdpStepParams, NemoChonkRouterParams};
+use crate::pack::pod_abi::{DsaMqa256FwdParams, NemoChonkGdpStepParams};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
 
 define_args! {
@@ -32,17 +31,6 @@ define_args! {
         "Precomputed write weights `[3]` FP32 (`2 * sigmoid(write_logit)`)." write_w: u64,
         "Batch token count (`m > 0`)." m: i32,
         "Model hidden width (`> 0`, `% 64 == 0`)." dim: i32,
-    }
-
-    /// Typed arguments for [`NemoChonkKernels::layernorm_f16`].
-    pub struct LayerNormF16Args {
-        "Input activations `[m, dim]` FP16." x: u64,
-        "Scale weights `[dim]` FP32." w: u64,
-        "Bias weights `[dim]` FP32." b: u64,
-        "Normalized output `[m, dim]` FP16." out: u64,
-        "Batch token count (`m > 0`)." m: i32,
-        "Hidden width (`> 0`, `% 64 == 0`, `<= 4096`)." dim: i32,
-        "LayerNorm epsilon (`1e-6`)." eps: f32,
     }
 
     /// Typed arguments for [`NemoChonkKernels::dsa_kv_scatter`].
@@ -78,29 +66,6 @@ define_kernel_facade!(
 );
 
 impl NemoChonkKernels<'_> {
-    /// In-place clamped squared-ReLU: `relu(clamp_scale * tanh(x / clamp_scale))^2`.
-    pub fn clamped_relu2_inplace<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        x: u64,
-        n: i32,
-        clamp_scale: f32,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        ensure_l0_arg!(
-            n > 0 && (n % 64) == 0,
-            "clamped_relu2_inplace invalid n={n}"
-        );
-        let n_chunks = n / 64;
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::NemoChonkClampedRelu2Inplace,
-            1d(16, ceil_div(n_chunks, 16) as u32),
-            [i32: n_chunks, rw_ptr: (x, bytes_i32(n, 2)), f32: clamp_scale],
-            signal, wait
-        )
-    }
-
     /// Broadcast FP16 token embeddings `[m, dim]` into FP32 wide residual streams `[m, num_streams, dim]`.
     #[expect(
         clippy::too_many_arguments,
@@ -186,36 +151,6 @@ impl NemoChonkKernels<'_> {
         )
     }
 
-    /// NemoChonk 512-expert sigmoid + bias router with top-K selection and `routed_scale` renorm.
-    pub fn router_topk<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        p: &NemoChonkRouterParams,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        ensure_l0_arg!(
-            p.m > 0
-                && (1..=512).contains(&p.num_experts)
-                && (1..=16).contains(&p.top_k)
-                && p.top_k <= p.num_experts
-                && p.hidden > 0
-                && (p.hidden % 32) == 0,
-            "nemochonk_router_topk invalid dims: m={}, num_experts={}, top_k={}, hidden={}",
-            p.m,
-            p.num_experts,
-            p.top_k,
-            p.hidden
-        );
-        let params = NemoChonkRouterParams {
-            num_c32: p.hidden / 32,
-            bias_in_score_space: u32::from(p.bias_in_score_space != 0),
-            pad: 0,
-            ..*p
-        };
-        dispatch_pod!(self.0, sink, hot: HotKernel::NemoChonkRouterTopk, 1d(32, p.m as u32), &params, signal, wait)
-    }
-
     /// NemoChonk GDP Householder=3 recurrence (`d_k=128, d_v=64, R=3`) + gated per-head RMSNorm.
     pub fn gdp_step<S: ComputeSink + ?Sized>(
         &self,
@@ -236,32 +171,6 @@ impl NemoChonkKernels<'_> {
             ..*p
         };
         dispatch_pod!(self.0, sink, hot: HotKernel::NemoChonkGdpStep, 1d(32, p.n_heads as u32), &params, signal, wait)
-    }
-
-    /// Exact FP32-accum LayerNorm with weight + bias (`dim % 64 == 0`, `dim <= 4096`).
-    pub fn layernorm_f16<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        p: &LayerNormF16Args,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        ensure_l0_arg!(
-            p.m > 0 && p.dim > 0 && (p.dim % 64) == 0 && p.dim <= 4096,
-            "layernorm_f16 invalid dims: m={}, dim={}",
-            p.m,
-            p.dim
-        );
-        let (chunks, ab, wb) = (p.dim / 64, bytes_2d_i32(p.m, p.dim, 2), bytes_i32(p.dim, 4));
-        dispatch_kernel!(
-            self.0, sink, hot: HotKernel::NemoChonkLayerNormF16,
-            1d(64, p.m as u32),
-            [
-                r_ptr: (p.x, ab), r_ptr: (p.w, wb), r_ptr: (p.b, wb), w_ptr: (p.out, ab),
-                i32: p.dim, i32: chunks, f32: 1.0f32 / (p.dim as f32), f32: p.eps,
-            ],
-            signal, wait
-        )
     }
 
     /// Scatter MQA-1 K and V slices (`head_dim = 256`) from fused `qkv_in` into planar FP16 caches.

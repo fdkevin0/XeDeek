@@ -512,6 +512,7 @@ pub(crate) fn compiled_ws_spec_wide_res(
         d_q_rot = m * d.n_heads * d.head_dim * 2,
         d_attn_out = m * d.max_mixer_mid() * 2, d_mlp_out = m * dim * 2,
         d_gdn_qkv_conv = m * d.gdp_heads * 704 * 2, d_gdn_z = m * d.gdp_heads * 68 * 2,
+        d_router_logits = m * d.num_experts * 4,
         d_router_ids = m * d.top_k * 4, d_router_wts = m * d.top_k * 4,
         d_hot_slots = d.top_k.max(NEMOCHONK_MAX_TOPK) * 4, d_hot_wts = d.top_k.max(NEMOCHONK_MAX_TOPK) * 4,
         d_moe_mid = (m * d.top_k * d.moe_inter).max(m * d.dense_inter) * 2,

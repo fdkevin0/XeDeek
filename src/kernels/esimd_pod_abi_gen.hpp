@@ -428,7 +428,7 @@ static_assert(offsetof(QknormPropeKvwriteWithIdxParams, inv_compress) == 180);
 static_assert(offsetof(QknormPropeKvwriteWithIdxParams, eps) == 184);
 static_assert(offsetof(QknormPropeKvwriteWithIdxParams, flags) == 188);
 
-// 152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`).
+// 160-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks.
 struct GqaUsmSparseDecode256Params {
   const void* q_rot = nullptr;
   const void* attn_gate = nullptr;
@@ -444,6 +444,7 @@ struct GqaUsmSparseDecode256Params {
   const int32_t* page_table_h = nullptr;
   const int32_t* row_slots = nullptr;
   const int32_t* row_counts = nullptr;
+  const float* sinks = nullptr;
   void* out = nullptr;
   int32_t m = 0;
   int32_t n_heads = 0;
@@ -456,7 +457,7 @@ struct GqaUsmSparseDecode256Params {
 };
 
 static_assert(std::is_trivially_copyable_v<GqaUsmSparseDecode256Params>);
-static_assert(sizeof(GqaUsmSparseDecode256Params) == 152);
+static_assert(sizeof(GqaUsmSparseDecode256Params) == 160);
 static_assert(alignof(GqaUsmSparseDecode256Params) == 8);
 static_assert(offsetof(GqaUsmSparseDecode256Params, q_rot) == 0);
 static_assert(offsetof(GqaUsmSparseDecode256Params, attn_gate) == 8);
@@ -472,20 +473,22 @@ static_assert(offsetof(GqaUsmSparseDecode256Params, v_scales_h) == 80);
 static_assert(offsetof(GqaUsmSparseDecode256Params, page_table_h) == 88);
 static_assert(offsetof(GqaUsmSparseDecode256Params, row_slots) == 96);
 static_assert(offsetof(GqaUsmSparseDecode256Params, row_counts) == 104);
-static_assert(offsetof(GqaUsmSparseDecode256Params, out) == 112);
-static_assert(offsetof(GqaUsmSparseDecode256Params, m) == 120);
-static_assert(offsetof(GqaUsmSparseDecode256Params, n_heads) == 124);
-static_assert(offsetof(GqaUsmSparseDecode256Params, n_kv_heads) == 128);
-static_assert(offsetof(GqaUsmSparseDecode256Params, gqa_ratio) == 132);
-static_assert(offsetof(GqaUsmSparseDecode256Params, q_dim) == 136);
-static_assert(offsetof(GqaUsmSparseDecode256Params, row_slot_stride) == 140);
-static_assert(offsetof(GqaUsmSparseDecode256Params, vram_cap_tokens) == 144);
-static_assert(offsetof(GqaUsmSparseDecode256Params, flags) == 148);
+static_assert(offsetof(GqaUsmSparseDecode256Params, sinks) == 112);
+static_assert(offsetof(GqaUsmSparseDecode256Params, out) == 120);
+static_assert(offsetof(GqaUsmSparseDecode256Params, m) == 128);
+static_assert(offsetof(GqaUsmSparseDecode256Params, n_heads) == 132);
+static_assert(offsetof(GqaUsmSparseDecode256Params, n_kv_heads) == 136);
+static_assert(offsetof(GqaUsmSparseDecode256Params, gqa_ratio) == 140);
+static_assert(offsetof(GqaUsmSparseDecode256Params, q_dim) == 144);
+static_assert(offsetof(GqaUsmSparseDecode256Params, row_slot_stride) == 148);
+static_assert(offsetof(GqaUsmSparseDecode256Params, vram_cap_tokens) == 152);
+static_assert(offsetof(GqaUsmSparseDecode256Params, flags) == 156);
 
-// 144-byte by-value parameter block shared by MoE router Stage-2 Top-K (`M=1` fast, batched, `DeviceHotBatchMeta`, & prefill).
+// 152-byte by-value parameter block shared by unified MoE router Stage-2 Top-K (Softmax, Sigmoid, SigmoidBias, TopPMinK, hot-pack, & `DeviceHotBatchMeta`).
 struct MoeRouter512Stage2Params {
   const void* x = nullptr;
   const float* logits_scratch = nullptr;
+  const float* score_bias = nullptr;
   int32_t* out_ids = nullptr;
   float* out_wts = nullptr;
   int32_t* out_k_eff = nullptr;
@@ -507,36 +510,37 @@ struct MoeRouter512Stage2Params {
   uint32_t broadcast_mlp_post = 0;
   float route_scale = 0.0f;
   float moe_top_p = 0.0f;
-  uint32_t pad = 0;
+  uint32_t accum_k_eff = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<MoeRouter512Stage2Params>);
-static_assert(sizeof(MoeRouter512Stage2Params) == 144);
+static_assert(sizeof(MoeRouter512Stage2Params) == 152);
 static_assert(alignof(MoeRouter512Stage2Params) == 8);
 static_assert(offsetof(MoeRouter512Stage2Params, x) == 0);
 static_assert(offsetof(MoeRouter512Stage2Params, logits_scratch) == 8);
-static_assert(offsetof(MoeRouter512Stage2Params, out_ids) == 16);
-static_assert(offsetof(MoeRouter512Stage2Params, out_wts) == 24);
-static_assert(offsetof(MoeRouter512Stage2Params, out_k_eff) == 32);
-static_assert(offsetof(MoeRouter512Stage2Params, shared_gate_w) == 40);
-static_assert(offsetof(MoeRouter512Stage2Params, mlp_hc_post) == 48);
-static_assert(offsetof(MoeRouter512Stage2Params, out_shared_hc_post) == 56);
-static_assert(offsetof(MoeRouter512Stage2Params, slot_table_layer) == 64);
-static_assert(offsetof(MoeRouter512Stage2Params, out_hot_slots) == 72);
-static_assert(offsetof(MoeRouter512Stage2Params, out_hot_wts) == 80);
-static_assert(offsetof(MoeRouter512Stage2Params, out_batch_meta) == 88);
-static_assert(offsetof(MoeRouter512Stage2Params, m) == 96);
-static_assert(offsetof(MoeRouter512Stage2Params, num_experts) == 100);
-static_assert(offsetof(MoeRouter512Stage2Params, hidden) == 104);
-static_assert(offsetof(MoeRouter512Stage2Params, num_c32) == 108);
-static_assert(offsetof(MoeRouter512Stage2Params, top_k) == 112);
-static_assert(offsetof(MoeRouter512Stage2Params, moe_min_k) == 116);
-static_assert(offsetof(MoeRouter512Stage2Params, use_sigmoid) == 120);
-static_assert(offsetof(MoeRouter512Stage2Params, norm_topk_prob) == 124);
-static_assert(offsetof(MoeRouter512Stage2Params, broadcast_mlp_post) == 128);
-static_assert(offsetof(MoeRouter512Stage2Params, route_scale) == 132);
-static_assert(offsetof(MoeRouter512Stage2Params, moe_top_p) == 136);
-static_assert(offsetof(MoeRouter512Stage2Params, pad) == 140);
+static_assert(offsetof(MoeRouter512Stage2Params, score_bias) == 16);
+static_assert(offsetof(MoeRouter512Stage2Params, out_ids) == 24);
+static_assert(offsetof(MoeRouter512Stage2Params, out_wts) == 32);
+static_assert(offsetof(MoeRouter512Stage2Params, out_k_eff) == 40);
+static_assert(offsetof(MoeRouter512Stage2Params, shared_gate_w) == 48);
+static_assert(offsetof(MoeRouter512Stage2Params, mlp_hc_post) == 56);
+static_assert(offsetof(MoeRouter512Stage2Params, out_shared_hc_post) == 64);
+static_assert(offsetof(MoeRouter512Stage2Params, slot_table_layer) == 72);
+static_assert(offsetof(MoeRouter512Stage2Params, out_hot_slots) == 80);
+static_assert(offsetof(MoeRouter512Stage2Params, out_hot_wts) == 88);
+static_assert(offsetof(MoeRouter512Stage2Params, out_batch_meta) == 96);
+static_assert(offsetof(MoeRouter512Stage2Params, m) == 104);
+static_assert(offsetof(MoeRouter512Stage2Params, num_experts) == 108);
+static_assert(offsetof(MoeRouter512Stage2Params, hidden) == 112);
+static_assert(offsetof(MoeRouter512Stage2Params, num_c32) == 116);
+static_assert(offsetof(MoeRouter512Stage2Params, top_k) == 120);
+static_assert(offsetof(MoeRouter512Stage2Params, moe_min_k) == 124);
+static_assert(offsetof(MoeRouter512Stage2Params, use_sigmoid) == 128);
+static_assert(offsetof(MoeRouter512Stage2Params, norm_topk_prob) == 132);
+static_assert(offsetof(MoeRouter512Stage2Params, broadcast_mlp_post) == 136);
+static_assert(offsetof(MoeRouter512Stage2Params, route_scale) == 140);
+static_assert(offsetof(MoeRouter512Stage2Params, moe_top_p) == 144);
+static_assert(offsetof(MoeRouter512Stage2Params, accum_k_eff) == 148);
 
 // 168-byte by-value parameter block for 1-stage `M=2..4` `launch_moe_w4a16_down_mb_hc_inject_ordered`.
 struct MoeW4a16DownMbHcInjectParams {
@@ -1470,44 +1474,6 @@ static_assert(offsetof(MoeBuildPrefillHotMetaParams, num_experts) == 92);
 static_assert(offsetof(MoeBuildPrefillHotMetaParams, top_k) == 96);
 static_assert(offsetof(MoeBuildPrefillHotMetaParams, max_groups_bound) == 100);
 
-// 88-byte by-value parameter block shared by both stages of `launch_inkling_moe_router_topk`.
-struct InklingMoeRouterTopkParams {
-  const void* x = nullptr;
-  const void* router_weight = nullptr;
-  const float* router_bias = nullptr;
-  float* logits_scratch = nullptr;
-  int32_t* out_expert_ids = nullptr;
-  float* out_expert_weights = nullptr;
-  int32_t* k_eff_accum = nullptr;
-  int32_t num_wgs = 0;
-  int32_t num_experts = 0;
-  int32_t hidden = 0;
-  int32_t k_slice = 0;
-  int32_t top_k = 0;
-  int32_t min_k = 0;
-  float top_p = 0.0f;
-  float route_scale = 0.0f;
-};
-
-static_assert(std::is_trivially_copyable_v<InklingMoeRouterTopkParams>);
-static_assert(sizeof(InklingMoeRouterTopkParams) == 88);
-static_assert(alignof(InklingMoeRouterTopkParams) == 8);
-static_assert(offsetof(InklingMoeRouterTopkParams, x) == 0);
-static_assert(offsetof(InklingMoeRouterTopkParams, router_weight) == 8);
-static_assert(offsetof(InklingMoeRouterTopkParams, router_bias) == 16);
-static_assert(offsetof(InklingMoeRouterTopkParams, logits_scratch) == 24);
-static_assert(offsetof(InklingMoeRouterTopkParams, out_expert_ids) == 32);
-static_assert(offsetof(InklingMoeRouterTopkParams, out_expert_weights) == 40);
-static_assert(offsetof(InklingMoeRouterTopkParams, k_eff_accum) == 48);
-static_assert(offsetof(InklingMoeRouterTopkParams, num_wgs) == 56);
-static_assert(offsetof(InklingMoeRouterTopkParams, num_experts) == 60);
-static_assert(offsetof(InklingMoeRouterTopkParams, hidden) == 64);
-static_assert(offsetof(InklingMoeRouterTopkParams, k_slice) == 68);
-static_assert(offsetof(InklingMoeRouterTopkParams, top_k) == 72);
-static_assert(offsetof(InklingMoeRouterTopkParams, min_k) == 76);
-static_assert(offsetof(InklingMoeRouterTopkParams, top_p) == 80);
-static_assert(offsetof(InklingMoeRouterTopkParams, route_scale) == 84);
-
 // 128-byte by-value parameter block for `launch_gdn_restore_and_replay_36l_impl`.
 struct GdnRestoreReplay36lParams {
   const void* d_layer_weights = nullptr;
@@ -1602,7 +1568,7 @@ static_assert(offsetof(GdnAbConv1dSiluParams, channels) == 100);
 static_assert(offsetof(GdnAbConv1dSiluParams, ring_pos_imm) == 104);
 static_assert(offsetof(GdnAbConv1dSiluParams, m) == 108);
 
-// 104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0`, `Q4_0`, & `K8V4`).
+// 112-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm`, `launch_gqa_group_flash_decoding`, and `launch_gqa_decode_128_split_s1` (head_dim 64 & 128, `Q8_0`/`Q4_0`/`K8V4`, optional SWA window/ring, and optional learned softmax sinks).
 struct GqaFlashDecodeParams {
   const void* q_rot = nullptr;
   const int8_t* k_pages = nullptr;
@@ -1612,7 +1578,7 @@ struct GqaFlashDecodeParams {
   const int32_t* page_table = nullptr;
   void* attn_out = nullptr;
   const int32_t* pos_start_dev = nullptr;
-  uint64_t total_items = 0;
+  const float* sinks = nullptr;
   int32_t m = 0;
   int32_t pos_start_imm = 0;
   int32_t n_heads = 0;
@@ -1620,11 +1586,13 @@ struct GqaFlashDecodeParams {
   int32_t gqa_ratio = 0;
   int32_t q_dim = 0;
   int32_t kv_cap = 0;
+  int32_t swa_window = 0;
+  int32_t swa_ring_cap = 0;
   float inv_sqrt_d = 0.0f;
 };
 
 static_assert(std::is_trivially_copyable_v<GqaFlashDecodeParams>);
-static_assert(sizeof(GqaFlashDecodeParams) == 104);
+static_assert(sizeof(GqaFlashDecodeParams) == 112);
 static_assert(alignof(GqaFlashDecodeParams) == 8);
 static_assert(offsetof(GqaFlashDecodeParams, q_rot) == 0);
 static_assert(offsetof(GqaFlashDecodeParams, k_pages) == 8);
@@ -1634,7 +1602,7 @@ static_assert(offsetof(GqaFlashDecodeParams, v_scales) == 32);
 static_assert(offsetof(GqaFlashDecodeParams, page_table) == 40);
 static_assert(offsetof(GqaFlashDecodeParams, attn_out) == 48);
 static_assert(offsetof(GqaFlashDecodeParams, pos_start_dev) == 56);
-static_assert(offsetof(GqaFlashDecodeParams, total_items) == 64);
+static_assert(offsetof(GqaFlashDecodeParams, sinks) == 64);
 static_assert(offsetof(GqaFlashDecodeParams, m) == 72);
 static_assert(offsetof(GqaFlashDecodeParams, pos_start_imm) == 76);
 static_assert(offsetof(GqaFlashDecodeParams, n_heads) == 80);
@@ -1642,9 +1610,11 @@ static_assert(offsetof(GqaFlashDecodeParams, n_kv_heads) == 84);
 static_assert(offsetof(GqaFlashDecodeParams, gqa_ratio) == 88);
 static_assert(offsetof(GqaFlashDecodeParams, q_dim) == 92);
 static_assert(offsetof(GqaFlashDecodeParams, kv_cap) == 96);
-static_assert(offsetof(GqaFlashDecodeParams, inv_sqrt_d) == 100);
+static_assert(offsetof(GqaFlashDecodeParams, swa_window) == 100);
+static_assert(offsetof(GqaFlashDecodeParams, swa_ring_cap) == 104);
+static_assert(offsetof(GqaFlashDecodeParams, inv_sqrt_d) == 108);
 
-// 104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`).
+// 120-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks.
 struct GqaSparseDecode256Params {
   const void* q_rot = nullptr;
   const void* attn_gate = nullptr;
@@ -1655,6 +1625,7 @@ struct GqaSparseDecode256Params {
   const int32_t* page_table = nullptr;
   const int32_t* row_slots = nullptr;
   const int32_t* row_counts = nullptr;
+  const float* sinks = nullptr;
   void* out = nullptr;
   int32_t m = 0;
   int32_t n_heads = 0;
@@ -1667,7 +1638,7 @@ struct GqaSparseDecode256Params {
 };
 
 static_assert(std::is_trivially_copyable_v<GqaSparseDecode256Params>);
-static_assert(sizeof(GqaSparseDecode256Params) == 112);
+static_assert(sizeof(GqaSparseDecode256Params) == 120);
 static_assert(alignof(GqaSparseDecode256Params) == 8);
 static_assert(offsetof(GqaSparseDecode256Params, q_rot) == 0);
 static_assert(offsetof(GqaSparseDecode256Params, attn_gate) == 8);
@@ -1678,15 +1649,16 @@ static_assert(offsetof(GqaSparseDecode256Params, v_scales) == 40);
 static_assert(offsetof(GqaSparseDecode256Params, page_table) == 48);
 static_assert(offsetof(GqaSparseDecode256Params, row_slots) == 56);
 static_assert(offsetof(GqaSparseDecode256Params, row_counts) == 64);
-static_assert(offsetof(GqaSparseDecode256Params, out) == 72);
-static_assert(offsetof(GqaSparseDecode256Params, m) == 80);
-static_assert(offsetof(GqaSparseDecode256Params, n_heads) == 84);
-static_assert(offsetof(GqaSparseDecode256Params, n_kv_heads) == 88);
-static_assert(offsetof(GqaSparseDecode256Params, gqa_ratio) == 92);
-static_assert(offsetof(GqaSparseDecode256Params, q_dim) == 96);
-static_assert(offsetof(GqaSparseDecode256Params, row_slot_stride) == 100);
-static_assert(offsetof(GqaSparseDecode256Params, flags) == 104);
-static_assert(offsetof(GqaSparseDecode256Params, pad) == 108);
+static_assert(offsetof(GqaSparseDecode256Params, sinks) == 72);
+static_assert(offsetof(GqaSparseDecode256Params, out) == 80);
+static_assert(offsetof(GqaSparseDecode256Params, m) == 88);
+static_assert(offsetof(GqaSparseDecode256Params, n_heads) == 92);
+static_assert(offsetof(GqaSparseDecode256Params, n_kv_heads) == 96);
+static_assert(offsetof(GqaSparseDecode256Params, gqa_ratio) == 100);
+static_assert(offsetof(GqaSparseDecode256Params, q_dim) == 104);
+static_assert(offsetof(GqaSparseDecode256Params, row_slot_stride) == 108);
+static_assert(offsetof(GqaSparseDecode256Params, flags) == 112);
+static_assert(offsetof(GqaSparseDecode256Params, pad) == 116);
 
 // 112-byte by-value parameter block shared by single-row and batched QSA indexer score + radix Top-K stages.
 struct QsaIndexerScoreTopkParams {
@@ -1778,54 +1750,6 @@ static_assert(offsetof(QkvBiasRopeKvwrite64Params, n_kv) == 100);
 static_assert(offsetof(QkvBiasRopeKvwrite64Params, swa_ring_cap) == 104);
 static_assert(offsetof(QkvBiasRopeKvwrite64Params, pad) == 108);
 
-// 112-byte by-value parameter block shared by `launch_gqa64_sink_decode_impl` and `launch_gqa64_sink_prefill`.
-struct Gqa64SinkParams {
-  const void* q_rot = nullptr;
-  const int8_t* k_pages = nullptr;
-  const void* k_scales = nullptr;
-  const int8_t* v_pages = nullptr;
-  const void* v_scales = nullptr;
-  const int32_t* page_table = nullptr;
-  const float* sinks = nullptr;
-  void* out = nullptr;
-  int32_t m = 0;
-  int32_t pos_start = 0;
-  int32_t n_heads = 0;
-  int32_t n_kv = 0;
-  int32_t gqa_ratio = 0;
-  int32_t q_dim = 0;
-  int32_t q_wg_tiles = 0;
-  int32_t kv_start = 0;
-  int32_t kv_len = 0;
-  int32_t win_len = 0;
-  int32_t swa_window = 0;
-  int32_t swa_ring_cap = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<Gqa64SinkParams>);
-static_assert(sizeof(Gqa64SinkParams) == 112);
-static_assert(alignof(Gqa64SinkParams) == 8);
-static_assert(offsetof(Gqa64SinkParams, q_rot) == 0);
-static_assert(offsetof(Gqa64SinkParams, k_pages) == 8);
-static_assert(offsetof(Gqa64SinkParams, k_scales) == 16);
-static_assert(offsetof(Gqa64SinkParams, v_pages) == 24);
-static_assert(offsetof(Gqa64SinkParams, v_scales) == 32);
-static_assert(offsetof(Gqa64SinkParams, page_table) == 40);
-static_assert(offsetof(Gqa64SinkParams, sinks) == 48);
-static_assert(offsetof(Gqa64SinkParams, out) == 56);
-static_assert(offsetof(Gqa64SinkParams, m) == 64);
-static_assert(offsetof(Gqa64SinkParams, pos_start) == 68);
-static_assert(offsetof(Gqa64SinkParams, n_heads) == 72);
-static_assert(offsetof(Gqa64SinkParams, n_kv) == 76);
-static_assert(offsetof(Gqa64SinkParams, gqa_ratio) == 80);
-static_assert(offsetof(Gqa64SinkParams, q_dim) == 84);
-static_assert(offsetof(Gqa64SinkParams, q_wg_tiles) == 88);
-static_assert(offsetof(Gqa64SinkParams, kv_start) == 92);
-static_assert(offsetof(Gqa64SinkParams, kv_len) == 96);
-static_assert(offsetof(Gqa64SinkParams, win_len) == 100);
-static_assert(offsetof(Gqa64SinkParams, swa_window) == 104);
-static_assert(offsetof(Gqa64SinkParams, swa_ring_cap) == 108);
-
 // 40-byte by-value parameter block for `launch_dflash2_rmsnorm_f32_to_f16_fast`.
 struct Dflash2RmsnormF32ToF16Params {
   const float* x_f32 = nullptr;
@@ -1892,7 +1816,7 @@ static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, eps) == 92);
 static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, block_size) == 96);
 static_assert(offsetof(Dflash2FusedRmsnormConvPrepParams, pad) == 100);
 
-// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`).
+// 112-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks.
 struct Gqa256Params {
   const void* q_rot = nullptr;
   const void* attn_gate = nullptr;
@@ -1902,6 +1826,7 @@ struct Gqa256Params {
   const void* v_scales = nullptr;
   const int32_t* page_table = nullptr;
   const int32_t* pos_start_dev = nullptr;
+  const float* sinks = nullptr;
   void* out = nullptr;
   int32_t m = 0;
   int32_t pos_start_imm = 0;
@@ -1914,7 +1839,7 @@ struct Gqa256Params {
 };
 
 static_assert(std::is_trivially_copyable_v<Gqa256Params>);
-static_assert(sizeof(Gqa256Params) == 104);
+static_assert(sizeof(Gqa256Params) == 112);
 static_assert(alignof(Gqa256Params) == 8);
 static_assert(offsetof(Gqa256Params, q_rot) == 0);
 static_assert(offsetof(Gqa256Params, attn_gate) == 8);
@@ -1924,17 +1849,18 @@ static_assert(offsetof(Gqa256Params, v_pages) == 32);
 static_assert(offsetof(Gqa256Params, v_scales) == 40);
 static_assert(offsetof(Gqa256Params, page_table) == 48);
 static_assert(offsetof(Gqa256Params, pos_start_dev) == 56);
-static_assert(offsetof(Gqa256Params, out) == 64);
-static_assert(offsetof(Gqa256Params, m) == 72);
-static_assert(offsetof(Gqa256Params, pos_start_imm) == 76);
-static_assert(offsetof(Gqa256Params, n_heads) == 80);
-static_assert(offsetof(Gqa256Params, n_kv_heads) == 84);
-static_assert(offsetof(Gqa256Params, gqa_ratio) == 88);
-static_assert(offsetof(Gqa256Params, q_dim) == 92);
-static_assert(offsetof(Gqa256Params, q_wg_tiles) == 96);
-static_assert(offsetof(Gqa256Params, flags) == 100);
+static_assert(offsetof(Gqa256Params, sinks) == 64);
+static_assert(offsetof(Gqa256Params, out) == 72);
+static_assert(offsetof(Gqa256Params, m) == 80);
+static_assert(offsetof(Gqa256Params, pos_start_imm) == 84);
+static_assert(offsetof(Gqa256Params, n_heads) == 88);
+static_assert(offsetof(Gqa256Params, n_kv_heads) == 92);
+static_assert(offsetof(Gqa256Params, gqa_ratio) == 96);
+static_assert(offsetof(Gqa256Params, q_dim) == 100);
+static_assert(offsetof(Gqa256Params, q_wg_tiles) == 104);
+static_assert(offsetof(Gqa256Params, flags) == 108);
 
-// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`).
+// 104-byte by-value parameter block for head_dim 64 & 128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`) with optional SWA window/ring and learned softmax sinks.
 struct GqaXmxPrefill128Params {
   const void* q_rot = nullptr;
   const int8_t* k_pages = nullptr;
@@ -1942,6 +1868,7 @@ struct GqaXmxPrefill128Params {
   const int8_t* v_pages = nullptr;
   const void* v_scales = nullptr;
   const int32_t* page_table = nullptr;
+  const float* sinks = nullptr;
   void* attn_out = nullptr;
   int32_t m = 0;
   int32_t pos_start = 0;
@@ -1950,11 +1877,13 @@ struct GqaXmxPrefill128Params {
   int32_t gqa_ratio = 0;
   int32_t q_dim = 0;
   int32_t q_wg_tiles = 0;
+  int32_t swa_window = 0;
+  int32_t swa_ring_cap = 0;
   float inv_sqrt_d = 0.0f;
 };
 
 static_assert(std::is_trivially_copyable_v<GqaXmxPrefill128Params>);
-static_assert(sizeof(GqaXmxPrefill128Params) == 88);
+static_assert(sizeof(GqaXmxPrefill128Params) == 104);
 static_assert(alignof(GqaXmxPrefill128Params) == 8);
 static_assert(offsetof(GqaXmxPrefill128Params, q_rot) == 0);
 static_assert(offsetof(GqaXmxPrefill128Params, k_pages) == 8);
@@ -1962,15 +1891,18 @@ static_assert(offsetof(GqaXmxPrefill128Params, k_scales) == 16);
 static_assert(offsetof(GqaXmxPrefill128Params, v_pages) == 24);
 static_assert(offsetof(GqaXmxPrefill128Params, v_scales) == 32);
 static_assert(offsetof(GqaXmxPrefill128Params, page_table) == 40);
-static_assert(offsetof(GqaXmxPrefill128Params, attn_out) == 48);
-static_assert(offsetof(GqaXmxPrefill128Params, m) == 56);
-static_assert(offsetof(GqaXmxPrefill128Params, pos_start) == 60);
-static_assert(offsetof(GqaXmxPrefill128Params, n_heads) == 64);
-static_assert(offsetof(GqaXmxPrefill128Params, n_kv_heads) == 68);
-static_assert(offsetof(GqaXmxPrefill128Params, gqa_ratio) == 72);
-static_assert(offsetof(GqaXmxPrefill128Params, q_dim) == 76);
-static_assert(offsetof(GqaXmxPrefill128Params, q_wg_tiles) == 80);
-static_assert(offsetof(GqaXmxPrefill128Params, inv_sqrt_d) == 84);
+static_assert(offsetof(GqaXmxPrefill128Params, sinks) == 48);
+static_assert(offsetof(GqaXmxPrefill128Params, attn_out) == 56);
+static_assert(offsetof(GqaXmxPrefill128Params, m) == 64);
+static_assert(offsetof(GqaXmxPrefill128Params, pos_start) == 68);
+static_assert(offsetof(GqaXmxPrefill128Params, n_heads) == 72);
+static_assert(offsetof(GqaXmxPrefill128Params, n_kv_heads) == 76);
+static_assert(offsetof(GqaXmxPrefill128Params, gqa_ratio) == 80);
+static_assert(offsetof(GqaXmxPrefill128Params, q_dim) == 84);
+static_assert(offsetof(GqaXmxPrefill128Params, q_wg_tiles) == 88);
+static_assert(offsetof(GqaXmxPrefill128Params, swa_window) == 92);
+static_assert(offsetof(GqaXmxPrefill128Params, swa_ring_cap) == 96);
+static_assert(offsetof(GqaXmxPrefill128Params, inv_sqrt_d) == 100);
 
 // 88-byte by-value parameter block shared by single-row and batched QSA indexer Q/K prep kernels.
 struct QsaIndexerPrepQkParams {
@@ -2157,40 +2089,6 @@ static_assert(offsetof(MoeRouterStage1SharedGuParams, num_k_groups) == 72);
 static_assert(offsetof(MoeRouterStage1SharedGuParams, num_sh_tiles) == 76);
 static_assert(offsetof(MoeRouterStage1SharedGuParams, sh_inter) == 80);
 static_assert(offsetof(MoeRouterStage1SharedGuParams, m) == 84);
-
-// 72-byte by-value parameter block for `launch_nemochonk_router_topk`.
-struct NemoChonkRouterParams {
-  const void* x = nullptr;
-  const void* router_w = nullptr;
-  const float* router_bias = nullptr;
-  int32_t* out_ids = nullptr;
-  float* out_wts = nullptr;
-  int32_t num_experts = 0;
-  int32_t hidden = 0;
-  int32_t num_c32 = 0;
-  int32_t top_k = 0;
-  float routed_scale = 0.0f;
-  uint32_t bias_in_score_space = 0;
-  int32_t m = 0;
-  uint32_t pad = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<NemoChonkRouterParams>);
-static_assert(sizeof(NemoChonkRouterParams) == 72);
-static_assert(alignof(NemoChonkRouterParams) == 8);
-static_assert(offsetof(NemoChonkRouterParams, x) == 0);
-static_assert(offsetof(NemoChonkRouterParams, router_w) == 8);
-static_assert(offsetof(NemoChonkRouterParams, router_bias) == 16);
-static_assert(offsetof(NemoChonkRouterParams, out_ids) == 24);
-static_assert(offsetof(NemoChonkRouterParams, out_wts) == 32);
-static_assert(offsetof(NemoChonkRouterParams, num_experts) == 40);
-static_assert(offsetof(NemoChonkRouterParams, hidden) == 44);
-static_assert(offsetof(NemoChonkRouterParams, num_c32) == 48);
-static_assert(offsetof(NemoChonkRouterParams, top_k) == 52);
-static_assert(offsetof(NemoChonkRouterParams, routed_scale) == 56);
-static_assert(offsetof(NemoChonkRouterParams, bias_in_score_space) == 60);
-static_assert(offsetof(NemoChonkRouterParams, m) == 64);
-static_assert(offsetof(NemoChonkRouterParams, pad) == 68);
 
 // 88-byte by-value parameter block for `launch_gdp_step`.
 struct NemoChonkGdpStepParams {

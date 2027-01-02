@@ -1,9 +1,10 @@
 use half::f16;
 use xedeek_core::quant::nvfp4::ref_gemm_nvfp4_g16;
 use xedeek_gpu::{
-    Gqa64SinkKernels, Gqa64SinkParams, KernelUnit, LoopKernels, MlaAbsorbedDecodeParams,
-    MlaFlashPrefillParams, MlaKernels, MlaRouterNoAuxTcParams, MoeDownSconvResParams, Nvfp4Kernels,
-    SwaAttnDecodeParams, SwaAttnVerifyParams,
+    AttnKernels, GqaFlashDecodeParams, GqaXmxPrefill128Params, KernelUnit, KvQuantMode,
+    LoopKernels, MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaKernels,
+    MlaRouterNoAuxTcParams, MoeDownSconvResParams, Nvfp4Kernels, SwaAttnDecodeParams,
+    SwaAttnVerifyParams,
 };
 
 use crate::harness::{
@@ -409,85 +410,161 @@ fn live_a770_inkling_swa_attn_q8_vs_fp16_parity() {
     g.finish();
 }
 
+struct GqaSinkRefInput<'a> {
+    q_rot: &'a [f16],
+    k_pages: &'a [i8],
+    v_pages: &'a [i8],
+    k_scales: &'a [f16],
+    v_scales: &'a [f16],
+    sinks: &'a [f32],
+    dims: [usize; 7], // [nh, nkv, hd, m, pos_start, swa_win, ring_cap]
+}
+
+fn ref_gqa_sink_expected(inp: &GqaSinkRefInput<'_>) -> Vec<f32> {
+    let [nh, nkv, hd, m, pos_start, swa_win, ring_cap] = inp.dims;
+    let scale = (hd as f32).sqrt().recip();
+    let mut exp = vec![0.0f32; inp.q_rot.len()];
+    for qi in 0..m {
+        let kv_end = pos_start + qi + 1;
+        let kv_begin = if swa_win > 0 {
+            kv_end.saturating_sub(swa_win)
+        } else {
+            0
+        };
+        for (h, &sink_h) in inp.sinks.iter().enumerate() {
+            let (kvh, q_base) = (h / (nh / nkv), (qi * nh + h) * hd);
+            let offs: Vec<usize> = (kv_begin..kv_end)
+                .map(|t| {
+                    let e = if ring_cap > 0 { t % ring_cap } else { t };
+                    ((e / 64) * nkv + kvh) * 64 + (e % 64)
+                })
+                .collect();
+            let scores: Vec<f32> = offs
+                .iter()
+                .map(|&so| {
+                    (0..hd)
+                        .map(|d| {
+                            inp.q_rot[q_base + d].to_f32() * f32::from(inp.k_pages[so * hd + d])
+                        })
+                        .sum::<f32>()
+                        * inp.k_scales[so].to_f32()
+                        * scale
+                })
+                .collect();
+            let out_h = softmax_attn_f16(&scores, Some(sink_h), hd, |i, p, acc| {
+                let (so, vs) = (offs[i], inp.v_scales[offs[i]].to_f32() * p);
+                for (d, a) in acc.iter_mut().enumerate() {
+                    *a += f32::from(inp.v_pages[so * hd + d]) * vs;
+                }
+            });
+            exp[q_base..q_base + hd].copy_from_slice(&out_h);
+        }
+    }
+    exp
+}
+
+fn run_gqa_learned_sink_case(
+    g: &mut GpuTestCtx,
+    label: &str,
+    (hd, m, pos_start): (usize, usize, usize),
+    (swa_win, ring_cap, use_split128): (usize, usize, bool),
+) {
+    const NH: usize = 8;
+    const NKV: usize = 2;
+    let num_pages = if ring_cap > 0 {
+        ring_cap / 64
+    } else {
+        (pos_start + m).div_ceil(64)
+    };
+    let q_rot = f16_vec(m * NH * hd, 5, 0.8);
+    let mk_kv = |mul, add| -> Vec<i8> {
+        (0..num_pages * NKV * 64 * hd)
+            .map(|i| (((i.wrapping_mul(mul).wrapping_add(add)) % 201) as i32 - 100) as i8)
+            .collect()
+    };
+    let mk_sc = |md| -> Vec<f16> {
+        (0..num_pages * NKV * 64)
+            .map(|i| f16::from_f32(0.01 + (i % md) as f32 * 0.002))
+            .collect()
+    };
+    let ((k_pages, v_pages), (k_scales, v_scales)) =
+        ((mk_kv(37, 11), mk_kv(53, 7)), (mk_sc(13), mk_sc(11)));
+    let sinks: Vec<f32> = (0..NH).map(|h| -0.5 + h as f32 * 0.25).collect();
+    let d_out = g.alloc(q_rot.len() * 2);
+    let (d_q, d_kp, d_ks, d_vp, d_vs, d_pt, d_sk) = (
+        g.up(&q_rot),
+        g.up(&k_pages),
+        g.up(&k_scales),
+        g.up(&v_pages),
+        g.up(&v_scales),
+        g.up(&(0..num_pages as i32).collect::<Vec<_>>()),
+        g.up(&sinks),
+    );
+    let d_sc = use_split128.then(|| {
+        g.alloc(AttnKernels::gqa_decode_128_split_scratch_bytes(1, NH))
+            .addr
+    });
+    let attn = AttnKernels::new(&g.catalog);
+    if m > 1 {
+        let p = pod!(GqaXmxPrefill128Params;
+            q_rot = d_q, k_pages = d_kp, k_scales = d_ks, v_pages = d_vp, v_scales = d_vs,
+            page_table = d_pt, sinks = d_sk, attn_out = d_out.addr, m = m as i32,
+            pos_start = pos_start as i32, n_heads = NH as i32, n_kv_heads = NKV as i32,
+            q_dim = (NH * hd) as i32, swa_window = swa_win as i32, swa_ring_cap = ring_cap as i32);
+        attn.gqa_xmx_prefill_128(g.rt.compute().unwrap(), &p, KvQuantMode::Q8_0, None, &[])
+            .unwrap();
+    } else {
+        let p = pod!(GqaFlashDecodeParams;
+            q_rot = d_q, k_pages = d_kp, k_scales = d_ks, v_pages = d_vp, v_scales = d_vs,
+            page_table = d_pt, sinks = d_sk, attn_out = d_out.addr, m = 1,
+            pos_start_imm = pos_start as i32, n_heads = NH as i32, n_kv_heads = NKV as i32,
+            q_dim = (NH * hd) as i32, swa_window = swa_win as i32, swa_ring_cap = ring_cap as i32);
+        if let Some(sc_addr) = d_sc {
+            attn.gqa_decode_128_split(
+                g.rt.compute().unwrap(),
+                &p,
+                sc_addr,
+                KvQuantMode::Q8_0,
+                None,
+                &[],
+            )
+            .unwrap();
+        } else {
+            attn.gqa_flash_decoding(g.rt.compute().unwrap(), &p, KvQuantMode::Q8_0, None, &[])
+                .unwrap();
+        }
+    }
+    let exp = ref_gqa_sink_expected(&GqaSinkRefInput {
+        q_rot: &q_rot,
+        k_pages: &k_pages,
+        v_pages: &v_pages,
+        k_scales: &k_scales,
+        v_scales: &v_scales,
+        sinks: &sinks,
+        dims: [NH, NKV, hd, m, pos_start, swa_win, ring_cap],
+    });
+    g.sync_assert_f16(&format!("GQA{hd} {label}"), d_out, &exp, 5e-3, 0.9999);
+}
+
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
 fn live_a770_gqa64_sink_xmx_prefill_parity() {
     let mut g = GpuTestCtx::new();
-    const NH: usize = 8;
-    const NKV: usize = 2;
-    const HD: usize = 64;
-
-    for (label, m, pos_start, swa_win, ring_cap) in [
-        ("full causal", 75usize, 13usize, 0usize, 0usize),
-        ("SWA ring", 90, 200, 128, 256),
-    ] {
-        let num_pages = if ring_cap > 0 {
-            ring_cap / 64
-        } else {
-            (pos_start + m).div_ceil(64)
-        };
-        let q_rot = f16_vec(m * NH * HD, 5, 0.8);
-        let mk_kv = |mul, add| -> Vec<i8> {
-            (0..num_pages * NKV * 64 * HD)
-                .map(|i| (((i.wrapping_mul(mul).wrapping_add(add)) % 201) as i32 - 100) as i8)
-                .collect()
-        };
-        let mk_sc = |md| -> Vec<f16> {
-            (0..num_pages * NKV * 64)
-                .map(|i| f16::from_f32(0.01 + (i % md) as f32 * 0.002))
-                .collect()
-        };
-        let ((k_pages, v_pages), (k_scales, v_scales)) =
-            ((mk_kv(37, 11), mk_kv(53, 7)), (mk_sc(13), mk_sc(11)));
-        let sinks: Vec<f32> = (0..NH).map(|h| -0.5 + h as f32 * 0.25).collect();
-        let d_out = g.alloc(q_rot.len() * 2);
-        let p = pod!(Gqa64SinkParams;
-            q_rot = g.up(&q_rot), k_pages = g.up(&k_pages), k_scales = g.up(&k_scales), v_pages = g.up(&v_pages),
-            v_scales = g.up(&v_scales), page_table = g.up(&(0..num_pages as i32).collect::<Vec<_>>()),
-            sinks = g.up(&sinks), out = d_out.addr, m = m as i32, pos_start = pos_start as i32,
-            n_heads = NH as i32, n_kv = NKV as i32, swa_window = swa_win as i32, swa_ring_cap = ring_cap as i32);
-        Gqa64SinkKernels::new(&g.catalog)
-            .gqa64_sink_prefill(g.rt.compute().unwrap(), &p, None, &[])
-            .unwrap();
-        let mut exp = vec![0.0f32; q_rot.len()];
-        for qi in 0..m {
-            let (kv_end, kv_begin) = (
-                pos_start + qi + 1,
-                if swa_win > 0 {
-                    (pos_start + qi + 1).saturating_sub(swa_win)
-                } else {
-                    0
-                },
-            );
-            for (h, &sink_h) in sinks.iter().enumerate() {
-                let (kvh, q_base) = (h / (NH / NKV), (qi * NH + h) * HD);
-                let offs: Vec<usize> = (kv_begin..kv_end)
-                    .map(|t| {
-                        let e = if ring_cap > 0 { t % ring_cap } else { t };
-                        ((e / 64) * NKV + kvh) * 64 + (e % 64)
-                    })
-                    .collect();
-                let scores: Vec<f32> = offs
-                    .iter()
-                    .map(|&so| {
-                        (0..HD)
-                            .map(|d| q_rot[q_base + d].to_f32() * f32::from(k_pages[so * HD + d]))
-                            .sum::<f32>()
-                            * k_scales[so].to_f32()
-                            * 0.125
-                    })
-                    .collect();
-                let out_h = softmax_attn_f16(&scores, Some(sink_h), HD, |i, p, acc| {
-                    let (so, vs) = (offs[i], v_scales[offs[i]].to_f32() * p);
-                    for (d, a) in acc.iter_mut().enumerate() {
-                        *a += f32::from(v_pages[so * HD + d]) * vs;
-                    }
-                });
-                exp[q_base..q_base + HD].copy_from_slice(&out_h);
-            }
-        }
-        g.sync_assert_f16(&format!("GQA64 {label}"), d_out, &exp, 5e-3, 0.9999);
-    }
+    run_gqa_learned_sink_case(&mut g, "prefill full causal", (64, 75, 13), (0, 0, false));
+    run_gqa_learned_sink_case(&mut g, "prefill SWA ring", (64, 90, 200), (128, 256, false));
+    run_gqa_learned_sink_case(&mut g, "decode split1", (64, 1, 19), (0, 0, false));
+    run_gqa_learned_sink_case(
+        &mut g,
+        "decode split16 SWA ring",
+        (64, 1, 300),
+        (128, 256, false),
+    );
+    run_gqa_learned_sink_case(
+        &mut g,
+        "decode split32 sink parity",
+        (128, 1, 512),
+        (0, 0, true),
+    );
     g.finish();
 }
 

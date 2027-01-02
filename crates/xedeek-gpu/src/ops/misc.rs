@@ -60,6 +60,17 @@ define_args! {
         "Optional fused previous `h_post` weights `[m, 4]` (FP32)." prev_h_post: Option<u64>,
         "Optional output buffer for fused injected `x_hc` `[m, 4, hidden]` (FP16)." x_hc_injected_out: Option<u64>,
     }
+
+    /// Typed arguments for [`MiscKernels::layernorm_f16`].
+    pub struct LayerNormF16Args {
+        "Input activations `[m, dim]` FP16." x: u64,
+        "Scale weights `[dim]` FP32." w: u64,
+        "Bias weights `[dim]` FP32." b: u64,
+        "Normalized output `[m, dim]` FP16." out: u64,
+        "Batch token count (`m > 0`)." m: i32,
+        "Hidden width (`> 0`, `% 64 == 0`, `<= 4096`)." dim: i32,
+        "LayerNorm epsilon (`1e-6`)." eps: f32,
+    }
 }
 
 #[inline]
@@ -283,6 +294,86 @@ impl MiscKernels<'_> {
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::RmsnormGeneric, 2d((32, 1), (1, m as u32)),
             [buf_ref: x, i32: hidden, buf_mut: out, i32: hidden / 32, f32: eps, buf_ref: weight],
+            signal, wait
+        )
+    }
+
+    /// Exact FP32-accum LayerNorm with weight + bias (`dim % 64 == 0`, `dim <= 4096`).
+    pub fn layernorm_f16<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &LayerNormF16Args,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            p.m > 0 && p.dim > 0 && (p.dim % 64) == 0 && p.dim <= 4096,
+            "layernorm_f16 invalid dims: m={}, dim={}",
+            p.m,
+            p.dim
+        );
+        let (chunks, ab, wb) = (p.dim / 64, bytes_2d_i32(p.m, p.dim, 2), bytes_i32(p.dim, 4));
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::LayerNormF16,
+            1d(64, p.m as u32),
+            [
+                r_ptr: (p.x, ab), r_ptr: (p.w, wb), r_ptr: (p.b, wb), w_ptr: (p.out, ab),
+                i32: p.dim, i32: chunks, f32: 1.0f32 / (p.dim as f32), f32: p.eps,
+            ],
+            signal, wait
+        )
+    }
+
+    /// In-place clamped squared-ReLU: `relu(clamp_scale * tanh(x / clamp_scale))^2`.
+    pub fn clamped_relu2_inplace<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        n: i32,
+        clamp_scale: f32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            n > 0 && (n % 64) == 0,
+            "clamped_relu2_inplace invalid n={n}"
+        );
+        let n_chunks = n / 64;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::ClampedRelu2Inplace,
+            1d(16, ceil_div(n_chunks, 16) as u32),
+            [i32: n_chunks, rw_ptr: (x, bytes_i32(n, 2)), f32: clamp_scale],
+            signal, wait
+        )
+    }
+
+    /// Zero-pad FP16 matrix rows from `[m, src_cols]` to `[m, dst_cols]` (multiples of 32).
+    #[expect(clippy::too_many_arguments, reason = "compact 5-param padding kernel")]
+    pub fn zero_pad_rows_f16<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        src: u64,
+        dst: u64,
+        m: i32,
+        src_cols: i32,
+        dst_cols: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0
+                && src_cols > 0
+                && dst_cols >= src_cols
+                && (src_cols % 32) == 0
+                && (dst_cols % 32) == 0,
+            "zero_pad_rows_f16 invalid dims: m={m}, src_cols={src_cols}, dst_cols={dst_cols}"
+        );
+        let num_chunks = dst_cols / 32;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::ZeroPadRowsF16,
+            2d((16, 1), (ceil_div(num_chunks, 16) as u32, m as u32)),
+            [i32: num_chunks, i32: src_cols, r_ptr: (src, bytes_2d_i32(m, src_cols, 2)),
+             w_ptr: (dst, bytes_2d_i32(m, dst_cols, 2)), i32: dst_cols],
             signal, wait
         )
     }

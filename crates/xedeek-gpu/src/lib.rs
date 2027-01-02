@@ -36,8 +36,6 @@ mod event;
 mod ffi;
 #[path = "ops/gdn.rs"]
 mod gdn_ops;
-#[path = "ops/gqa64_sink.rs"]
-mod gqa64_sink_ops;
 mod graph;
 #[path = "ops/loop_ops.rs"]
 mod loop_ops;
@@ -120,7 +118,6 @@ pub use fat_binary::{
     FAT_BINARY_FOOTER_LEN, FAT_BINARY_MAGIC, FAT_BINARY_VERSION,
 };
 pub use gdn_ops::{GdnConv1dArgs, GdnKernels};
-pub use gqa64_sink_ops::Gqa64SinkKernels;
 pub use graph::{
     CommandListGraph, CommandQueue, GraphArenaBindings, GraphState, MutableKernelArgUpdate,
 };
@@ -139,7 +136,9 @@ pub use memory::{
     ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer, PinnedHostPool,
     DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES,
 };
-pub use misc_ops::{DhcFused2kArgs, DhcUpGatedMixArgs, DhcWeightFormat, MiscKernels};
+pub use misc_ops::{
+    DhcFused2kArgs, DhcUpGatedMixArgs, DhcWeightFormat, LayerNormF16Args, MiscKernels,
+};
 pub use mla_ops::MlaKernels;
 pub use module::{GroupCount, GroupSize, Kernel, KernelArg, LaunchArgs, Module};
 pub use moe_ops::{MoeDownReduceArgs, MoeKernels};
@@ -151,17 +150,17 @@ pub use pack::pod_abi::{
     Dflash2RmsnormF32ToF16Params, Dhc4NormDownSiluParams, DsaMqa256FwdParams,
     Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams, GdnAbConv1dSiluParams,
     GdnRecurrentBatchedParams, GdnReplayLayerPtrs, GdnRestoreReplay36lParams,
-    GpuArgmaxTop1ProbParams, Gqa256Params, Gqa64SinkParams, GqaFlashDecodeParams,
-    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, GqaXmxPrefill128Params,
-    InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
-    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
-    LowBitLinearParams, Mamba2Conv1dParams, Mamba2GatedGroupRmsNormParams, Mamba2SsdScanParams,
-    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
+    GpuArgmaxTop1ProbParams, Gqa256Params, GqaFlashDecodeParams, GqaSparseDecode256Params,
+    GqaUsmSparseDecode256Params, GqaXmxPrefill128Params, InklingAttnPrepStoreQ8Params,
+    InklingControllerV2Params, InklingDepthNormParams, InklingOProjSconvResParams,
+    InklingQrgsKvW4a16Params, LowBitLinearParams, Mamba2Conv1dParams,
+    Mamba2GatedGroupRmsNormParams, Mamba2SsdScanParams, MlaAbsorbedDecodeParams,
+    MlaFlashPrefillParams, MlaRopeKvWriteParams, MlaRouterNoAuxTcParams,
     MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
     MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeLowBitGroupedParams, MoeLowBitM1Params,
     MoeM1DownAccumParams, MoeM1GateUpParams, MoeRouter512Stage2Params,
     MoeRouterStage1SharedGuParams, MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams,
-    NemoChonkGdpStepParams, NemoChonkRouterParams, Q8G128LinearParams, Q8GateUpSiluParams,
+    NemoChonkGdpStepParams, Q8G128LinearParams, Q8GateUpSiluParams,
     QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerPrepQkParams,
     QsaIndexerScoreTopkParams, QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams,
     SwaAttnVerifyParams,
@@ -179,8 +178,8 @@ pub use w4a16_ops::{
     TypedW4a16LinearArgs, W4a16HcInjectArgs, W4a16Kernels, W4a16LinearSplitArgs,
 };
 pub use wide_hybrid_ops::{
-    DsaIndexerScoresArgs, DsaKvScatterArgs, LayerNormF16Args, NemoChonkKernels,
-    WideResReadRmsNormArgs, WideResWriteArgs,
+    DsaIndexerScoresArgs, DsaKvScatterArgs, NemoChonkKernels, WideResReadRmsNormArgs,
+    WideResWriteArgs,
 };
 pub use zebin::{
     parse_ze_info, parse_ze_info_from_zebin, SpirvBlob, SpirvBundle, ZeArgKind, ZeArgSchema,

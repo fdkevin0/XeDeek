@@ -743,7 +743,7 @@ ESIMD_INLINE void gqa_decode_256_run(int wg, int s, int n_heads, int gqa_ratio,
                                      const sycl::half* q_rot, int q_dim, const int32_t* page_table,
                                      int n_kv_heads, const sycl::half* k_scales,
                                      const sycl::half* v_scales, const int8_t* k_pages,
-                                     const int8_t* v_pages, uint32_t gate_flags,
+                                     const int8_t* v_pages, const float* sinks, uint32_t gate_flags,
                                      const sycl::half* attn_gate, sycl::half* attn_out) {
   constexpr int kChunk = 64;
   esimd::slm_init<kGqa256SlmBytes<kSplitKv>>();
@@ -754,6 +754,7 @@ ESIMD_INLINE void gqa_decode_256_run(int wg, int s, int n_heads, int gqa_ratio,
   int kv_begin = 0, kv_end = 0;
   compute_split_range(pos_base + tok + 1, s, kSplitKv, kv_begin, kv_end);
   float m_max = -1e30f, l_sum = 0.0f;
+  ad::init_online_softmax(sinks, head, s == 0, m_max, l_sum);
   esimd::simd<float, kChunk> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
   gqa_dense_kv_loop_256<kKvQuant, (kKvQuant != KvQuantMode::kQ8_0)>(
       kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, q_rot, k_pages, k_scales, v_pages,
@@ -774,7 +775,7 @@ inline sycl::event launch_qwen38_gqa_decode_256_impl(sycl::queue& q, ::xedeek::G
             static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), p.n_heads,
             p.gqa_ratio, p.pos_start_dev, p.pos_start_imm, static_cast<const sycl::half*>(p.q_rot),
             p.q_dim, p.page_table, p.n_kv_heads, static_cast<const sycl::half*>(p.k_scales),
-            static_cast<const sycl::half*>(p.v_scales), p.k_pages, p.v_pages, p.flags,
+            static_cast<const sycl::half*>(p.v_scales), p.k_pages, p.v_pages, p.sinks, p.flags,
             static_cast<const sycl::half*>(p.attn_gate), static_cast<sycl::half*>(p.out));
       });
 }
@@ -812,6 +813,7 @@ inline sycl::event launch_qwen38_gqa_decode_256_split_s1_impl(sycl::queue& q,
         compute_split_range(pos_base + tok + 1, sp * sub_splits + sub, kSplitKv * sub_splits,
                             kv_begin, kv_end);
         float m_max = -1e30f, l_sum = 0.0f;
+        ad::init_online_softmax(p.sinks, head, sp == 0 && sub == 0, m_max, l_sum);
         esimd::simd<float, kChunk> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
         gqa_dense_kv_loop_256<kKvQuant, true>(kv_begin, kv_end, tok, head, kvh, p.q_dim,
                                               p.n_kv_heads, static_cast<const sycl::half*>(p.q_rot),
@@ -1062,15 +1064,16 @@ ESIMD_INLINE void gqa_sparse_decode_256_run(
     const int32_t* page_table_v, const int8_t* k_pages_v, const sycl::half* k_scales_v,
     const int8_t* v_pages_v, const sycl::half* v_scales_v, const int32_t* page_table_h,
     const int8_t* k_pages_h, const sycl::half* k_scales_h, const int8_t* v_pages_h,
-    const sycl::half* v_scales_h, uint32_t gate_flags, const sycl::half* attn_gate,
-    sycl::half* attn_out) {
+    const sycl::half* v_scales_h, const float* sinks, uint32_t gate_flags,
+    const sycl::half* attn_gate, sycl::half* attn_out) {
   esimd::slm_init<kGqa256SlmBytes<kSplitKv>>();
   const int tok = wg / n_heads, head = wg % n_heads, kvh = head / gqa_ratio;
   int kv_begin = 0, kv_end = 0;
   compute_split_range(row_counts[tok], s, kSplitKv, kv_begin, kv_end);
   float m_max = -1e30f, l_sum = 0.0f;
+  ad::init_online_softmax(sinks, head, s == 0, m_max, l_sum);
   esimd::simd<float, 64> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-  gqa_sparse_kv_loop_256<kDualSource, kKvQuant, (kKvQuant != KvQuantMode::kQ8_0)>(
+  gqa_sparse_kv_loop_256<kDualSource, kKvQuant, (kDualSource || kKvQuant != KvQuantMode::kQ8_0)>(
       kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride, vram_cap_tokens, q_rot,
       row_slots, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_v, k_pages_h, k_scales_h,
       v_pages_h, v_scales_h, page_table_h, m_max, l_sum, o0, o1, o2, o3);
@@ -1085,7 +1088,7 @@ ESIMD_INLINE void gqa_sparse_split_s1_run(
     int vram_cap_tokens, const int32_t* page_table_v, const int8_t* k_pages_v,
     const sycl::half* k_scales_v, const int8_t* v_pages_v, const sycl::half* v_scales_v,
     const int32_t* page_table_h, const int8_t* k_pages_h, const sycl::half* k_scales_h,
-    const int8_t* v_pages_h, const sycl::half* v_scales_h, int m, int n_heads,
+    const int8_t* v_pages_h, const sycl::half* v_scales_h, const float* sinks, int m, int n_heads,
     float* split_scratch) {
   esimd::slm_init<64u * (8u + 64u * sizeof(float))>();
   const int sub = lid / gqa_ratio, q_local = lid % gqa_ratio;
@@ -1096,6 +1099,7 @@ ESIMD_INLINE void gqa_sparse_split_s1_run(
   compute_split_range(row_counts[tok], p * sub_splits + sub, kSplitKv * sub_splits, kv_begin,
                       kv_end);
   float m_max = -1e30f, l_sum = 0.0f;
+  ad::init_online_softmax(sinks, head, p == 0 && sub == 0, m_max, l_sum);
   esimd::simd<float, 64> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
   gqa_sparse_kv_loop_256<kDualSource, kKvQuant, true>(
       kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride, vram_cap_tokens, q_rot,
@@ -1115,15 +1119,15 @@ inline sycl::event launch_qwen38_gqa_sparse_decode_256_impl(
     sycl::queue& q, const sycl::half* q_rot, const sycl::half* attn_gate, const int8_t* k_pages,
     const sycl::half* k_scales, const int8_t* v_pages, const sycl::half* v_scales,
     const int32_t* page_table, const int32_t* row_slots, const int32_t* row_counts,
-    int row_slot_stride, sycl::half* attn_out, int m, int n_heads, int n_kv_heads,
-    uint32_t gate_flags) {
+    int row_slot_stride, const float* sinks, sycl::half* attn_out, int m, int n_heads,
+    int n_kv_heads, uint32_t gate_flags) {
   const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
   const auto range = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(m) * n_heads * kSplitKv),
                                        sycl::range<1>(kSplitKv));
   const ::xedeek::GqaSparseDecode256Params p{
-      q_rot,      attn_gate, k_pages,    k_scales,        v_pages,    v_scales,
-      page_table, row_slots, row_counts, attn_out,        m,          n_heads,
-      n_kv_heads, gqa_ratio, q_dim,      row_slot_stride, gate_flags, 0u,
+      q_rot,     attn_gate,  k_pages,         k_scales,   v_pages, v_scales, page_table,
+      row_slots, row_counts, sinks,           attn_out,   m,       n_heads,  n_kv_heads,
+      gqa_ratio, q_dim,      row_slot_stride, gate_flags, 0u,
   };
   return q.parallel_for(range, [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
     gqa_sparse_decode_256_run<false, kSplitKv, kKvQuant>(
@@ -1132,7 +1136,8 @@ inline sycl::event launch_qwen38_gqa_sparse_decode_256_impl(
         p.row_slot_stride, p.n_kv_heads, 0, p.page_table, p.k_pages,
         static_cast<const sycl::half*>(p.k_scales), p.v_pages,
         static_cast<const sycl::half*>(p.v_scales), nullptr, nullptr, nullptr, nullptr, nullptr,
-        p.flags, static_cast<const sycl::half*>(p.attn_gate), static_cast<sycl::half*>(p.out));
+        p.sinks, p.flags, static_cast<const sycl::half*>(p.attn_gate),
+        static_cast<sycl::half*>(p.out));
   });
 }
 
@@ -1143,16 +1148,18 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_impl(
     const int32_t* page_table_v, int vram_cap_tokens, const int8_t* k_pages_h,
     const sycl::half* k_scales_h, const int8_t* v_pages_h, const sycl::half* v_scales_h,
     const int32_t* page_table_h, const int32_t* row_slots, const int32_t* row_counts,
-    int row_slot_stride, sycl::half* attn_out, int m, int n_heads, int n_kv_heads,
-    uint32_t gate_flags) {
+    int row_slot_stride, const float* sinks, sycl::half* attn_out, int m, int n_heads,
+    int n_kv_heads, uint32_t gate_flags) {
   const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
   const auto range = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(m) * n_heads * kSplitKv),
                                        sycl::range<1>(kSplitKv));
   const ::xedeek::GqaUsmSparseDecode256Params p{
-      q_rot,           attn_gate,  k_pages_v, k_scales_v, v_pages_v,    v_scales_v, page_table_v,
-      k_pages_h,       k_scales_h, v_pages_h, v_scales_h, page_table_h, row_slots,  row_counts,
-      attn_out,        m,          n_heads,   n_kv_heads, gqa_ratio,    q_dim,      row_slot_stride,
-      vram_cap_tokens, gate_flags,
+      q_rot,      attn_gate,       k_pages_v,       k_scales_v,
+      v_pages_v,  v_scales_v,      page_table_v,    k_pages_h,
+      k_scales_h, v_pages_h,       v_scales_h,      page_table_h,
+      row_slots,  row_counts,      sinks,           attn_out,
+      m,          n_heads,         n_kv_heads,      gqa_ratio,
+      q_dim,      row_slot_stride, vram_cap_tokens, gate_flags,
   };
   return q.parallel_for(range, [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
     gqa_sparse_decode_256_run<true, kSplitKv, kKvQuant>(
@@ -1162,7 +1169,7 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_impl(
         static_cast<const sycl::half*>(p.k_scales_v), p.v_pages_v,
         static_cast<const sycl::half*>(p.v_scales_v), p.page_table_h, p.k_pages_h,
         static_cast<const sycl::half*>(p.k_scales_h), p.v_pages_h,
-        static_cast<const sycl::half*>(p.v_scales_h), p.flags,
+        static_cast<const sycl::half*>(p.v_scales_h), p.sinks, p.flags,
         static_cast<const sycl::half*>(p.attn_gate), static_cast<sycl::half*>(p.out));
   });
 }
@@ -1171,45 +1178,31 @@ template <int kSplitKv, KvQuantMode kKvQuant = KvQuantMode::kQ8_0>
 inline sycl::event launch_qwen38_gqa_sparse_decode_256_split_s1_impl(
     sycl::queue& q, const sycl::half* q_rot, const int8_t* k_pages, const sycl::half* k_scales,
     const int8_t* v_pages, const sycl::half* v_scales, const int32_t* page_table,
-    const int32_t* row_slots, const int32_t* row_counts, int row_slot_stride, float* split_scratch,
-    int m, int n_heads, int n_kv_heads, int sub_splits) {
+    const int32_t* row_slots, const int32_t* row_counts, int row_slot_stride, const float* sinks,
+    float* split_scratch, int m, int n_heads, int n_kv_heads, int sub_splits) {
   const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
   const int eff_sub = (sub_splits == 4) ? 4 : 8;
   const int local_size = gqa_ratio * eff_sub;
   const size_t num_wgs = static_cast<size_t>(m) * n_kv_heads * kSplitKv;
   const ::xedeek::GqaSparseDecode256Params p{
-      q_rot,
-      nullptr,
-      k_pages,
-      k_scales,
-      v_pages,
-      v_scales,
-      page_table,
-      row_slots,
-      row_counts,
-      split_scratch,
-      m,
-      n_heads,
-      n_kv_heads,
-      gqa_ratio,
-      q_dim,
-      row_slot_stride,
-      static_cast<uint32_t>(eff_sub),
+      q_rot,      nullptr,    k_pages,    k_scales, v_pages,         v_scales,
+      page_table, row_slots,  row_counts, sinks,    split_scratch,   m,
+      n_heads,    n_kv_heads, gqa_ratio,  q_dim,    row_slot_stride, static_cast<uint32_t>(eff_sub),
       0u,
   };
-  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(num_wgs * static_cast<size_t>(local_size)),
-                                          sycl::range<1>(static_cast<size_t>(local_size))),
-                        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-                          const int sub_s = (p.flags == 4u) ? 4 : 8;
-                          gqa_sparse_split_s1_run<kSplitKv, false, kKvQuant>(
-                              static_cast<int>(item.get_group(0)),
-                              static_cast<int>(item.get_local_id(0)), p.gqa_ratio, p.n_kv_heads,
-                              sub_s, p.row_counts, static_cast<const sycl::half*>(p.q_rot), p.q_dim,
-                              p.row_slots, p.row_slot_stride, 0, p.page_table, p.k_pages,
-                              static_cast<const sycl::half*>(p.k_scales), p.v_pages,
-                              static_cast<const sycl::half*>(p.v_scales), nullptr, nullptr, nullptr,
-                              nullptr, nullptr, p.m, p.n_heads, static_cast<float*>(p.out));
-                        });
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(num_wgs * static_cast<size_t>(local_size)),
+                        sycl::range<1>(static_cast<size_t>(local_size))),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int sub_s = (p.flags == 4u) ? 4 : 8;
+        gqa_sparse_split_s1_run<kSplitKv, false, kKvQuant>(
+            static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)),
+            p.gqa_ratio, p.n_kv_heads, sub_s, p.row_counts, static_cast<const sycl::half*>(p.q_rot),
+            p.q_dim, p.row_slots, p.row_slot_stride, 0, p.page_table, p.k_pages,
+            static_cast<const sycl::half*>(p.k_scales), p.v_pages,
+            static_cast<const sycl::half*>(p.v_scales), nullptr, nullptr, nullptr, nullptr, nullptr,
+            p.sinks, p.m, p.n_heads, static_cast<float*>(p.out));
+      });
 }
 
 template <int kSplitKv, KvQuantMode kKvQuant = KvQuantMode::kQ8_0>
@@ -1218,36 +1211,19 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl(
     const int8_t* v_pages_v, const sycl::half* v_scales_v, const int32_t* page_table_v,
     int vram_cap_tokens, const int8_t* k_pages_h, const sycl::half* k_scales_h,
     const int8_t* v_pages_h, const sycl::half* v_scales_h, const int32_t* page_table_h,
-    const int32_t* row_slots, const int32_t* row_counts, int row_slot_stride, float* split_scratch,
-    int m, int n_heads, int n_kv_heads, int sub_splits) {
+    const int32_t* row_slots, const int32_t* row_counts, int row_slot_stride, const float* sinks,
+    float* split_scratch, int m, int n_heads, int n_kv_heads, int sub_splits) {
   const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
   const int eff_sub = (sub_splits == 4) ? 4 : 8;
   const int local_size = gqa_ratio * eff_sub;
   const size_t num_wgs = static_cast<size_t>(m) * n_kv_heads * kSplitKv;
   const ::xedeek::GqaUsmSparseDecode256Params p{
-      q_rot,
-      nullptr,
-      k_pages_v,
-      k_scales_v,
-      v_pages_v,
-      v_scales_v,
-      page_table_v,
-      k_pages_h,
-      k_scales_h,
-      v_pages_h,
-      v_scales_h,
-      page_table_h,
-      row_slots,
-      row_counts,
-      split_scratch,
-      m,
-      n_heads,
-      n_kv_heads,
-      gqa_ratio,
-      q_dim,
-      row_slot_stride,
-      vram_cap_tokens,
-      static_cast<uint32_t>(eff_sub),
+      q_rot,      nullptr,         k_pages_v,       k_scales_v,
+      v_pages_v,  v_scales_v,      page_table_v,    k_pages_h,
+      k_scales_h, v_pages_h,       v_scales_h,      page_table_h,
+      row_slots,  row_counts,      sinks,           split_scratch,
+      m,          n_heads,         n_kv_heads,      gqa_ratio,
+      q_dim,      row_slot_stride, vram_cap_tokens, static_cast<uint32_t>(eff_sub),
   };
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(num_wgs * static_cast<size_t>(local_size)),
@@ -1261,7 +1237,7 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl(
             static_cast<const sycl::half*>(p.k_scales_v), p.v_pages_v,
             static_cast<const sycl::half*>(p.v_scales_v), p.page_table_h, p.k_pages_h,
             static_cast<const sycl::half*>(p.k_scales_h), p.v_pages_h,
-            static_cast<const sycl::half*>(p.v_scales_h), p.m, p.n_heads,
+            static_cast<const sycl::half*>(p.v_scales_h), p.sinks, p.m, p.n_heads,
             static_cast<float*>(p.out));
       });
 }
@@ -1332,8 +1308,11 @@ inline sycl::event launch_qwen38_gqa_prefill_256_impl(sycl::queue& q, ::xedeek::
           }
         }
 
-        float m_max[kMQ] = {-1e30f, -1e30f};
-        float l_sum[kMQ] = {0.0f, 0.0f};
+        float init_m = -1e30f;
+        float init_l = 0.0f;
+        ad::init_online_softmax(prm.sinks, head, true, init_m, init_l);
+        float m_max[kMQ] = {init_m, init_m};
+        float l_sum[kMQ] = {init_l, init_l};
         esimd::simd<float, kMQ * 8> o_tile[32];
 #pragma unroll
         for (int db = 0; db < 32; ++db) {

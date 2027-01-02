@@ -452,7 +452,7 @@ fn check_attn_seq_invalid_dims(cat: &KernelCatalog, fx: &mut Fixture) {
         "gdn ab" => gdn.gdn_ab_proj_f16(&mut fx.sink, a, a, a, b, b, 8, 30, 1),
         "mla slab" => mla.unabsorbed_flash_prefill_slab(&mut fx.sink, &mla_fp, 256, None, &[]),
         "mla grp" => mla.router_noaux_tc(&mut fx.sink, &mla_r, None, &[]),
-        "nc relu" => nc.clamped_relu2_inplace(&mut fx.sink, a, 100, 16.0, None, &[]),
+        "nc relu" => misc.clamped_relu2_inplace(&mut fx.sink, a, 100, 16.0, None, &[]),
         "nc topk" => nc.dsa_radix_topk(&mut fx.sink, a, b, 2, 62, 60, 32, None, &[]),
         "nc split" => nc.dsa_mqa256_split_reduce(&mut fx.sink, a, a, b, 2, 8, 1, None, &[]),
         "dhc nd" => misc.dhc4_fused_norm_down_silu(&mut fx.sink, DhcWeightFormat::Q8_0, &dhc_nd, 2, None, &[]),

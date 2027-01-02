@@ -192,7 +192,7 @@ hot_kernels! {
     MoeW4a16DownMbHcInject { sk2: bool } @ MoeW4a16 [2] => sk2 as usize ;
         |t, u| t.for_sk(u, &SK_1_2, |i| H::MoeW4a16DownMbHcInject { sk2: i == 1 }, |sk| format!("launch_moe_w4a16_down_mb_hc_inject_orderedILi4ELi{sk}EE")),
 
-    // HcQsaPle (54)
+    // HcQsaPle (47)
     Dhc4FusedNormDownSilu { m_tier: usize, st10: bool } @ HcQsaPle [6] => m_tier * 2 + st10 as usize ;
         |t, u| t.for_vals_bool(u, &M_148, |m_tier, st10| H::Dhc4FusedNormDownSilu { m_tier, st10 }, |m, st10| format!("launch_dhc4_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
     Dhc4FusedUpGatedMix { m_tier: usize, sk3: bool } @ HcQsaPle [6] => m_tier * 2 + sk3 as usize ;
@@ -212,17 +212,11 @@ hot_kernels! {
     DhcGatedMix @ HcQsaPle ; sub1!(H::DhcGatedMix, "launch_dhc_gated_mixERN"),
     GdnAbProjF16 { m4: bool, k40: bool } @ HcQsaPle [4] => (m4 as usize) * 2 + k40 as usize ;
         |t, u| t.for_vals_bool(u, &M_14, |mi, k40| H::GdnAbProjF16 { m4: mi == 1, k40 }, |m, k40| format!("launch_gdn_ab_proj_f16_implILi{m}ELi{}EE", if k40 { 40 } else { 16 })),
-    MoeRouter512TopkStage1 { m_tier: usize } @ HcQsaPle [3] => m_tier ;
-        |t, u| t.for_vals(u, &M_148, |m_tier| H::MoeRouter512TopkStage1 { m_tier }, |m| format!("launch_moe_router_512_topk_stage1_implILi{m}EE")),
+    MoeRouter512TopkStage1 @ HcQsaPle ; sub1!(H::MoeRouter512TopkStage1, "launch_moe_router_512_topk_stage1ERN"),
     MoeRouter512TopkStage2 @ HcQsaPle ; sub1!(H::MoeRouter512TopkStage2, "launch_moe_router_512_topk_stage2ERN"),
     MoeRouter512TopkMbStage2Meta @ HcQsaPle ; sub1!(H::MoeRouter512TopkMbStage2Meta, "launch_moe_router_512_topk_mb_stage2_metaERN"),
-    MoeRouter512TopkPrefillStage1 @ HcQsaPle ; pred1!(H::MoeRouter512TopkPrefillStage1, "_ZTS_mock_launch_moe_router_512_topk_prefill_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_moe_router_512_topk_prefill") && k.name.contains("nd_itemILi2E")),
-    MoeRouter512TopkPrefillStage2 @ HcQsaPle ; pred1!(H::MoeRouter512TopkPrefillStage2, "_ZTS_mock_launch_moe_router_512_topk_prefill_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_moe_router_512_topk_prefill") && k.name.contains("nd_itemILi1E")),
-    MoeRouterStage1WithSharedGu { m4: bool } @ HcQsaPle [2] => m4 as usize ;
-        |t, u| t.for_vals(u, &M_14, |mi| H::MoeRouterStage1WithSharedGu { m4: mi == 1 }, |m| format!("launch_moe_router_stage1_with_shared_gu_implILi{m}EE")),
+    MoeRouterStage1WithSharedGuM4 @ HcQsaPle ; sub1!(H::MoeRouterStage1WithSharedGuM4, "launch_moe_router_stage1_with_shared_gu_implILi4EE"),
     MoeRouterStage1SharedGuGateM1 @ HcQsaPle ; sub1!(H::MoeRouterStage1SharedGuGateM1, "launch_moe_router_stage1_shared_gu_gate_m1ERN"),
-    MoeRouterStage2Fast256M1 @ HcQsaPle ; sub1!(H::MoeRouterStage2Fast256M1, "launch_moe_router_stage2_fast_256_m1ERN"),
-    MoeRouterStage2Fast512M1 @ HcQsaPle ; sub1!(H::MoeRouterStage2Fast512M1, "launch_moe_router_stage2_fast_512_m1ERN"),
     RealPleGateConvAdd @ HcQsaPle ; sub1!(H::RealPleGateConvAdd, "launch_real_ple_gate_conv_addERN"),
     QsaIndexerPrepQk @ HcQsaPle ; sub1!(H::QsaIndexerPrepQk, "launch_qsa_indexer_prep_qkERN"),
     QsaIndexerPrepQkBatched @ HcQsaPle ; sub1!(H::QsaIndexerPrepQkBatched, "launch_qsa_indexer_prep_qk_batchedERN"),
@@ -263,10 +257,14 @@ hot_kernels! {
     Gqa256Prefill { kv_idx: usize } @ GqaRope [3] => kv_idx ;
         |t, u| t.for_kv(u, |kv_idx| H::Gqa256Prefill { kv_idx }, |kv| format!("launch_qwen38_gqa_prefill_256_implILNS_11KvQuantModeE{kv}EE")),
 
-    // NormsRope (13)
+    // NormsRope (17)
     RmsnormFast { idx: usize } @ NormsRope [4] => idx ;
         |t, u| t.for_pairs(u, &RMS_FAST, |idx| H::RmsnormFast { idx }, |th, mc| format!("launch_rmsnorm_fastILi{th}ELi{mc}EE")),
     RmsnormGeneric @ NormsRope ; sub1!(H::RmsnormGeneric, "launch_rmsnormERN"),
+    LayerNormF16 @ NormsRope ; sub1!(H::LayerNormF16, "launch_layernorm_f16E"),
+    ClampedRelu2Inplace @ NormsRope ; sub1!(H::ClampedRelu2Inplace, "launch_clamped_relu2_inplaceE"),
+    ZeroPadRowsF16 @ NormsRope ; sub1!(H::ZeroPadRowsF16, "launch_zero_pad_rows_f16E"),
+    QkvBiasRopeKvwrite64 @ NormsRope ; sub1!(H::QkvBiasRopeKvwrite64, "launch_qkv_bias_rope_kvwrite_64E"),
     ResidualAddF16 @ NormsRope ; pred1!(H::ResidualAddF16, "_ZTS_mock_launch_residual_add_f16_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_residual_add_f16") && k.name.contains("nd_itemILi1EEEE_")),
     FusedQknormRopeKvwrite @ NormsRope ; sub1!(H::FusedQknormRopeKvwrite, "launch_fused_qknorm_rope_kvwrite_implERN"),
     CaptureAuxSlice @ NormsRope ; pred1!(H::CaptureAuxSlice, "_ZTS_mock_launch_capture_aux_slice_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_capture_aux_slice") && k.name.contains("nd_itemILi2EEEE_")),
@@ -385,13 +383,6 @@ hot_kernels! {
     MoeMxfp4UpRelu2GroupedVerify @ Mxfp4 ; sub1!(H::MoeMxfp4UpRelu2GroupedVerify, "launch_moe_mxfp4_up_relu2_grouped_verifyILi8EE"),
     GptOssRouterTopk @ Mxfp4 ; sub1!(H::GptOssRouterTopk, "launch_gpt_oss_router_topkE"),
 
-    // Gqa64Sink (5)
-    QkvBiasRopeKvwrite64 @ Gqa64Sink ; sub1!(H::QkvBiasRopeKvwrite64, "launch_qkv_bias_rope_kvwrite_64E"),
-    Gqa64SinkDecode { sk16: bool } @ Gqa64Sink [2] => sk16 as usize ;
-        |t, u| t.for_sk(u, &SK_1_16, |i| H::Gqa64SinkDecode { sk16: i == 1 }, |sk| format!("launch_gqa64_sink_decode_implILi{sk}EE")),
-    Gqa64SinkPrefill @ Gqa64Sink ; sub1!(H::Gqa64SinkPrefill, "launch_gqa64_sink_prefillE"),
-    ZeroPadRowsF16 @ Gqa64Sink ; sub1!(H::ZeroPadRowsF16, "launch_zero_pad_rows_f16E"),
-
     // Mla (15)
     MlaRopeKvWrite @ Mla ; sub1!(H::MlaRopeKvWrite, "launch_mla_rope_kv_writeE"),
     MlaAbsorbQ @ Mla ; sub1!(H::MlaAbsorbQ, "launch_mla_absorb_qE"),
@@ -411,14 +402,11 @@ hot_kernels! {
         t.sub(H::MlaUnabsorbedFlashPrefillSlab { is_d128: true }, u, "launch_mla_unabsorbed_flash_prefill_slab_implILi128ELi128EE");
     },
 
-    // NemoChonk (12)
-    NemoChonkClampedRelu2Inplace @ NemoChonk ; sub1!(H::NemoChonkClampedRelu2Inplace, "launch_clamped_relu2_inplaceE"),
+    // NemoChonk (9)
     NemoChonkWideResInit @ NemoChonk ; sub1!(H::NemoChonkWideResInit, "launch_wide_res_initE"),
     NemoChonkWideResReadRmsnorm @ NemoChonk ; sub1!(H::NemoChonkWideResReadRmsnorm, "launch_wide_res_read_rmsnormE"),
     NemoChonkWideResWrite @ NemoChonk ; sub1!(H::NemoChonkWideResWrite, "launch_wide_res_writeE"),
-    NemoChonkRouterTopk @ NemoChonk ; sub1!(H::NemoChonkRouterTopk, "launch_nemochonk_router_topkE"),
     NemoChonkGdpStep @ NemoChonk ; sub1!(H::NemoChonkGdpStep, "launch_gdp_stepE"),
-    NemoChonkLayerNormF16 @ NemoChonk ; sub1!(H::NemoChonkLayerNormF16, "launch_layernorm_f16E"),
     NemoChonkDsaKvScatter @ NemoChonk ; sub1!(H::NemoChonkDsaKvScatter, "launch_dsa_kv_scatterE"),
     NemoChonkDsaIndexerScores @ NemoChonk ; sub1!(H::NemoChonkDsaIndexerScores, "launch_dsa_indexer_scoresE"),
     NemoChonkDsaRadixTopk @ NemoChonk ; sub1!(H::NemoChonkDsaRadixTopk, "launch_dsa_radix_topkE"),
