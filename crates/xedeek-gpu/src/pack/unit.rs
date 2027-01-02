@@ -92,24 +92,22 @@ define_kernel_units! {
     Nvfp4 = 12 => "esimd_nvfp4.cpp.o",
     /// Native lossless MXFP4_G32 MoE expert and GptOss router kernels.
     Mxfp4 = 13 => "esimd_mxfp4.cpp.o",
-    /// Head-dim=64 GQA attention with SWA ring buffer, learned sinks, and FP16 bias/pad epilogues.
-    Gqa64Sink = 14 => "esimd_gqa64_sink.cpp.o",
     /// Multi-Head Latent Attention (MLA) compressed KV, absorbed decode, XMX prefill, and `noaux_tc` router.
-    Mla = 15 => "esimd_mla.cpp.o",
-    /// Mistral 5 (`NemoChonk`) Wide Residual, GDP Householder=3 recurrence, DSA indexer/MQA-1, and router.
-    NemoChonk = 16 => "esimd_nemochonk.cpp.o",
+    Mla = 14 => "esimd_mla.cpp.o",
+    /// Mistral 5 (`NemoChonk`) Wide Residual, GDP Householder=3 recurrence, and DSA indexer/MQA-1.
+    NemoChonk = 15 => "esimd_nemochonk.cpp.o",
     /// Native `W4A16_G32_ASYM` (`5.00 bpw`) dense linear and fused gate+up SwiGLU kernels.
-    W4a16G32Asym = 17 => "esimd_w4a16_g32_asym.cpp.o",
+    W4a16G32Asym = 16 => "esimd_w4a16_g32_asym.cpp.o",
     /// Native `W4A16_G32_ASYM` (`5.00 bpw`) MoE expert gate+up and down-projection kernels.
-    MoeW4a16G32Asym = 18 => "esimd_moe_w4a16_g32_asym.cpp.o",
+    MoeW4a16G32Asym = 17 => "esimd_moe_w4a16_g32_asym.cpp.o",
     /// Native lossless `MXFP8_G32`, `Q6_K`, and `Q5_K` dense linear, `lm_head`, and Gate+Up+SwiGLU kernels.
-    DenseQuant = 19 => "esimd_dense_quant.cpp.o",
+    DenseQuant = 18 => "esimd_dense_quant.cpp.o",
     /// Native zero-float low-bit (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`) dense linear & `lm_head` kernels.
-    LowBitDense = 20 => "esimd_lowbit_dense.cpp.o",
+    LowBitDense = 19 => "esimd_lowbit_dense.cpp.o",
     /// Native zero-float low-bit (`IQ4_XS`, `Q3_K`, `IQ3_XXS`, `IQ3_S`, `Q2_K`/`Q2_0`, `IQ2_XXS/XS/S`) MoE kernels.
-    MoeLowBit = 21 => "esimd_moe_lowbit.cpp.o",
+    MoeLowBit = 20 => "esimd_moe_lowbit.cpp.o",
     /// Mamba-2 selective state-space (SSD) strided conv1d+SiLU, recurrent/prefill scan, and gated group RMSNorm kernels.
-    Mamba2 = 22 => "esimd_mamba2.cpp.o",
+    Mamba2 = 21 => "esimd_mamba2.cpp.o",
 }
 
 impl KernelUnit {

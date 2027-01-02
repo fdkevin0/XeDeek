@@ -5,9 +5,9 @@ use half::f16;
 use xedeek_core::quant::mxfp4::{dequantize_unpack_mxfp4_g32, pack_mxfp4_from_hf_blocks};
 use xedeek_gpu::{
     ArgmaxTop1ProbResult, DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdParams,
-    GpuArgmaxTop1ProbParams, KernelUnit, LayerNormF16Args, MiscKernels, Mxfp4Kernels,
-    NemoChonkGdpStepParams, NemoChonkKernels, NemoChonkRouterParams, WideResReadRmsNormArgs,
-    WideResWriteArgs,
+    GpuArgmaxTop1ProbParams, KernelUnit, LayerNormF16Args, MiscKernels, MoeKernels,
+    MoeRouter512Stage2Params, Mxfp4Kernels, NemoChonkGdpStepParams, NemoChonkKernels,
+    WideResReadRmsNormArgs, WideResWriteArgs,
 };
 
 use crate::harness::{
@@ -120,11 +120,11 @@ fn ref_gdp_step(
     out
 }
 
-fn check_wide_res_and_relu2(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
+fn check_wide_res_and_relu2(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>, misc: MiscKernels<'_>) {
     // 1. Clamped squared-ReLU in-place
     let x_relu = f16_vec(256, 11, 20.0);
     let d_relu = g.upload(&x_relu);
-    nc.clamped_relu2_inplace(g.rt.compute().unwrap(), d_relu.addr, 256, 16.0, None, &[])
+    misc.clamped_relu2_inplace(g.rt.compute().unwrap(), d_relu.addr, 256, 16.0, None, &[])
         .unwrap();
     g.sync_assert_f16(
         "clamped_relu2_inplace",
@@ -189,7 +189,7 @@ fn check_wide_res_and_relu2(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
     g.sync_assert_f16("wide_res_pipeline", d_out, &ref_out, 5e-3, 0.99999);
 }
 
-fn check_layernorm_and_router(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
+fn check_layernorm_and_router(g: &mut GpuTestCtx, misc: MiscKernels<'_>, moe: MoeKernels<'_>) {
     // 3. LayerNorm FP16
     let (ln_x, ln_w, ln_b) = (
         f16_vec(2 * 128, 41, 2.0),
@@ -198,7 +198,7 @@ fn check_layernorm_and_router(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
     );
     let d_ln_out = g.alloc(2 * 128 * 2);
     let ln_args = pod!(exact LayerNormF16Args; x = g.up(&ln_x), w = g.up(&ln_w), b = g.up(&ln_b), out = d_ln_out.addr, m = 2, dim = 128, eps = 1e-6);
-    nc.layernorm_f16(g.rt.compute().unwrap(), &ln_args, None, &[])
+    misc.layernorm_f16(g.rt.compute().unwrap(), &ln_args, None, &[])
         .unwrap();
     let (lw, lb) = (ln_w.as_slice(), ln_b.as_slice());
     let ref_ln: Vec<f32> = (0..2)
@@ -229,10 +229,13 @@ fn check_layernorm_and_router(g: &mut GpuTestCtx, nc: NemoChonkKernels<'_>) {
         f32_vec(r_e, 61, 0.1, 0.0),
     );
     let (d_ids, d_wts) = g.alloc_pair(r_m * r_k * 4);
-    let rp = pod!(NemoChonkRouterParams;
-        x = g.up(&rx), router_w = g.up(&rw), router_bias = g.up(&rb), out_ids = d_ids.addr, out_wts = d_wts.addr,
-        num_experts = r_e as i32, hidden = r_h as i32, top_k = r_k as i32, routed_scale = 3.16, bias_in_score_space = 1, m = r_m as i32);
-    nc.router_topk(g.rt.compute().unwrap(), &rp, None, &[])
+    let (d_logits, d_rw) = (g.alloc(r_m * r_e * 4), g.up(&rw));
+    let rp = pod!(MoeRouter512Stage2Params;
+        x = g.up(&rx), logits_scratch = d_logits.addr, score_bias = g.up(&rb),
+        out_ids = d_ids.addr, out_wts = d_wts.addr, m = r_m as i32,
+        num_experts = r_e as i32, hidden = r_h as i32, top_k = r_k as i32, moe_min_k = r_k as i32,
+        use_sigmoid = 1, norm_topk_prob = 1, route_scale = 3.16, moe_top_p = 1.0);
+    moe.moe_router_512_topk_prefill(g.rt.compute().unwrap(), d_rw, None, &rp)
         .unwrap();
     g.sync();
     let (mut ref_ids, mut ref_wts) = (Vec::with_capacity(r_m * r_k), Vec::with_capacity(r_m * r_k));
@@ -274,9 +277,13 @@ fn nemochonk_wide_res_layernorm_relu2_router_live() {
     let mut g = GpuTestCtx::new();
     let cat = g.catalog.clone();
     assert!(cat.has_unit(KernelUnit::NemoChonk));
-    let nc = NemoChonkKernels::new(&cat);
-    check_wide_res_and_relu2(&mut g, nc);
-    check_layernorm_and_router(&mut g, nc);
+    let (nc, misc, moe) = (
+        NemoChonkKernels::new(&cat),
+        MiscKernels::new(&cat),
+        MoeKernels::new(&cat),
+    );
+    check_wide_res_and_relu2(&mut g, nc, misc);
+    check_layernorm_and_router(&mut g, misc, moe);
     g.finish();
 }
 

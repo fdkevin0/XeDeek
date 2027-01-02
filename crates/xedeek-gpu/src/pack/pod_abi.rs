@@ -282,8 +282,8 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`).
-    pub struct GqaUsmSparseDecode256Params (size = 152, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages_v", 16), ("k_scales_v", 24), ("v_pages_v", 32), ("v_scales_v", 40), ("page_table_v", 48), ("k_pages_h", 56), ("k_scales_h", 64), ("v_pages_h", 72), ("v_scales_h", 80), ("page_table_h", 88), ("row_slots", 96), ("row_counts", 104), ("out", 112)]) {
+    /// 160-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks.
+    pub struct GqaUsmSparseDecode256Params (size = 160, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages_v", 16), ("k_scales_v", 24), ("v_pages_v", 32), ("v_scales_v", 40), ("page_table_v", 48), ("k_pages_h", 56), ("k_scales_h", 64), ("v_pages_h", 72), ("v_scales_h", 80), ("page_table_h", 88), ("row_slots", 96), ("row_counts", 104), ("sinks", 112), ("out", 120)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (unused in split-S1)."] attn_gate: u64,
         16..24 => #[doc = "VRAM tier INT8 K pages."] k_pages_v: u64,
@@ -298,45 +298,47 @@ pod_abi_struct! {
         88..96 => #[doc = "Host USM tier logical-to-physical page table."] page_table_h: u64,
         96..104 => #[doc = "Selected sparse token slots per row."] row_slots: u64,
         104..112 => #[doc = "Active sparse slot counts per row."] row_counts: u64,
-        112..120 => #[doc = "Output buffer (`attn_out` FP16 for 1-stage, `split_scratch` FP32 for split-S1)."] out: u64,
-        120..124 => #[doc = "Batch token count."] m: i32,
-        124..128 => #[doc = "Number of query heads."] n_heads: i32,
-        128..132 => #[doc = "Number of KV heads."] n_kv_heads: i32,
-        132..136 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
-        136..140 => #[doc = "`n_heads * 256`."] q_dim: i32,
-        140..144 => #[doc = "Row stride in `row_slots`."] row_slot_stride: i32,
-        144..148 => #[doc = "Token capacity of the VRAM KV tier."] vram_cap_tokens: i32,
-        148..152 => #[doc = "Runtime flags: bits `[1:0]` = `AttnGateType`."] flags: u32,
+        112..120 => #[doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`."] sinks: u64,
+        120..128 => #[doc = "Output buffer (`attn_out` FP16 for 1-stage, `split_scratch` FP32 for split-S1)."] out: u64,
+        128..132 => #[doc = "Batch token count."] m: i32,
+        132..136 => #[doc = "Number of query heads."] n_heads: i32,
+        136..140 => #[doc = "Number of KV heads."] n_kv_heads: i32,
+        140..144 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
+        144..148 => #[doc = "`n_heads * 256`."] q_dim: i32,
+        148..152 => #[doc = "Row stride in `row_slots`."] row_slot_stride: i32,
+        152..156 => #[doc = "Token capacity of the VRAM KV tier."] vram_cap_tokens: i32,
+        156..160 => #[doc = "Runtime flags: bits `[1:0]` = `AttnGateType`."] flags: u32,
     }
 }
 
 pod_abi_struct! {
-    /// 144-byte by-value parameter block shared by MoE router Stage-2 Top-K (`M=1` fast, batched, `DeviceHotBatchMeta`, & prefill).
-    pub struct MoeRouter512Stage2Params (size = 144, align = 8, ptrs = [("x", 0), ("logits_scratch", 8), ("out_ids", 16), ("out_wts", 24), ("out_k_eff", 32), ("shared_gate_w", 40), ("mlp_hc_post", 48), ("out_shared_hc_post", 56), ("slot_table_layer", 64), ("out_hot_slots", 72), ("out_hot_wts", 80), ("out_batch_meta", 88)]) {
+    /// 152-byte by-value parameter block shared by unified MoE router Stage-2 Top-K (Softmax, Sigmoid, SigmoidBias, TopPMinK, hot-pack, & `DeviceHotBatchMeta`).
+    pub struct MoeRouter512Stage2Params (size = 152, align = 8, ptrs = [("x", 0), ("logits_scratch", 8), ("score_bias", 16), ("out_ids", 24), ("out_wts", 32), ("out_k_eff", 40), ("shared_gate_w", 48), ("mlp_hc_post", 56), ("out_shared_hc_post", 64), ("slot_table_layer", 72), ("out_hot_slots", 80), ("out_hot_wts", 88), ("out_batch_meta", 96)]) {
         0..8 => #[doc = "Input FP16 activations `[m, hidden]`."] x: u64,
         8..16 => #[doc = "Stage-1 router FP32 logits `[m, num_experts]`."] logits_scratch: u64,
-        16..24 => #[doc = "Output selected expert IDs `[m, top_k]`."] out_ids: u64,
-        24..32 => #[doc = "Output routing weights `[m, top_k]`."] out_wts: u64,
-        32..40 => #[doc = "Optional output effective-K buffer `[m]`."] out_k_eff: u64,
-        40..48 => #[doc = "Optional FP16 shared-expert gate weight `[hidden]`."] shared_gate_w: u64,
-        48..56 => #[doc = "Optional FP32 MLP HC post weights."] mlp_hc_post: u64,
-        56..64 => #[doc = "Optional FP32 scaled shared-expert HC post output."] out_shared_hc_post: u64,
-        64..72 => #[doc = "Optional per-layer hot expert slot table `[num_experts]`."] slot_table_layer: u64,
-        72..80 => #[doc = "Optional packed hot VRAM slot IDs `[m, top_k]`."] out_hot_slots: u64,
-        80..88 => #[doc = "Optional packed hot VRAM routing weights `[m, top_k]`."] out_hot_wts: u64,
-        88..96 => #[doc = "Optional output `DeviceHotBatchMeta` buffer."] out_batch_meta: u64,
-        96..100 => #[doc = "Batch/prefill token count (`>= 1`)."] m: i32,
-        100..104 => #[doc = "Total routed expert count."] num_experts: i32,
-        104..108 => #[doc = "Hidden dimension."] hidden: i32,
-        108..112 => #[doc = "`hidden / 32`."] num_c32: i32,
-        112..116 => #[doc = "Top-K experts selected per token."] top_k: i32,
-        116..120 => #[doc = "Minimum experts kept under top-p truncation."] moe_min_k: i32,
-        120..124 => #[doc = "Non-zero for sigmoid routing instead of softmax."] use_sigmoid: u32,
-        124..128 => #[doc = "Non-zero to renormalize selected top-K probabilities."] norm_topk_prob: u32,
-        128..132 => #[doc = "Non-zero to broadcast row-0 `mlp_hc_post` across batch rows."] broadcast_mlp_post: u32,
-        132..136 => #[doc = "Post-normalization routing weight scale."] route_scale: f32,
-        136..140 => #[doc = "Optional cumulative probability cutoff (`<= 0` disabled)."] moe_top_p: f32,
-        140..144 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+        16..24 => #[doc = "Optional FP32 score-space bias `[num_experts]` (`key = sigmoid(logit) + score_bias`, weights from unbiased `sigmoid(logit)`)."] score_bias: u64,
+        24..32 => #[doc = "Output selected expert IDs `[m, top_k]`."] out_ids: u64,
+        32..40 => #[doc = "Output routing weights `[m, top_k]`."] out_wts: u64,
+        40..48 => #[doc = "Optional output effective-K buffer (`[m]` or scalar accumulator when `accum_k_eff != 0`)."] out_k_eff: u64,
+        48..56 => #[doc = "Optional FP16 shared-expert gate weight `[hidden]`."] shared_gate_w: u64,
+        56..64 => #[doc = "Optional FP32 MLP HC post weights."] mlp_hc_post: u64,
+        64..72 => #[doc = "Optional FP32 scaled shared-expert HC post output."] out_shared_hc_post: u64,
+        72..80 => #[doc = "Optional per-layer hot expert slot table `[num_experts]`."] slot_table_layer: u64,
+        80..88 => #[doc = "Optional packed hot VRAM slot IDs `[m, top_k]`."] out_hot_slots: u64,
+        88..96 => #[doc = "Optional packed hot VRAM routing weights `[m, top_k]`."] out_hot_wts: u64,
+        96..104 => #[doc = "Optional output `DeviceHotBatchMeta` buffer."] out_batch_meta: u64,
+        104..108 => #[doc = "Batch/prefill token count (`>= 1`)."] m: i32,
+        108..112 => #[doc = "Total routed expert count."] num_experts: i32,
+        112..116 => #[doc = "Hidden dimension."] hidden: i32,
+        116..120 => #[doc = "`hidden / 32`."] num_c32: i32,
+        120..124 => #[doc = "Top-K experts selected per token."] top_k: i32,
+        124..128 => #[doc = "Minimum experts kept under top-p truncation."] moe_min_k: i32,
+        128..132 => #[doc = "Non-zero for sigmoid routing instead of softmax."] use_sigmoid: u32,
+        132..136 => #[doc = "Non-zero to renormalize selected top-K probabilities."] norm_topk_prob: u32,
+        136..140 => #[doc = "Non-zero to broadcast row-0 `mlp_hc_post` across batch rows."] broadcast_mlp_post: u32,
+        140..144 => #[doc = "Post-normalization routing weight scale."] route_scale: f32,
+        144..148 => #[doc = "Optional cumulative probability cutoff (`>= 1.0` disabled)."] moe_top_p: f32,
+        148..152 => #[doc = "Non-zero to atomically accumulate `k_eff` into `out_k_eff[0]` instead of writing `out_k_eff[tok]`."] accum_k_eff: u32,
     }
 }
 
@@ -845,27 +847,6 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 88-byte by-value parameter block shared by both stages of `launch_inkling_moe_router_topk`.
-    pub struct InklingMoeRouterTopkParams (size = 88, align = 8, ptrs = [("x", 0), ("router_weight", 8), ("router_bias", 16), ("logits_scratch", 24), ("out_expert_ids", 32), ("out_expert_weights", 40), ("k_eff_accum", 48)]) {
-        0..8 => #[doc = "Input FP16 activations `[batch_m, hidden]`."] x: u64,
-        8..16 => #[doc = "FP16 router weights `[num_experts, hidden]`."] router_weight: u64,
-        16..24 => #[doc = "Optional FP32 router bias `[num_experts]`."] router_bias: u64,
-        24..32 => #[doc = "Intermediate FP32 logits `[batch_m, num_experts]`."] logits_scratch: u64,
-        32..40 => #[doc = "Output selected expert IDs `[batch_m, top_k]`."] out_expert_ids: u64,
-        40..48 => #[doc = "Output FP32 routing weights `[batch_m, top_k]`."] out_expert_weights: u64,
-        48..56 => #[doc = "Optional FP32/INT32 effective-K accumulator."] k_eff_accum: u64,
-        56..60 => #[doc = "Stage-1 expert workgroups (`ceil(num_experts / 4)`)."] num_wgs: i32,
-        60..64 => #[doc = "Total routed expert count."] num_experts: i32,
-        64..68 => #[doc = "Hidden dimension."] hidden: i32,
-        68..72 => #[doc = "Split-K slice (`hidden / 4`)."] k_slice: i32,
-        72..76 => #[doc = "Top-K experts per token."] top_k: i32,
-        76..80 => #[doc = "Minimum experts kept under top-p truncation."] min_k: i32,
-        80..84 => #[doc = "Dynamic top-p probability threshold."] top_p: f32,
-        84..88 => #[doc = "Post-normalization routing weight scale."] route_scale: f32,
-    }
-}
-
-pod_abi_struct! {
     /// 128-byte by-value parameter block for `launch_gdn_restore_and_replay_36l_impl`.
     pub struct GdnRestoreReplay36lParams (size = 128, align = 8, ptrs = [("d_layer_weights", 0), ("conv_snap", 8), ("conv_base", 16), ("rec_snap", 24), ("rec_base", 32), ("replay_qkv", 40), ("replay_a", 48), ("replay_b", 56)]) {
         0..8 => #[doc = "Device pointer table of `GdnReplayLayerPtrs[num_layers]`."] d_layer_weights: u64,
@@ -917,31 +898,33 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0`, `Q4_0`, & `K8V4`).
-    pub struct GqaFlashDecodeParams (size = 104, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("attn_out", 48), ("pos_start_dev", 56)]) {
+    /// 112-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm`, `launch_gqa_group_flash_decoding`, and `launch_gqa_decode_128_split_s1` (head_dim 64 & 128, `Q8_0`/`Q4_0`/`K8V4`, optional SWA window/ring, and optional learned softmax sinks).
+    pub struct GqaFlashDecodeParams (size = 112, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("attn_out", 48), ("pos_start_dev", 56), ("sinks", 64)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
-        8..16 => #[doc = "Quantized paged K cache storage."] k_pages: u64,
-        16..24 => #[doc = "FP16 paged K per-head scales."] k_scales: u64,
-        24..32 => #[doc = "Quantized paged V cache storage."] v_pages: u64,
-        32..40 => #[doc = "FP16 paged V per-head scales."] v_scales: u64,
-        40..48 => #[doc = "Logical-to-physical KV page table."] page_table: u64,
-        48..56 => #[doc = "Output FP16 attention tensor `[m, q_dim]`."] attn_out: u64,
+        8..16 => #[doc = "Quantized paged/ring K cache storage."] k_pages: u64,
+        16..24 => #[doc = "FP16 paged/ring K per-head scales."] k_scales: u64,
+        24..32 => #[doc = "Quantized paged/ring V cache storage."] v_pages: u64,
+        32..40 => #[doc = "FP16 paged/ring V per-head scales."] v_scales: u64,
+        40..48 => #[doc = "Logical-to-physical KV page table (unused when `swa_ring_cap > 0`)."] page_table: u64,
+        48..56 => #[doc = "Output FP16 attention tensor `[m, q_dim]` or FP32 split scratch."] attn_out: u64,
         56..64 => #[doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)."] pos_start_dev: u64,
-        64..72 => #[doc = "`m * n_heads` (used by `SPLIT_KV == 1`)."] total_items: u64,
+        64..72 => #[doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`."] sinks: u64,
         72..76 => #[doc = "Batch token count."] m: i32,
         76..80 => #[doc = "Immediate starting token position."] pos_start_imm: i32,
         80..84 => #[doc = "Number of query heads."] n_heads: i32,
         84..88 => #[doc = "Number of KV heads."] n_kv_heads: i32,
         88..92 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
-        92..96 => #[doc = "`n_heads * 128`."] q_dim: i32,
-        96..100 => #[doc = "Optional ring KV capacity (`0` = unbounded)."] kv_cap: i32,
-        100..104 => #[doc = "`1.0f / sqrt(128.0f)`."] inv_sqrt_d: f32,
+        92..96 => #[doc = "`n_heads * head_dim` (`head_dim == 64` when `q_dim == n_heads * 64`, else 128)."] q_dim: i32,
+        96..100 => #[doc = "Optional KV length cap (`0` = unbounded)."] kv_cap: i32,
+        100..104 => #[doc = "Sliding window span (`0` = full causal)."] swa_window: i32,
+        104..108 => #[doc = "SWA ring capacity in tokens (`0` = linear paged)."] swa_ring_cap: i32,
+        108..112 => #[doc = "`1.0f / sqrt(head_dim)`."] inv_sqrt_d: f32,
     }
 }
 
 pod_abi_struct! {
-    /// 104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`).
-    pub struct GqaSparseDecode256Params (size = 112, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages", 16), ("k_scales", 24), ("v_pages", 32), ("v_scales", 40), ("page_table", 48), ("row_slots", 56), ("row_counts", 64), ("out", 72)]) {
+    /// 120-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks.
+    pub struct GqaSparseDecode256Params (size = 120, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages", 16), ("k_scales", 24), ("v_pages", 32), ("v_scales", 40), ("page_table", 48), ("row_slots", 56), ("row_counts", 64), ("sinks", 72), ("out", 80)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (`0` if unused or split-S1)."] attn_gate: u64,
         16..24 => #[doc = "INT8 paged K cache storage."] k_pages: u64,
@@ -951,15 +934,16 @@ pod_abi_struct! {
         48..56 => #[doc = "Logical-to-physical KV page table."] page_table: u64,
         56..64 => #[doc = "Selected sparse token slots per row."] row_slots: u64,
         64..72 => #[doc = "Active sparse slot counts per row."] row_counts: u64,
-        72..80 => #[doc = "Output buffer (`attn_out` FP16 for 1-stage, `split_scratch` FP32 for split-S1)."] out: u64,
-        80..84 => #[doc = "Batch token count."] m: i32,
-        84..88 => #[doc = "Number of query heads."] n_heads: i32,
-        88..92 => #[doc = "Number of KV heads."] n_kv_heads: i32,
-        92..96 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
-        96..100 => #[doc = "`n_heads * 256`."] q_dim: i32,
-        100..104 => #[doc = "Row stride in `row_slots`."] row_slot_stride: i32,
-        104..108 => #[doc = "Runtime flags: bits `[1:0]` = `AttnGateType`."] flags: u32,
-        108..112 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
+        72..80 => #[doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`."] sinks: u64,
+        80..88 => #[doc = "Output buffer (`attn_out` FP16 for 1-stage, `split_scratch` FP32 for split-S1)."] out: u64,
+        88..92 => #[doc = "Batch token count."] m: i32,
+        92..96 => #[doc = "Number of query heads."] n_heads: i32,
+        96..100 => #[doc = "Number of KV heads."] n_kv_heads: i32,
+        100..104 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
+        104..108 => #[doc = "`n_heads * 256`."] q_dim: i32,
+        108..112 => #[doc = "Row stride in `row_slots`."] row_slot_stride: i32,
+        112..116 => #[doc = "Runtime flags: bits `[1:0]` = `AttnGateType`."] flags: u32,
+        116..120 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
     }
 }
 
@@ -1013,32 +997,6 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 112-byte by-value parameter block shared by `launch_gqa64_sink_decode_impl` and `launch_gqa64_sink_prefill`.
-    pub struct Gqa64SinkParams (size = 112, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("sinks", 48), ("out", 56)]) {
-        0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
-        8..16 => #[doc = "INT8 paged/ring K cache storage."] k_pages: u64,
-        16..24 => #[doc = "FP16 paged/ring K scales."] k_scales: u64,
-        24..32 => #[doc = "INT8 paged/ring V cache storage."] v_pages: u64,
-        32..40 => #[doc = "FP16 paged/ring V scales."] v_scales: u64,
-        40..48 => #[doc = "Logical-to-physical KV page table."] page_table: u64,
-        48..56 => #[doc = "Optional FP32 learned softmax sink logits `[n_heads]`."] sinks: u64,
-        56..64 => #[doc = "Output FP16 attention tensor `[m, q_dim]`."] out: u64,
-        64..68 => #[doc = "Query token count (`1` for decode)."] m: i32,
-        68..72 => #[doc = "Starting token position (`pos` for decode)."] pos_start: i32,
-        72..76 => #[doc = "Number of query heads."] n_heads: i32,
-        76..80 => #[doc = "Number of KV heads."] n_kv: i32,
-        80..84 => #[doc = "`n_heads / n_kv`."] gqa_ratio: i32,
-        84..88 => #[doc = "`n_heads * 64`."] q_dim: i32,
-        88..92 => #[doc = "Prefill query WG tiles `ceil(m / 64)` (`0` for decode)."] q_wg_tiles: i32,
-        92..96 => #[doc = "Decode window start token index (`0` for prefill)."] kv_start: i32,
-        96..100 => #[doc = "Decode active KV length `pos + 1` (`0` for prefill)."] kv_len: i32,
-        100..104 => #[doc = "Decode active window length `kv_len - kv_start` (`0` for prefill)."] win_len: i32,
-        104..108 => #[doc = "Sliding window span (`0` = full causal)."] swa_window: i32,
-        108..112 => #[doc = "SWA ring capacity (`0` = linear paged)."] swa_ring_cap: i32,
-    }
-}
-
-pod_abi_struct! {
     /// 40-byte by-value parameter block for `launch_dflash2_rmsnorm_f32_to_f16_fast`.
     pub struct Dflash2RmsnormF32ToF16Params (size = 40, align = 8, ptrs = [("x_f32", 0), ("weight", 8), ("out_f16", 16)]) {
         0..8 => #[doc = "Input FP32 residual tensor `[m, hidden]`."] x_f32: u64,
@@ -1076,8 +1034,8 @@ pod_abi_struct! {
 }
 
 pod_abi_struct! {
-    /// 104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`).
-    pub struct Gqa256Params (size = 104, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages", 16), ("k_scales", 24), ("v_pages", 32), ("v_scales", 40), ("page_table", 48), ("pos_start_dev", 56), ("out", 64)]) {
+    /// 112-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks.
+    pub struct Gqa256Params (size = 112, align = 8, ptrs = [("q_rot", 0), ("attn_gate", 8), ("k_pages", 16), ("k_scales", 24), ("v_pages", 32), ("v_scales", 40), ("page_table", 48), ("pos_start_dev", 56), ("sinks", 64), ("out", 72)]) {
         0..8 => #[doc = "Rotated FP16 queries `[m, n_heads * 256]`."] q_rot: u64,
         8..16 => #[doc = "Optional FP16 attention output gate (`0` if unused or split-S1)."] attn_gate: u64,
         16..24 => #[doc = "INT8 paged K cache storage."] k_pages: u64,
@@ -1086,36 +1044,40 @@ pod_abi_struct! {
         40..48 => #[doc = "FP16 paged V per-head scales."] v_scales: u64,
         48..56 => #[doc = "Logical-to-physical KV page table."] page_table: u64,
         56..64 => #[doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)."] pos_start_dev: u64,
-        64..72 => #[doc = "Output buffer (`attn_out` FP16 for decode/prefill, `split_scratch` FP32 for split-S1)."] out: u64,
-        72..76 => #[doc = "Batch token count."] m: i32,
-        76..80 => #[doc = "Immediate starting token position (`pos_start` for prefill)."] pos_start_imm: i32,
-        80..84 => #[doc = "Number of query attention heads."] n_heads: i32,
-        84..88 => #[doc = "Number of KV attention heads."] n_kv_heads: i32,
-        88..92 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
-        92..96 => #[doc = "`n_heads * 256`."] q_dim: i32,
-        96..100 => #[doc = "Prefill query WG tiles `ceil(m / 32)` (`0` for decode)."] q_wg_tiles: i32,
-        100..104 => #[doc = "Runtime flags: bits `[1:0]` = `AttnGateType`."] flags: u32,
+        64..72 => #[doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`."] sinks: u64,
+        72..80 => #[doc = "Output buffer (`attn_out` FP16 for decode/prefill, `split_scratch` FP32 for split-S1)."] out: u64,
+        80..84 => #[doc = "Batch token count."] m: i32,
+        84..88 => #[doc = "Immediate starting token position (`pos_start` for prefill)."] pos_start_imm: i32,
+        88..92 => #[doc = "Number of query attention heads."] n_heads: i32,
+        92..96 => #[doc = "Number of KV attention heads."] n_kv_heads: i32,
+        96..100 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
+        100..104 => #[doc = "`n_heads * 256`."] q_dim: i32,
+        104..108 => #[doc = "Prefill query WG tiles `ceil(m / 32)` (`0` for decode)."] q_wg_tiles: i32,
+        108..112 => #[doc = "Runtime flags: bits `[1:0]` = `AttnGateType`."] flags: u32,
     }
 }
 
 pod_abi_struct! {
-    /// 88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`).
-    pub struct GqaXmxPrefill128Params (size = 88, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("attn_out", 48)]) {
-        0..8 => #[doc = "Rotated FP16 queries `[m, n_heads * 128]`."] q_rot: u64,
-        8..16 => #[doc = "Quantized paged K cache storage."] k_pages: u64,
-        16..24 => #[doc = "FP16 paged K quantization scales."] k_scales: u64,
-        24..32 => #[doc = "Quantized paged V cache storage."] v_pages: u64,
-        32..40 => #[doc = "FP16 paged V quantization scales."] v_scales: u64,
-        40..48 => #[doc = "Logical-to-physical KV page table."] page_table: u64,
-        48..56 => #[doc = "Output FP16 attention tensor `[m, n_heads * 128]`."] attn_out: u64,
-        56..60 => #[doc = "Query token count."] m: i32,
-        60..64 => #[doc = "Starting token position."] pos_start: i32,
-        64..68 => #[doc = "Number of query attention heads."] n_heads: i32,
-        68..72 => #[doc = "Number of KV attention heads."] n_kv_heads: i32,
-        72..76 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
-        76..80 => #[doc = "`n_heads * 128`."] q_dim: i32,
-        80..84 => #[doc = "`ceil(m / 64)`."] q_wg_tiles: i32,
-        84..88 => #[doc = "`1.0f / sqrt(128.0f)`."] inv_sqrt_d: f32,
+    /// 104-byte by-value parameter block for head_dim 64 & 128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`) with optional SWA window/ring and learned softmax sinks.
+    pub struct GqaXmxPrefill128Params (size = 104, align = 8, ptrs = [("q_rot", 0), ("k_pages", 8), ("k_scales", 16), ("v_pages", 24), ("v_scales", 32), ("page_table", 40), ("sinks", 48), ("attn_out", 56)]) {
+        0..8 => #[doc = "Rotated FP16 queries `[m, q_dim]`."] q_rot: u64,
+        8..16 => #[doc = "Quantized paged/ring K cache storage."] k_pages: u64,
+        16..24 => #[doc = "FP16 paged/ring K quantization scales."] k_scales: u64,
+        24..32 => #[doc = "Quantized paged/ring V cache storage."] v_pages: u64,
+        32..40 => #[doc = "FP16 paged/ring V quantization scales."] v_scales: u64,
+        40..48 => #[doc = "Logical-to-physical KV page table (unused when `swa_ring_cap > 0`)."] page_table: u64,
+        48..56 => #[doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`."] sinks: u64,
+        56..64 => #[doc = "Output FP16 attention tensor `[m, q_dim]`."] attn_out: u64,
+        64..68 => #[doc = "Query token count."] m: i32,
+        68..72 => #[doc = "Starting token position."] pos_start: i32,
+        72..76 => #[doc = "Number of query attention heads."] n_heads: i32,
+        76..80 => #[doc = "Number of KV attention heads."] n_kv_heads: i32,
+        80..84 => #[doc = "`n_heads / n_kv_heads`."] gqa_ratio: i32,
+        84..88 => #[doc = "`n_heads * head_dim` (`head_dim == 64` when `q_dim == n_heads * 64`, else 128)."] q_dim: i32,
+        88..92 => #[doc = "`ceil(m / 64)`."] q_wg_tiles: i32,
+        92..96 => #[doc = "Sliding window span (`0` = full causal)."] swa_window: i32,
+        96..100 => #[doc = "SWA ring capacity in tokens (`0` = linear paged)."] swa_ring_cap: i32,
+        100..104 => #[doc = "`1.0f / sqrt(head_dim)`."] inv_sqrt_d: f32,
     }
 }
 
@@ -1219,25 +1181,6 @@ pod_abi_struct! {
         76..80 => #[doc = "`sh_inter / 16`."] num_sh_tiles: i32,
         80..84 => #[doc = "Shared-expert intermediate width (`% 16 == 0`)."] sh_inter: i32,
         84..88 => #[doc = "Actual batch token count (`1..=4`)."] m: i32,
-    }
-}
-
-pod_abi_struct! {
-    /// 72-byte by-value parameter block for `launch_nemochonk_router_topk`.
-    pub struct NemoChonkRouterParams (size = 72, align = 8, ptrs = [("x", 0), ("router_w", 8), ("router_bias", 16), ("out_ids", 24), ("out_wts", 32)]) {
-        0..8 => #[doc = "Normalized shortcut FP16 hidden states `[m, hidden]`."] x: u64,
-        8..16 => #[doc = "FP16 router weights `[num_experts, hidden]`."] router_w: u64,
-        16..24 => #[doc = "Optional FP32 load-balancing router biases `[num_experts]`."] router_bias: u64,
-        24..32 => #[doc = "Output INT32 selected expert IDs `[m, top_k]`."] out_ids: u64,
-        32..40 => #[doc = "Output FP32 renormalized routing weights `[m, top_k]`."] out_wts: u64,
-        40..44 => #[doc = "Total routed experts (`1..=512`)."] num_experts: i32,
-        44..48 => #[doc = "Hidden width (`% 32 == 0`)."] hidden: i32,
-        48..52 => #[doc = "`hidden / 32`."] num_c32: i32,
-        52..56 => #[doc = "Active experts per token (`1..=16`)."] top_k: i32,
-        56..60 => #[doc = "Routing weight multiplier."] routed_scale: f32,
-        60..64 => #[doc = "Non-zero for score-space bias (`sigmoid(z) + b`)."] bias_in_score_space: u32,
-        64..68 => #[doc = "Batch token count."] m: i32,
-        68..72 => #[doc = "Explicit trailing alignment padding (must be 0)."] pad: u32,
     }
 }
 

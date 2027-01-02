@@ -540,26 +540,24 @@ fn live_a770_moe_router_stage1_with_shared_gu_parity() {
     for m in [1usize, 2] {
         let k_fused = find_esimd(
             &cat,
-            Some(HotKernel::MoeRouterStage1WithSharedGu { m4: m > 1 }),
+            Some(if m > 1 {
+                HotKernel::MoeRouterStage1WithSharedGuM4
+            } else {
+                HotKernel::MoeRouterStage1SharedGuGateM1
+            }),
             KernelUnit::HcQsaPle,
             if m > 1 {
                 "launch_moe_router_stage1_with_shared_gu_implILi4EE"
             } else {
-                "launch_moe_router_stage1_with_shared_gu_implILi1EE"
+                "launch_moe_router_stage1_shared_gu_gate_m1ERN"
             },
         );
         let k_router_u = cat
-            .hot_kernel(HotKernel::MoeRouter512TopkStage1 {
-                m_tier: usize::from(m > 1),
-            })
+            .hot_kernel(HotKernel::MoeRouter512TopkStage1)
             .expect("unfused router stage1");
-        let rwgs = fx.e.div_ceil(4);
+        let rwgs = fx.e.div_ceil(if m > 1 { 4 } else { 8 });
         let fused_args = fx.s1_args_m(fx.d_logits.0, fx.d_mid.0, rwgs, m);
-        let router_u_args = if m > 1 {
-            largs![i32: m as i32, i32: (fx.hidden / 32) as i32, i32: fx.e as i32, i32: fx.hidden as i32, buf: g.buf(fx.d_rw), buf: g.buf(fx.d_x), buf: g.buf(fx.d_logits.1), buf: g.buf(fx.d_rb)]
-        } else {
-            largs![i32: (fx.hidden / 32) as i32, i32: fx.e as i32, i32: fx.hidden as i32, buf: g.buf(fx.d_rw), buf: g.buf(fx.d_x), buf: g.buf(fx.d_logits.1), buf: g.buf(fx.d_rb)]
-        };
+        let router_u_args = largs![i32: m as i32, i32: (fx.hidden / 32) as i32, i32: fx.e as i32, i32: fx.hidden as i32, buf: g.buf(fx.d_rw), buf: g.buf(fx.d_x), buf: g.buf(fx.d_logits.1), buf: g.buf(fx.d_rb)];
         g.launch(
             k_fused,
             (16, 1),
@@ -568,8 +566,8 @@ fn live_a770_moe_router_stage1_with_shared_gu_parity() {
         );
         g.launch(
             k_router_u,
-            (32, 1),
-            (fx.e.div_ceil(8) as u32, 1),
+            (16, 1),
+            (fx.e.div_ceil(4) as u32, 1),
             &router_u_args,
         );
         W4a16Kernels::new(&cat)
@@ -621,24 +619,16 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
     let [ids_b, ids_n, wts_b, wts_n, hs_b, hs_n, hw_b, hw_n] = [TOP_K * 4; 8].map(|b| g.alloc(b));
     let (sp_b, sp_n) = g.alloc_pair(16);
     let cat = Rc::clone(&g.catalog);
-    let k_s1_b = find_esimd(
-        &cat,
-        Some(HotKernel::MoeRouterStage1WithSharedGu { m4: false }),
-        KernelUnit::HcQsaPle,
-        "launch_moe_router_stage1_with_shared_gu_implILi1EE",
-    );
+    let k_s1_u = cat
+        .hot_kernel(HotKernel::MoeRouter512TopkStage1)
+        .expect("unfused router stage1");
     let k_s1_n = find_esimd(
         &cat,
         Some(HotKernel::MoeRouterStage1SharedGuGateM1),
         KernelUnit::HcQsaPle,
         "launch_moe_router_stage1_shared_gu_gate_m1ERN",
     );
-    let k_s2_n = find_esimd(
-        &cat,
-        Some(HotKernel::MoeRouterStage2Fast256M1),
-        KernelUnit::HcQsaPle,
-        "launch_moe_router_stage2_fast_256_m1ERN",
-    );
+    let k_s2 = find_router_s2_base(&cat);
     let s2 =
         |l: DevHandle, id: DevHandle, w: DevHandle, sp: DevHandle, hs: DevHandle, hw: DevHandle| {
             LaunchArgs::new().pod_bytes(
@@ -653,14 +643,10 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
                 .to_le_bytes(),
             )
         };
+    let router_u_args = largs![i32: 1, i32: (fx.hidden / 32) as i32, i32: E as i32, i32: fx.hidden as i32, buf: g.buf(fx.d_rw), buf: g.buf(fx.d_x), buf: g.buf(fx.d_logits.0), buf: g.buf(fx.d_rb)];
+    g.launch(k_s1_u, (16, 1), ((E / 4) as u32, 1), &router_u_args);
     g.launch(
-        k_s1_b,
-        (16, 1),
-        (96, 1),
-        &fx.s1_args(fx.d_logits.0, fx.d_mid.0, E / 4),
-    );
-    g.launch(
-        find_router_s2_base(&cat),
+        k_s2,
         (16, 1),
         (2, 1),
         &s2(fx.d_logits.0, ids_b, wts_b, sp_b, hs_b, hw_b),
@@ -672,7 +658,7 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
         &fx.s1_args(fx.d_logits.1, fx.d_mid.1, E / 8),
     );
     g.launch(
-        k_s2_n,
+        k_s2,
         (16, 1),
         (2, 1),
         &s2(fx.d_logits.1, ids_n, wts_n, sp_n, hs_n, hw_n),
@@ -698,31 +684,15 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
 
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "existing long integration test function"
-)]
 fn live_a770_router_m1_512_and_m2_meta_parity() {
     let mut g = GpuTestCtx::new();
     let cat = Rc::clone(&g.catalog);
     let k_s2_base = find_router_s2_base(&cat);
-    let k_s2_512 = find_esimd(
-        &cat,
-        Some(HotKernel::MoeRouterStage2Fast512M1),
-        KernelUnit::HcQsaPle,
-        "launch_moe_router_stage2_fast_512_m1ERN",
-    );
     let k_s2_m2 = find_esimd(
         &cat,
         Some(HotKernel::MoeRouter512TopkMbStage2Meta),
         KernelUnit::HcQsaPle,
         "launch_moe_router_512_topk_mb_stage2_metaERN",
-    );
-    let k_s2_pf = find_esimd(
-        &cat,
-        Some(HotKernel::MoeRouter512TopkPrefillStage2),
-        KernelUnit::HcQsaPle,
-        "launch_moe_router_512_topk_prefill",
     );
 
     let (e, h, k) = (512usize, 2560usize, 10usize);
@@ -740,7 +710,7 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
         .collect::<Vec<_>>());
     let [d_ids_r, d_ids_n, d_wts_r, d_wts_n] = [2 * k * 4; 4].map(|b| g.alloc(b));
     let [d_keff_r, d_keff_n, d_sh_r, d_sh_n] = [8, 8, 32, 32].map(|b| g.alloc(b));
-    let [d_hs_r, d_hs_n, d_hw_r, d_hw_n] = [k * 4; 4].map(|b| g.alloc(b));
+    let [d_hs_r, d_hw_r] = [k * 4; 2].map(|b| g.alloc(b));
 
     for sig in [false, true] {
         for tok in 0..2usize {
@@ -750,45 +720,18 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
                 d_mlp_post + (tok * 16) as u64,
             );
             let (ko, so) = ((tok * k * 4) as u64, (tok * 16) as u64);
-            let mk = |id: u64, wt: u64, ke: u64, sh: u64, hs: u64, hw: u64| {
-                LaunchArgs::new().pod_bytes(
-                    &router_s2_params(
-                        (xa, la),
-                        (id + ko, wt + ko, ke),
-                        (d_sh_w, ma, sh + so),
-                        (d_slot_tbl, hs, hw),
-                        (e, h, k, k),
-                        sig,
-                    )
-                    .to_le_bytes(),
+            let args_tok = LaunchArgs::new().pod_bytes(
+                &router_s2_params(
+                    (xa, la),
+                    (d_ids_r.addr + ko, d_wts_r.addr + ko, d_keff_r.addr),
+                    (d_sh_w, ma, d_sh_r.addr + so),
+                    (d_slot_tbl, d_hs_r.addr, d_hw_r.addr),
+                    (e, h, k, k),
+                    sig,
                 )
-            };
-            g.launch(
-                k_s2_base,
-                (16, 1),
-                (2, 1),
-                &mk(
-                    d_ids_r.addr,
-                    d_wts_r.addr,
-                    d_keff_r.addr,
-                    d_sh_r.addr,
-                    d_hs_r.addr,
-                    d_hw_r.addr,
-                ),
+                .to_le_bytes(),
             );
-            g.launch(
-                k_s2_512,
-                (16, 1),
-                (2, 1),
-                &mk(
-                    d_ids_n.addr,
-                    d_wts_n.addr,
-                    d_keff_n.addr,
-                    d_sh_n.addr,
-                    d_hs_n.addr,
-                    d_hw_n.addr,
-                ),
-            );
+            g.launch(k_s2_base, (16, 1), (2, 1), &args_tok);
         }
         g.sync();
         let (ids_ref, wts_ref, sh_ref): (Vec<i32>, Vec<f32>, Vec<f32>) = (
@@ -807,7 +750,6 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
                     && max_abs_err_f32(&sh_ref, &g.download::<f32>(d_sh_n, 8)) <= 1e-6
             );
         };
-        check_out(&mut g, "stage2_fast_512_m1");
         let mut p_m2 = router_s2_meta_params(
             (d_x, d_logits),
             (d_ids_n.addr, d_wts_n.addr, d_keff_n.addr),
@@ -823,9 +765,9 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
         check_out(&mut g, "m2_stage2_meta");
         g.write(d_ids_n, &vec![-1i32; 2 * k]);
         g.write(d_sh_n, &[0.0f32; 8]);
-        g.launch(k_s2_pf, (16, 1), (3, 1), &args_m2);
+        g.launch(k_s2_base, (16, 1), (3, 1), &args_m2);
         g.sync();
-        check_out(&mut g, "prefill_stage2");
+        check_out(&mut g, "batched_stage2");
     }
     g.finish();
 }
@@ -979,4 +921,127 @@ fn live_a770_qwen4_routed_down_matches_decode() {
         );
     }
     g.finish();
+}
+
+fn cpu_sigmoid_bias_router_ref(
+    x: &[half::f16],
+    rw: &[half::f16],
+    rb: &[f32],
+    (m, e, h, top_k): (usize, usize, usize, usize),
+    (route_scale, top_p, min_k): (f32, f32, usize),
+) -> (Vec<i32>, Vec<f32>, i32) {
+    let (mut ids, mut wts, mut keff_sum) = (
+        Vec::with_capacity(m * top_k),
+        Vec::with_capacity(m * top_k),
+        0i32,
+    );
+    for t in 0..m {
+        let mut items: Vec<(usize, f64, f64)> = (0..e)
+            .map(|ex| {
+                let mut acc = 0.0f64;
+                for c in 0..h {
+                    acc += f64::from(x[t * h + c].to_f32()) * f64::from(rw[ex * h + c].to_f32());
+                }
+                let raw = 1.0 / (1.0 + (-acc.clamp(-60.0, 60.0)).exp());
+                (ex, raw, raw + f64::from(rb[ex]))
+            })
+            .collect();
+        items.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let topk_sum: f64 = items[..top_k].iter().map(|v| v.1).sum();
+        let use_dyn = top_p > 0.0 && top_p < 1.0 && min_k < top_k;
+        let (mut k_eff, mut kept_sum) = (top_k, topk_sum);
+        if use_dyn {
+            let eff_min = min_k.max(1);
+            let thresh = f64::from(top_p) * topk_sum;
+            kept_sum = 0.0;
+            k_eff = 0;
+            for (k, item) in items[..top_k].iter().enumerate() {
+                kept_sum += item.1;
+                k_eff = k + 1;
+                if k_eff >= eff_min && kept_sum >= thresh {
+                    break;
+                }
+            }
+        }
+        keff_sum += k_eff as i32;
+        let inv = if kept_sum > 0.0 {
+            f64::from(route_scale) / kept_sum
+        } else {
+            f64::from(route_scale)
+        };
+        for (k, item) in items[..top_k].iter().enumerate() {
+            if k < k_eff {
+                ids.push(item.0 as i32);
+                wts.push((item.1 * inv) as f32);
+            } else {
+                ids.push(-1);
+                wts.push(0.0);
+            }
+        }
+    }
+    (ids, wts, keff_sum)
+}
+
+fn run_inkling_router_2304_parity() {
+    use xedeek_gpu::MoeRouter512Stage2Params;
+    let mut g = GpuTestCtx::new();
+    let cat = Rc::clone(&g.catalog);
+    let moe = MoeKernels::new(&cat);
+    let cases = [
+        (1usize, 128usize, 2304usize, 8usize, 8.0f32, 1.0f32, 8usize),
+        (4, 128, 2304, 8, 8.0, 1.0, 8),
+        (8, 128, 2304, 8, 8.0, 1.0, 8),
+        (17, 128, 2304, 8, 8.0, 1.0, 8),
+        (128, 128, 2304, 8, 8.0, 1.0, 8),
+        (17, 128, 2304, 8, 8.0, 0.85, 4),
+        (17, 192, 2304, 8, 8.0, 1.0, 8),
+    ];
+    for (ci, (m, e, h, top_k, route_scale, top_p, min_k)) in cases.into_iter().enumerate() {
+        let seed = 900 + ci * 37;
+        let x = f16_vec(m * h, seed, 0.45);
+        let rw = f16_vec(e * h, seed + 11, 0.18);
+        let rb = f32_vec(e, seed + 23, 0.6, -0.3);
+        let (d_x, d_rw, d_rb) = (g.up(&x), g.up(&rw), g.up(&rb));
+        let d_logits = g.alloc(m * e * 4);
+        let (d_ids, d_wts) = g.alloc_pair(m * top_k * 4);
+        let d_keff = g.upload(&[0i32]);
+        let use_dyn = top_p < 1.0 && min_k < top_k;
+        let rp = pod!(MoeRouter512Stage2Params;
+            x = d_x, logits_scratch = d_logits.addr, score_bias = d_rb,
+            out_ids = d_ids.addr, out_wts = d_wts.addr,
+            out_k_eff = if use_dyn { d_keff.addr } else { 0 },
+            m = m as i32, num_experts = e as i32, hidden = h as i32,
+            top_k = top_k as i32, moe_min_k = min_k as i32,
+            use_sigmoid = 1, norm_topk_prob = 1, accum_k_eff = 1,
+            route_scale = route_scale, moe_top_p = top_p);
+        moe.moe_router_512_topk_prefill(g.rt.compute().unwrap(), d_rw, None, &rp)
+            .unwrap();
+        g.sync();
+        let (ref_ids, ref_wts, ref_keff) = cpu_sigmoid_bias_router_ref(
+            &x,
+            &rw,
+            &rb,
+            (m, e, h, top_k),
+            (route_scale, top_p, min_k),
+        );
+        let tag = format!("inkling_router m={m} e={e} h={h} tp={top_p}");
+        assert_eq!(g.download::<i32>(d_ids, m * top_k), ref_ids, "{tag} ids");
+        assert_parity(
+            &format!("{tag} wts"),
+            &g.download::<f32>(d_wts, m * top_k),
+            &ref_wts,
+            5e-4,
+            0.999999,
+        );
+        if use_dyn {
+            assert_eq!(g.download::<i32>(d_keff, 1)[0], ref_keff, "{tag} k_eff");
+        }
+    }
+    g.finish();
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+fn live_a770_inkling_router_2304_parity() {
+    run_inkling_router_2304_parity();
 }

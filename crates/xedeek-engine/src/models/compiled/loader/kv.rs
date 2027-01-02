@@ -326,11 +326,9 @@ pub(super) fn probe_paged_layout(
             meta.num_gdn_layers > 0 || has_gqa128_gate || moe.is_some(),
             KernelUnit::HcQsaPle,
         ),
-        (has_gqa128_gate, KernelUnit::Gqa64Sink),
         (meta.num_gdn_layers > 0, KernelUnit::GatedDeltanet),
         (meta.num_gdn_layers > 0, KernelUnit::GqaRope),
         (meta.num_mamba2_layers > 0, KernelUnit::Mamba2),
-        (is_relu2, KernelUnit::NemoChonk),
         (moe.is_some(), KernelUnit::MoeW4a16),
         (has_eq(ExpertQuant::Mxfp4G32), KernelUnit::Mxfp4),
         (

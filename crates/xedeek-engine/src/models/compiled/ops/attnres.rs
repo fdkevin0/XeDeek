@@ -3,9 +3,9 @@
 use xedeek_core::ModelConfig;
 use xedeek_gpu::{
     ComputeSink, DeviceArena, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
-    InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams,
-    InklingOProjSconvResParams, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs,
-    KernelCatalog, L0Runtime, LoopKernels, MoeDownSconvResParams, MoeM1GateUpParams, Nvfp4Kernels,
+    InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingOProjSconvResParams,
+    InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, KernelCatalog, L0Runtime, LoopKernels,
+    MoeDownSconvResParams, MoeKernels, MoeM1GateUpParams, MoeRouter512Stage2Params, Nvfp4Kernels,
     SwaAttnDecodeParams, SwaAttnVerifyParams, INKLING_CROSS_PASS_RANK,
 };
 
@@ -387,14 +387,20 @@ fn dispatch_inkling_router<S: ComputeSink + ?Sized>(
     );
     let moe_w = ctx.layers[l as usize].moe(l)?;
     sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
-    let rp = pod!(InklingMoeRouterTopkParams;
-        x = ctx.ws.d_norm.addr(), router_weight = moe_w.router_w.addr(), router_bias = moe_w.router_bias.addr(),
-        logits_scratch = ctx.ws.d_router_logits.addr(), out_expert_ids = ctx.ws.d_router_ids.addr(),
-        out_expert_weights = ctx.ws.d_router_wts.addr(),
-        k_eff_accum = opt(ar.moe_top_p < 1.0 && ar.moe_min_k < tk, ctx.ws.d_misc.offset_bytes(MISC_KEFF).addr()),
-        num_experts = ne as i32, hidden = h as i32, top_k = tk as i32, min_k = ar.moe_min_k as i32,
-        top_p = ar.moe_top_p, route_scale = cfg.moe.route_scale);
-    LoopKernels::new(ctx.catalog).inkling_moe_router_topk(sink, &rp, m as i32)?;
+    let rp = pod!(MoeRouter512Stage2Params;
+        x = ctx.ws.d_norm.addr(), logits_scratch = ctx.ws.d_router_logits.addr(),
+        score_bias = moe_w.router_bias.addr(),
+        out_ids = ctx.ws.d_router_ids.addr(), out_wts = ctx.ws.d_router_wts.addr(),
+        out_k_eff = opt(ar.moe_top_p < 1.0 && ar.moe_min_k < tk, ctx.ws.d_misc.offset_bytes(MISC_KEFF).addr()),
+        m = m as i32, num_experts = ne as i32, hidden = h as i32, top_k = tk as i32,
+        moe_min_k = ar.moe_min_k as i32, use_sigmoid = 1, norm_topk_prob = 1, accum_k_eff = 1,
+        route_scale = cfg.moe.route_scale, moe_top_p = ar.moe_top_p);
+    MoeKernels::new(ctx.catalog).moe_router_512_topk_prefill(
+        sink,
+        moe_w.router_w.addr(),
+        None,
+        &rp,
+    )?;
     Ok(sink.append_barrier()?)
 }
 

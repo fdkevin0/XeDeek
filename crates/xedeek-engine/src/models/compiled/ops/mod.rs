@@ -15,8 +15,7 @@ mod wide_res;
 
 use bytemuck::cast_slice;
 use xedeek_gpu::{
-    ComputeSink, DeviceArena, Gqa64SinkKernels, ImmediateList, L0Runtime, MiscKernels,
-    PinnedHostBuffer,
+    ComputeSink, DeviceArena, ImmediateList, L0Runtime, MiscKernels, PinnedHostBuffer,
 };
 
 use crate::causal_target::{AuxCaptureBuf, DevSlice};
@@ -268,7 +267,7 @@ fn pad_rows<S: ComputeSink + ?Sized>(
     sink: &mut S,
     (src, dst, sc, dc): (DevSlice, DevSlice, i32, i32),
 ) -> Result<(), EngineError> {
-    Ok(Gqa64SinkKernels::new(ctx.catalog).zero_pad_rows_f16(
+    Ok(MiscKernels::new(ctx.catalog).zero_pad_rows_f16(
         sink,
         src.addr(),
         dst.addr(),

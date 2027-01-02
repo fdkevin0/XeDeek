@@ -4,9 +4,8 @@
 
 use xedeek_core::AttnGateType;
 use xedeek_gpu::{
-    AttnKernels, ComputeSink, FusedQknormRopeKvwriteParams, Gqa64SinkKernels, Gqa64SinkParams,
-    GqaFlashDecodeParams, GqaXmxPrefill128Params, MiscKernels, PagedKvBufs,
-    QkvBiasRopeKvwrite64Params,
+    AttnKernels, ComputeSink, FusedQknormRopeKvwriteParams, GqaFlashDecodeParams,
+    GqaXmxPrefill128Params, KvQuantMode, MiscKernels, PagedKvBufs, QkvBiasRopeKvwrite64Params,
 };
 
 use crate::causal_target::DevSlice;
@@ -25,7 +24,7 @@ pub(crate) enum MutableDecodePatch {
     },
     Gqa64Decode {
         cmd_id: u64,
-        base: Gqa64SinkParams,
+        base: GqaFlashDecodeParams,
         recorded_sk: i32,
     },
 }
@@ -45,7 +44,7 @@ impl MutableDecodePatch {
             Self::Gqa64Decode {
                 base, recorded_sk, ..
             } => {
-                let (fin, sk) = base.finalized_decode_at_pos(pos);
+                let (fin, sk) = base.finalized_hd64_decode_at_pos(pos);
                 (sk == recorded_sk).then(|| fin.to_le_bytes())
             }
         }
@@ -143,7 +142,7 @@ pub(crate) fn dispatch_kv_write<S: ComputeSink + ?Sized>(
                         MutableDecodePatch::KvWrite64 { cmd_id, base: p }
                     })?;
                 }
-                Gqa64SinkKernels::new(ctx.catalog).qkv_bias_rope_kvwrite_64(
+                AttnKernels::new(ctx.catalog).qkv_bias_rope_kvwrite_64(
                     sink,
                     &p,
                     per_m,
@@ -184,19 +183,20 @@ fn dispatch_gqa_128<S: ComputeSink + ?Sized>(
     ctx: &CompiledDispatchCtx<'_>,
     sink: &mut S,
     kv: PagedKvBufs,
-    (pt, qrot_a, out_a): (u64, u64, u64),
-    (per_m, pos, eff, nh, nkv): (i32, i32, i32, i32, i32),
+    (pt, qrot_a, out_a, sinks): (u64, u64, u64, u64),
+    (per_m, pos, eff, nh, nkv, w, cap): (i32, i32, i32, i32, i32, i32, i32),
 ) -> Result<(), EngineError> {
     let (attn, kv_q) = (AttnKernels::new(ctx.catalog), ctx.kv.kv_quant());
     if per_m > 8 {
         let p = pod!(GqaXmxPrefill128Params; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
-            v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = kv.page_table, attn_out = out_a,
-            m = per_m, pos_start = pos, n_heads = nh, n_kv_heads = nkv);
+            v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = kv.page_table, sinks = sinks,
+            attn_out = out_a, m = per_m, pos_start = pos, n_heads = nh, n_kv_heads = nkv,
+            swa_window = w, swa_ring_cap = cap);
         return Ok(attn.gqa_xmx_prefill_128(sink, &p, kv_q, None, &[])?);
     }
     let p = pod!(GqaFlashDecodeParams; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
-        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, attn_out = out_a, m = per_m,
-        pos_start_imm = eff, n_heads = nh, n_kv_heads = nkv);
+        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, sinks = sinks, attn_out = out_a,
+        m = per_m, pos_start_imm = eff, n_heads = nh, n_kv_heads = nkv, swa_window = w, swa_ring_cap = cap);
     let split_scratch = (per_m == 1 && eff >= 256 && (4..=16).contains(&(nh / nkv)))
         .then(|| {
             let need = AttnKernels::gqa_decode_128_split_scratch_bytes(1, nh as usize);
@@ -241,31 +241,37 @@ pub(crate) fn dispatch_gqa<S: ComputeSink + ?Sized>(
                 (o.page_table_addr, o.sparse_pos)
             });
         let (qrot_a, out_a) = (qrot_b + (i * qd * 2) as u64, out_b + (i * qd * 2) as u64);
+        let sinks = gw.sinks.opt_addr().unwrap_or(0);
         match head_dim {
             64 => {
-                let p = pod!(Gqa64SinkParams; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
-                    v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, sinks = gw.sinks.opt_addr().unwrap_or(0),
-                    out = out_a, m = per_m, pos_start = eff, n_heads = nh, n_kv = nkv, swa_window = w, swa_ring_cap = cap);
-                let gqa = Gqa64SinkKernels::new(ctx.catalog);
+                let attn = AttnKernels::new(ctx.catalog);
                 if per_m == 1 {
+                    let p = pod!(GqaFlashDecodeParams; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
+                        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, sinks = sinks,
+                        attn_out = out_a, m = per_m, pos_start_imm = eff, n_heads = nh, n_kv_heads = nkv,
+                        q_dim = nh * 64, swa_window = w, swa_ring_cap = cap);
                     capture_patch(&mut ctx.mutable_patches, sink, |cmd_id| {
                         MutableDecodePatch::Gqa64Decode {
                             cmd_id,
                             base: p,
-                            recorded_sk: p.finalized_decode_at_pos(eff).1,
+                            recorded_sk: p.finalized_hd64_decode_at_pos(eff).1,
                         }
                     })?;
-                    gqa.gqa64_sink_decode(sink, &p, None, &[])?;
+                    attn.gqa_flash_decoding(sink, &p, KvQuantMode::Q8_0, None, &[])?;
                 } else {
-                    gqa.gqa64_sink_prefill(sink, &p, None, &[])?;
+                    let p = pod!(GqaXmxPrefill128Params; q_rot = qrot_a, k_pages = kv.k_pages, k_scales = kv.k_scales,
+                        v_pages = kv.v_pages, v_scales = kv.v_scales, page_table = pt, sinks = sinks,
+                        attn_out = out_a, m = per_m, pos_start = eff, n_heads = nh, n_kv_heads = nkv,
+                        q_dim = nh * 64, swa_window = w, swa_ring_cap = cap);
+                    attn.gqa_xmx_prefill_128(sink, &p, KvQuantMode::Q8_0, None, &[])?;
                 }
             }
             128 => dispatch_gqa_128(
                 ctx,
                 sink,
                 kv,
-                (pt, qrot_a, out_a),
-                (per_m, pos as i32, eff, nh, nkv),
+                (pt, qrot_a, out_a, sinks),
+                (per_m, pos as i32, eff, nh, nkv, w, cap),
             )?,
             256 => dispatch_gqa_256(
                 ctx.catalog,
@@ -329,13 +335,10 @@ fn apply_gqa128_sigmoid_gate<S: ComputeSink + ?Sized>(
     let gate_a = gate.checked_addr(ctx.ws_arena, elems * 2)?;
     let out_pad_a = out_pad.checked_addr(ctx.ws_arena, elems * 8)?;
     let gate_pad_a = gate_pad.checked_addr(ctx.ws_arena, elems * 8)?;
-    let (pad_k, misc) = (
-        Gqa64SinkKernels::new(ctx.catalog),
-        MiscKernels::new(ctx.catalog),
-    );
+    let misc = MiscKernels::new(ctx.catalog);
     sink.append_barrier()?;
-    pad_k.zero_pad_rows_f16(sink, out_a, out_pad_a, m_i32, qd_i32, pad_cols, None, &[])?;
-    pad_k.zero_pad_rows_f16(sink, gate_a, gate_pad_a, m_i32, qd_i32, pad_cols, None, &[])?;
+    misc.zero_pad_rows_f16(sink, out_a, out_pad_a, m_i32, qd_i32, pad_cols, None, &[])?;
+    misc.zero_pad_rows_f16(sink, gate_a, gate_pad_a, m_i32, qd_i32, pad_cols, None, &[])?;
     sink.append_barrier()?;
     misc.dhc_gated_mix(sink, gate_pad_a, out_pad_a, out_a, qd_i32, m_i32)?;
     sink.append_barrier()?;

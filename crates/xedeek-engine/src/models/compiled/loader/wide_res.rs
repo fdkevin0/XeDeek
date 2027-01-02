@@ -42,6 +42,7 @@ pub(super) const WIDE_RES_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::GqaRope,
     KernelUnit::NormsRope,
     KernelUnit::EmbedSample,
+    KernelUnit::HcQsaPle,
     KernelUnit::MoeW4a16,
     KernelUnit::Mxfp4,
     KernelUnit::NemoChonk,

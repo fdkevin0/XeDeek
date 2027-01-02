@@ -2,7 +2,7 @@
 //! and SplitPhase Latent MXFP4 MoE).
 
 use xedeek_gpu::{
-    ComputeSink, GptOssRouterArgs, Mxfp4Kernels, NemoChonkKernels, NemoChonkRouterParams,
+    ComputeSink, GptOssRouterArgs, MiscKernels, MoeKernels, MoeRouter512Stage2Params, Mxfp4Kernels,
 };
 
 use crate::causal_target::{DevSlice, ExpertQuant};
@@ -183,7 +183,7 @@ fn dispatch_relu2_accum<S: ComputeSink + ?Sized>(
     let (x_in, d_acc) = (ws_slot(&ws, src), ws_slot(&ws, acc));
     ctx_linear(ctx, sink, &w1, (x_in, ws.d_moe_mid))?;
     sink.append_barrier()?;
-    NemoChonkKernels::new(ctx.catalog).clamped_relu2_inplace(
+    MiscKernels::new(ctx.catalog).clamped_relu2_inplace(
         sink,
         ws.d_moe_mid.addr(),
         (m * inter) as i32,
@@ -289,7 +289,7 @@ pub(crate) fn dispatch_dense_relu2<S: ComputeSink + ?Sized>(
     sink.set_profile_tag(OP_TAG_DENSE_MLP);
     ctx_linear(ctx, sink, &w1, (x_in, ws.d_moe_mid))?;
     sink.append_barrier()?;
-    NemoChonkKernels::new(ctx.catalog).clamped_relu2_inplace(
+    MiscKernels::new(ctx.catalog).clamped_relu2_inplace(
         sink,
         ws.d_moe_mid.addr(),
         (m * ctx.cfg.intermediate_size as usize) as i32,
@@ -308,15 +308,27 @@ pub(crate) fn dispatch_latent_route_kernels<S: ComputeSink + ?Sized>(
     moe: &LatentMoeWeights,
     (x_shortcut, d_latent_in, m): (DevSlice, DevSlice, usize),
 ) -> Result<(), EngineError> {
-    let ws = *env.ws;
+    let (ws, bias_in_score, rb_addr) = (
+        *env.ws,
+        !env.cfg.nemochonk.router_bias_on_logits,
+        moe.router_bias.opt_addr(),
+    );
     sink.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
-    let rp = pod!(NemoChonkRouterParams; x = x_shortcut.addr(), router_w = moe.router_w.addr(),
-        router_bias = moe.router_bias.opt_addr().unwrap_or(0), out_ids = ws.d_router_ids.addr(),
-        out_wts = ws.d_router_wts.addr(), num_experts = env.cfg.moe.num_experts as i32,
-        hidden = env.cfg.hidden_size as i32, top_k = env.cfg.moe.num_experts_per_tok as i32,
-        routed_scale = env.cfg.moe.route_scale, bias_in_score_space = u32::from(!env.cfg.nemochonk.router_bias_on_logits),
-        m = m as i32);
-    NemoChonkKernels::new(env.catalog).router_topk(sink, &rp, None, &[])?;
+    let tk = env.cfg.moe.num_experts_per_tok as i32;
+    let rp = pod!(MoeRouter512Stage2Params;
+        x = x_shortcut.addr(), logits_scratch = ws.d_router_logits.addr(),
+        score_bias = if bias_in_score { rb_addr.unwrap_or(0) } else { 0 },
+        out_ids = ws.d_router_ids.addr(), out_wts = ws.d_router_wts.addr(),
+        m = m as i32, num_experts = env.cfg.moe.num_experts as i32,
+        hidden = env.cfg.hidden_size as i32, top_k = tk, moe_min_k = tk,
+        use_sigmoid = 1, norm_topk_prob = 1,
+        route_scale = env.cfg.moe.route_scale, moe_top_p = 1.0);
+    MoeKernels::new(env.catalog).moe_router_512_topk_prefill(
+        sink,
+        moe.router_w.addr(),
+        (!bias_in_score).then_some(rb_addr).flatten(),
+        &rp,
+    )?;
     env.lin(sink, &moe.down_proj, (x_shortcut, d_latent_in), m as i32)
 }
 
@@ -331,7 +343,7 @@ pub(crate) fn dispatch_latent_shared_raw<S: ComputeSink + ?Sized>(
     sink.set_profile_tag(OP_TAG_SHARED_EXPERT);
     env.lin(sink, &moe.shared_w1, (x_in, ws.d_moe_mid), m_i32)?;
     sink.append_barrier()?;
-    NemoChonkKernels::new(env.catalog).clamped_relu2_inplace(
+    MiscKernels::new(env.catalog).clamped_relu2_inplace(
         sink,
         ws.d_moe_mid.addr(),
         (m * env.cfg.moe.moe_intermediate_size as usize) as i32,

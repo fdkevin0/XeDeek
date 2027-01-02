@@ -31,6 +31,7 @@ pub(crate) const ATTNRES_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::NormsRope,
     KernelUnit::EmbedSample,
     KernelUnit::FlashAttn,
+    KernelUnit::HcQsaPle,
     KernelUnit::SwaAttn,
     KernelUnit::LoopOps,
     KernelUnit::Nvfp4,

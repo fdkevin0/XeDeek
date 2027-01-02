@@ -741,9 +741,7 @@ impl ProbeRunner<'_> {
             },
         )?;
         let num_experts = 256i32;
-        let router_k = self
-            .cat
-            .hot_kernel(HotKernel::MoeRouter512TopkStage1 { m_tier: 0 })?;
+        let router_k = self.cat.hot_kernel(HotKernel::MoeRouter512TopkStage1)?;
         let (rw_b, rb_b) = (
             (num_experts * hidden) as usize * 2,
             num_experts as usize * 4,
@@ -751,8 +749,15 @@ impl ProbeRunner<'_> {
         let moe_router = self.run_cold_probe(
             cold("moe", "moe_router", [rw_b, rb_b], [hidden as usize * 2, rb_b]),
             |l, [w, bias], [x, logits], ev, _| {
-                let a = launch_args![i32: hidden / 32, i32: num_experts, i32: hidden, ptr: w, ptr: x, ptr: logits, ptr: bias];
-                l.launch_1d(router_k, 32, ((num_experts + 7) / 8) as u32, &a, ev, &[])
+                let a = launch_args![i32: 1, i32: hidden / 32, i32: num_experts, i32: hidden, ptr: w, ptr: x, ptr: logits, ptr: bias];
+                l.launch_2d(
+                    router_k,
+                    (16, 1),
+                    (((num_experts + 3) / 4) as u32, 1),
+                    &a,
+                    ev,
+                    &[],
+                )
             },
         )?;
         let (num_kg, num_tiles) = (hidden / 128, inter / 16);

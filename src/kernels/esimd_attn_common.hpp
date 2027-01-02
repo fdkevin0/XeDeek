@@ -129,6 +129,20 @@ ESIMD_INLINE void q4_accum_v_128(esimd::simd<float, 64>& o_lo, esimd::simd<float
       esimd::simd<float, 32>(vhi.select<32, 1>(32)) * static_cast<float>(ws[3]);
 }
 
+// Initialize online-softmax `(m_max, l_sum)` with optional learned attention sink logit.
+// For multi-split Split-KV, pass `apply_sink = (split_id == 0)` so the sink logit is folded
+// exactly once before cross-split log-sum-exp reduction (zero extra `exp()` calls).
+ESIMD_INLINE void init_online_softmax(const float* sinks, int head, bool apply_sink, float& m_max,
+                                      float& l_sum) {
+  if (apply_sink && sinks != nullptr) {
+    m_max = sinks[head];
+    l_sum = 1.0f;
+  } else {
+    m_max = -1e30f;
+    l_sum = 0.0f;
+  }
+}
+
 // Final softmax normalization scale with optional learned attention sink logit.
 ESIMD_INLINE float compute_sink_out_scale(float m_max, float l_sum, bool has_sink,
                                           float sink_logit) {
@@ -474,7 +488,7 @@ struct PrefillWgState {
 
 template <int kHeadDim, int kBM, int kMQ, int kNumDb, uint32_t kSlmBytes, typename Params>
 ESIMD_INLINE PrefillWgState<kMQ, kNumDb> prefill_init_wg(sycl::nd_item<1> item, const Params& prm) {
-  esimd::slm_init<kSlmBytes>();
+  if constexpr (kSlmBytes > 0u) esimd::slm_init<kSlmBytes>();
   PrefillWgState<kMQ, kNumDb> st;
   const int wg = static_cast<int>(item.get_group(0));
   st.lid = static_cast<int>(item.get_local_id(0));
@@ -483,10 +497,13 @@ ESIMD_INLINE PrefillWgState<kMQ, kNumDb> prefill_init_wg(sycl::nd_item<1> item, 
   const uint32_t q_thr_base = static_cast<uint32_t>(st.lid * (kHeadDim / 16)) * 128u;
   prefill_stage_q_slm<kHeadDim, kMQ>(static_cast<const sycl::half*>(prm.q_rot), st.m_thr,
                                      st.valid_q, prm.q_dim, st.head, q_thr_base);
+  float init_m = -1e30f;
+  float init_l = 0.0f;
+  init_online_softmax(prm.sinks, st.head, true, init_m, init_l);
 #pragma unroll
   for (int r = 0; r < kMQ; ++r) {
-    st.m_max[r] = -1e30f;
-    st.l_sum[r] = 0.0f;
+    st.m_max[r] = init_m;
+    st.l_sum[r] = init_l;
   }
 #pragma unroll
   for (int db = 0; db < kNumDb; ++db) st.o_tile[db] = 0.0f;

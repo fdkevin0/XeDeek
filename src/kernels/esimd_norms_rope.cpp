@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_attn_common.hpp"
 #include "kernels/esimd_kv_quant_detail.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 
@@ -338,6 +339,181 @@ sycl::event launch_rmsnorm(sycl::queue& q, const sycl::half* x, const float* wei
 
 void anchor_norms_rope_kernels(void (**out)()) {
   anchor_fns(out, &detail::launch_fused_qknorm_rope_kvwrite_impl);
+}
+
+// Generic FP32-accum LayerNorm (weight + bias) -> FP16 [m, dim] (dim % 64 == 0, dim <= 4096).
+sycl::event launch_layernorm_f16(sycl::queue& q, const sycl::half* x, const float* w,
+                                 const float* b, sycl::half* out, int m, int dim, float eps) {
+  constexpr int kLocal = 64;
+  constexpr uint32_t kVarOff = static_cast<uint32_t>(kLocal) * sizeof(float);
+  const int chunks = dim / 64;
+  const float inv_dim = 1.0f / static_cast<float>(dim);
+  return q.parallel_for(
+      esimd_lsc::nd_range_1d(static_cast<size_t>(m), kLocal),
+      [x, w, b, out, dim, chunks, inv_dim, eps](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kVarOff * 2u>();
+        const int tok = static_cast<int>(item.get_group(0));
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(dim);
+        const size_t c_off = static_cast<size_t>(lid) * 64u;
+        const bool active = (lid < chunks);
+
+        esimd::simd<float, 64> xf = 0.0f;
+        float local_sum = 0.0f;
+        if (active) {
+          xf = esimd::block_load<sycl::half, 64>(x + row_off + c_off,
+                                                 xedeek::esimd_lsc::kLoadCached64);
+          local_sum = esimd::reduce<float>(xf, std::plus<>{});
+        }
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid) * sizeof(float), local_sum);
+        esimd::barrier();
+        const float mean =
+            esimd::reduce<float>(esimd::slm_block_load<float, kLocal>(0u), std::plus<>{}) * inv_dim;
+
+        const esimd::simd<float, 64> dx = xf - mean;
+        const float local_var = active ? esimd::reduce<float>(dx * dx, std::plus<>{}) : 0.0f;
+        esimd::slm_scalar_store<float>(kVarOff + static_cast<uint32_t>(lid) * sizeof(float),
+                                       local_var);
+        esimd::barrier();
+        const float inv_std = detail::rsqrt_nr(
+            esimd::reduce<float>(esimd::slm_block_load<float, kLocal>(kVarOff), std::plus<>{}) *
+                inv_dim +
+            eps);
+
+        if (active) {
+          const auto wf = esimd::block_load<float, 64>(w + c_off, xedeek::esimd_lsc::kLoadCached64);
+          const auto bf = esimd::block_load<float, 64>(b + c_off, xedeek::esimd_lsc::kLoadCached64);
+          esimd::block_store<sycl::half, 64>(out + row_off + c_off,
+                                             esimd::simd<sycl::half, 64>((dx * inv_std) * wf + bf),
+                                             xedeek::esimd_lsc::kStoreStream64);
+        }
+      });
+}
+
+// Generic in-place clamped squared-ReLU for dense FFN & shared expert activations (n % 64 == 0).
+sycl::event launch_clamped_relu2_inplace(sycl::queue& q, sycl::half* x, int n, float clamp_scale) {
+  constexpr int kLocal = 16;
+  const int n_chunks = n / 64;
+  const int num_wgs = (n_chunks + kLocal - 1) / kLocal;
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
+                        sycl::range<1>(kLocal)),
+      [n_chunks, x, clamp_scale](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int cid = static_cast<int>(item.get_global_linear_id());
+        if (cid >= n_chunks) return;
+        const size_t off = static_cast<size_t>(cid) * 64u;
+        const esimd::simd<float, 64> xf =
+            esimd::block_load<sycl::half, 64>(x + off, xedeek::esimd_lsc::kLoadCached64);
+        esimd::simd<float, 64> y = esimd::max(xf, 0.0f);
+        if (clamp_scale > 0.0f) {
+          const esimd::simd<float, 64> e = esimd::exp((-2.0f / clamp_scale) * y);
+          y = clamp_scale * ((1.0f - e) / (1.0f + e));
+        }
+        esimd::block_store<sycl::half, 64>(x + off, esimd::simd<sycl::half, 64>(y * y),
+                                           xedeek::esimd_lsc::kStoreStream64);
+      });
+}
+
+// Generic FP16 row zero-padding (`[m, src_cols] -> [m, dst_cols]`, multiples of 32).
+sycl::event launch_zero_pad_rows_f16(sycl::queue& q, const sycl::half* src, sycl::half* dst, int m,
+                                     int src_cols, int dst_cols) {
+  const int num_chunks = dst_cols / 32;
+  const int num_wgs_x = (num_chunks + 15) / 16;
+  return q.parallel_for(
+      esimd_lsc::nd_range_2d(static_cast<size_t>(m), static_cast<size_t>(num_wgs_x) * 16u, 1u, 16u),
+      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        const int cid = static_cast<int>(item.get_global_id(1));
+        if (cid >= num_chunks) return;
+        const int tok = static_cast<int>(item.get_group(0));
+        const int col = cid * 32;
+        esimd::simd<sycl::half, 32> val = sycl::half(0.0f);
+        if (col < src_cols) {
+          val = esimd::block_load<sycl::half, 32>(src + static_cast<size_t>(tok) * src_cols + col,
+                                                  xedeek::esimd_lsc::kLoadCached32);
+        }
+        esimd::block_store<sycl::half, 32>(dst + static_cast<size_t>(tok) * dst_cols + col, val,
+                                           xedeek::esimd_lsc::kStoreStream32);
+      });
+}
+
+// Head-dim=64 QKV bias + full RoPE + Q8_0 paged/SWA-ring KV cache write.
+sycl::event launch_qkv_bias_rope_kvwrite_64(sycl::queue& q, const sycl::half* qkv,
+                                            const sycl::half* qkv_bias, const sycl::half* rope_cos,
+                                            const sycl::half* rope_sin, sycl::half* q_out,
+                                            int8_t* k_pages, sycl::half* k_scales, int8_t* v_pages,
+                                            sycl::half* v_scales, const int32_t* page_table, int m,
+                                            int pos_start, int n_heads, int n_kv,
+                                            int swa_ring_cap) {
+  constexpr int kHeadDim = 64;
+  constexpr int kPageTokens = 64;
+  const int q_dim = n_heads * kHeadDim;
+  const int kv_dim = n_kv * kHeadDim;
+  const int qkv_dim = q_dim + 2 * kv_dim;
+  const int total_heads = n_heads + 2 * n_kv;
+  constexpr int kLocal = 16;
+  const int num_wgs_x = (total_heads + kLocal - 1) / kLocal;
+  const ::xedeek::QkvBiasRopeKvwrite64Params prm{
+      qkv,      qkv_bias, rope_cos, rope_sin,   q_out,        k_pages,
+      k_scales, v_pages,  v_scales, page_table, total_heads,  pos_start,
+      qkv_dim,  n_heads,  q_dim,    n_kv,       swa_ring_cap, 0u,
+  };
+
+  return q.parallel_for(
+      sycl::nd_range<2>(
+          sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(num_wgs_x) * kLocal),
+          sycl::range<2>(1u, static_cast<size_t>(kLocal))),
+      [prm](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        const int tok = static_cast<int>(item.get_group(0));
+        const int hid = static_cast<int>(item.get_global_id(1));
+        if (hid >= prm.total_heads) return;
+
+        const int pos = prm.pos_start + tok;
+        const size_t tok_qkv_off = static_cast<size_t>(tok) * prm.qkv_dim;
+        const size_t head_col = static_cast<size_t>(hid) * kHeadDim;
+        const sycl::half* rope_cos_p = static_cast<const sycl::half*>(prm.rope_cos);
+        const sycl::half* rope_sin_p = static_cast<const sycl::half*>(prm.rope_sin);
+
+        esimd::simd<float, 64> x = esimd::block_load<sycl::half, 64>(
+            static_cast<const sycl::half*>(prm.qkv) + tok_qkv_off + head_col,
+            xedeek::esimd_lsc::kLoadCached64);
+        if (prm.qkv_bias != nullptr) {
+          x += esimd::simd<float, 64>(esimd::block_load<sycl::half, 64>(
+              static_cast<const sycl::half*>(prm.qkv_bias) + head_col,
+              xedeek::esimd_lsc::kLoadCached64));
+        }
+
+        if (hid < prm.n_heads) {
+          const esimd::simd<float, 64> rot =
+              attn_detail::apply_rope_64(x, rope_cos_p, rope_sin_p, pos);
+          esimd::block_store<sycl::half, 64>(
+              static_cast<sycl::half*>(prm.q_out) + static_cast<size_t>(tok) * prm.q_dim +
+                  static_cast<size_t>(hid) * kHeadDim,
+              esimd::simd<sycl::half, 64>(rot), xedeek::esimd_lsc::kStoreStream64);
+          return;
+        }
+
+        const int eff_pos = (prm.swa_ring_cap > 0) ? (pos % prm.swa_ring_cap) : pos;
+        const int page_id = (prm.swa_ring_cap > 0) ? (eff_pos / kPageTokens)
+                                                   : prm.page_table[eff_pos / kPageTokens];
+        const int slot = eff_pos % kPageTokens;
+
+        const bool is_k = (hid < prm.n_heads + prm.n_kv);
+        const int kvh = is_k ? (hid - prm.n_heads) : (hid - prm.n_heads - prm.n_kv);
+        const size_t sc_idx = (static_cast<size_t>(page_id) * prm.n_kv + kvh) * kPageTokens + slot;
+        const esimd::simd<float, 64> v =
+            is_k ? attn_detail::apply_rope_64(x, rope_cos_p, rope_sin_p, pos) : x;
+        const float amax = esimd::hmax<float>(esimd::abs(v));
+        const float scale = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : (1.0f / 127.0f);
+        esimd::simd<float, 64> qf = esimd::min(esimd::max(v * (1.0f / scale), -127.0f), 127.0f);
+        esimd::simd<int8_t, 64> qb = esimd::rnde<int32_t>(qf);
+        int8_t* dst_data = (is_k ? prm.k_pages : prm.v_pages) + sc_idx * kHeadDim;
+        sycl::half* dst_scale =
+            static_cast<sycl::half*>(is_k ? prm.k_scales : prm.v_scales) + sc_idx;
+        esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(dst_data),
+                                         qb.bit_cast_view<uint32_t>(),
+                                         xedeek::esimd_lsc::kStoreStream64);
+        dst_scale[0] = static_cast<sycl::half>(scale);
+      });
 }
 
 sycl::event launch_capture_aux_slice(sycl::queue& q, const sycl::half* residual,

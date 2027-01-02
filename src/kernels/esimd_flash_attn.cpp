@@ -215,6 +215,114 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void load_q_and_accum_
                                      n_kv_heads, kvh, kv_begin, kv_end, m_max, l_sum, o0, o1);
 }
 
+ESIMD_INLINE void compute_window_split_range(int seq_len, int swa_window, int split_id,
+                                             int total_splits, int& kv_begin, int& kv_end,
+                                             int& win_len) {
+  const int kv_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+  win_len = seq_len - kv_start;
+  int rel_begin = 0, rel_end = 0;
+  ad::compute_split_range(win_len, split_id, total_splits, rel_begin, rel_end);
+  kv_begin = kv_start + rel_begin;
+  kv_end = kv_start + rel_end;
+}
+
+ESIMD_INLINE void attn64_scalar_step(const esimd::simd<float, 64>& q, const int8_t* k_pages,
+                                     const sycl::half* k_scales, const int8_t* v_pages,
+                                     const sycl::half* v_scales, size_t page_scale_base,
+                                     size_t page_data_base, int slot, float& m_max, float& l_sum,
+                                     esimd::simd<float, 64>& o) {
+  constexpr int kHeadDim = 64;
+  constexpr auto kKvProps = xedeek::esimd_lsc::kLoadCached64;
+  const size_t off = page_data_base + static_cast<size_t>(slot) * kHeadDim;
+  esimd::simd<uint32_t, 16> k_raw =
+      esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(k_pages + off), kKvProps);
+  esimd::simd<uint32_t, 16> v_raw =
+      esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(v_pages + off), kKvProps);
+  const float ks = static_cast<float>(k_scales[page_scale_base + slot]);
+  const float vs = static_cast<float>(v_scales[page_scale_base + slot]);
+  const float score =
+      esimd::reduce<float>(q * esimd::simd<float, 64>(k_raw.bit_cast_view<int8_t>()),
+                           std::plus<>{}) *
+      ks;
+  float p = 0.0f;
+  const float exp_old = ad::online_softmax_step_scalar(score, m_max, l_sum, p);
+  o = o * exp_old + esimd::simd<float, 64>(v_raw.bit_cast_view<int8_t>()) * (p * vs);
+}
+
+ESIMD_INLINE void attn64_accumulate_kv_range(const sycl::half* q_rot, int tok, int head, int q_dim,
+                                             float inv_sqrt_d, const int8_t* k_pages,
+                                             const sycl::half* k_scales, const int8_t* v_pages,
+                                             const sycl::half* v_scales, const int32_t* page_table,
+                                             int n_kv_heads, int kvh, int kv_begin, int kv_end,
+                                             int swa_ring_cap, float& m_max, float& l_sum,
+                                             esimd::simd<float, 64>& o) {
+  if (kv_begin >= kv_end) return;
+  constexpr int kHeadDim = 64, kPageTokens = 64;
+  constexpr auto kKvProps = xedeek::esimd_lsc::kLoadCached64;
+  constexpr auto kScaleProps = xedeek::esimd_lsc::kLoadCached8;
+  const esimd::simd<float, 64> q =
+      esimd::simd<float, 64>(esimd::block_load<sycl::half, 64>(
+          q_rot + static_cast<size_t>(tok) * q_dim + static_cast<size_t>(head) * kHeadDim,
+          kKvProps)) *
+      inv_sqrt_d;
+
+  int t = kv_begin;
+  while (t < kv_end) {
+    const int eff_t = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
+    const int p_idx = eff_t / kPageTokens;
+    const int slot_begin = eff_t % kPageTokens;
+    const int page_rem = kPageTokens - slot_begin;
+    const int seg_len = ((kv_end - t) < page_rem) ? (kv_end - t) : page_rem;
+    const int page_id = (swa_ring_cap > 0) ? p_idx : page_table[p_idx];
+
+    const size_t page_scale_base = (static_cast<size_t>(page_id) * n_kv_heads + kvh) * kPageTokens;
+    const size_t page_data_base = page_scale_base * kHeadDim;
+
+    int s = 0;
+    for (; s < seg_len && ((slot_begin + s) & 3) != 0; ++s) {
+      attn64_scalar_step(q, k_pages, k_scales, v_pages, v_scales, page_scale_base, page_data_base,
+                         slot_begin + s, m_max, l_sum, o);
+    }
+    for (; s + 4 <= seg_len; s += 4) {
+      const int slot = slot_begin + s;
+      const size_t off = page_data_base + static_cast<size_t>(slot) * kHeadDim;
+
+      esimd::simd<uint32_t, 64> k_raw = esimd::block_load<uint32_t, 64>(
+          reinterpret_cast<const uint32_t*>(k_pages + off), kKvProps);
+      esimd::simd<uint32_t, 2> ks_raw = esimd::block_load<uint32_t, 2>(
+          reinterpret_cast<const uint32_t*>(k_scales + page_scale_base + slot), kScaleProps);
+      esimd::simd<uint32_t, 2> vs_raw = esimd::block_load<uint32_t, 2>(
+          reinterpret_cast<const uint32_t*>(v_scales + page_scale_base + slot), kScaleProps);
+      esimd::simd<uint32_t, 64> v_raw = esimd::block_load<uint32_t, 64>(
+          reinterpret_cast<const uint32_t*>(v_pages + off), kKvProps);
+
+      auto kb = k_raw.bit_cast_view<int8_t>();
+      esimd::simd<float, 4> dots;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        dots[i] = esimd::reduce<float>(q * esimd::simd<float, 64>(kb.select<64, 1>(i * 64)),
+                                       std::plus<>{});
+      }
+      dots *= esimd::simd<float, 4>(ks_raw.bit_cast_view<sycl::half>());
+
+      esimd::simd<float, 4> p;
+      o *= ad::online_softmax_update_vec<4, false>(dots, esimd::simd_mask<4>(0), m_max, l_sum, p);
+      const esimd::simd<float, 4> w = p * esimd::simd<float, 4>(vs_raw.bit_cast_view<sycl::half>());
+
+      auto vb = v_raw.bit_cast_view<int8_t>();
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        o += esimd::simd<float, 64>(vb.select<64, 1>(i * 64)) * static_cast<float>(w[i]);
+      }
+    }
+    for (; s < seg_len; ++s) {
+      attn64_scalar_step(q, k_pages, k_scales, v_pages, v_scales, page_scale_base, page_data_base,
+                         slot_begin + s, m_max, l_sum, o);
+    }
+    t += seg_len;
+  }
+}
+
 SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void store_head128_norm(
     sycl::half* dst, float l_sum, const esimd::simd<float, 64>& o0,
     const esimd::simd<float, 64>& o1) {
@@ -225,17 +333,32 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void store_head128_nor
   esimd::block_store<sycl::half, 128>(dst, out_h);
 }
 
+SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void store_head64_norm(
+    sycl::half* dst, float l_sum, const esimd::simd<float, 64>& o0) {
+  const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+  esimd::block_store<sycl::half, 64>(dst, esimd::simd<sycl::half, 64>(o0 * inv_l),
+                                     xedeek::esimd_lsc::kStoreStream64);
+}
+
 template <int SPLIT_KV>
-ESIMD_INLINE void attn_slm_merge_and_store(uint32_t h_slm, int s, int total_blks, float m_max,
-                                           float l_sum, const esimd::simd<float, 64>& o0,
+ESIMD_INLINE void attn_slm_merge_and_store(uint32_t h_slm, int s, int total_blks, bool is_hd64,
+                                           float m_max, float l_sum,
+                                           const esimd::simd<float, 64>& o0,
                                            const esimd::simd<float, 64>& o1, sycl::half* dst) {
   constexpr int kHeadDim = 128;
   constexpr int kHalfDim = 64;
   constexpr int kMergeThreads = (SPLIT_KV >= 8) ? 8 : SPLIT_KV;
-  constexpr int kChunkD = kHeadDim / kMergeThreads;
+  constexpr int kChunkD128 = kHeadDim / kMergeThreads;
+  constexpr int kChunkD64 = kHalfDim / kMergeThreads;
 
   if (total_blks <= 1) {
-    if (s == 0) store_head128_norm(dst, l_sum, o0, o1);
+    if (s == 0) {
+      if (is_hd64) {
+        store_head64_norm(dst, l_sum, o0);
+      } else {
+        store_head128_norm(dst, l_sum, o0, o1);
+      }
+    }
     return;
   }
 
@@ -245,77 +368,101 @@ ESIMD_INLINE void attn_slm_merge_and_store(uint32_t h_slm, int s, int total_blks
                                    esimd::simd<float, 1>(l_sum));
   if (l_sum > 0.0f) {
     esimd::slm_block_store<float, kHalfDim>(h_slm + 128u + static_cast<uint32_t>(s) * 512u, o0);
-    esimd::slm_block_store<float, kHalfDim>(h_slm + 128u + static_cast<uint32_t>(s) * 512u + 256u,
-                                            o1);
+    if (!is_hd64) {
+      esimd::slm_block_store<float, kHalfDim>(h_slm + 128u + static_cast<uint32_t>(s) * 512u + 256u,
+                                              o1);
+    }
   }
   esimd::barrier();
 
   if (s < kMergeThreads) {
     const esimd::simd<float, SPLIT_KV> w_all =
         ad::attn_slm_compute_weights<SPLIT_KV, false>(h_slm, h_slm + 64u, false, 0.0f);
-    const uint32_t d_byte_off = static_cast<uint32_t>(s * kChunkD) * sizeof(float);
-    const esimd::simd<float, kChunkD> acc =
-        ad::attn_slm_weighted_accum<SPLIT_KV, kChunkD>(h_slm + 128u, 512u, d_byte_off, w_all);
-    esimd::block_store<sycl::half, kChunkD>(dst + s * kChunkD,
-                                            esimd::simd<sycl::half, kChunkD>(acc));
+    if (is_hd64) {
+      const uint32_t d_byte_off = static_cast<uint32_t>(s * kChunkD64) * sizeof(float);
+      const esimd::simd<float, kChunkD64> acc =
+          ad::attn_slm_weighted_accum<SPLIT_KV, kChunkD64>(h_slm + 128u, 512u, d_byte_off, w_all);
+      esimd::block_store<sycl::half, kChunkD64>(dst + s * kChunkD64,
+                                                esimd::simd<sycl::half, kChunkD64>(acc));
+    } else {
+      const uint32_t d_byte_off = static_cast<uint32_t>(s * kChunkD128) * sizeof(float);
+      const esimd::simd<float, kChunkD128> acc =
+          ad::attn_slm_weighted_accum<SPLIT_KV, kChunkD128>(h_slm + 128u, 512u, d_byte_off, w_all);
+      esimd::block_store<sycl::half, kChunkD128>(dst + s * kChunkD128,
+                                                 esimd::simd<sycl::half, kChunkD128>(acc));
+    }
   }
 }
 
 template <int SPLIT_KV, KvQuantMode kKvQuant>
 SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void gqa_flash_split_body(
     int tok, int head, int kvh, int s, uint32_t h_slm, const int32_t* pos_start_dev,
-    int pos_start_imm, int kv_cap, const sycl::half* q_rot, int q_dim, float inv_sqrt_d,
-    const int8_t* k_pages, const sycl::half* k_scales, const int8_t* v_pages,
-    const sycl::half* v_scales, const int32_t* page_table, int n_kv_heads, sycl::half* attn_out) {
-  constexpr int kHeadDim = 128;
+    int pos_start_imm, int kv_cap, int swa_window, int swa_ring_cap, const float* sinks,
+    const sycl::half* q_rot, int n_heads, int q_dim, float inv_sqrt_d, const int8_t* k_pages,
+    const sycl::half* k_scales, const int8_t* v_pages, const sycl::half* v_scales,
+    const int32_t* page_table, int n_kv_heads, sycl::half* attn_out) {
   constexpr int kHalfDim = 64;
+  const bool is_hd64 = (kKvQuant == KvQuantMode::kQ8_0) && (q_dim == n_heads * kHalfDim);
   const int pos_base = (pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm;
   const int raw_seq = pos_base + tok + 1;
   const int seq_len = (kv_cap > 0 && raw_seq > kv_cap) ? kv_cap : raw_seq;
 
-  const int total_blks = (seq_len + 3) / 4;
-  int kv_begin = 0, kv_end = 0;
-  ad::compute_split_range(seq_len, s, SPLIT_KV, kv_begin, kv_end);
+  int kv_begin = 0, kv_end = 0, win_len = 0;
+  compute_window_split_range(seq_len, is_hd64 ? swa_window : 0, s, SPLIT_KV, kv_begin, kv_end,
+                             win_len);
+  const int total_blks = (win_len + 3) / 4;
 
   float m_max = -1e30f;
   float l_sum = 0.0f;
+  ad::init_online_softmax(sinks, head, s == 0, m_max, l_sum);
   esimd::simd<float, kHalfDim> o0 = 0.0f;
   esimd::simd<float, kHalfDim> o1 = 0.0f;
 
   if (kv_begin < kv_end) {
-    load_q_and_accum_range<kKvQuant>(q_rot, tok, head, q_dim, inv_sqrt_d, k_pages, k_scales,
-                                     v_pages, v_scales, page_table, n_kv_heads, kvh, kv_begin,
-                                     kv_end, m_max, l_sum, o0, o1);
+    if constexpr (kKvQuant == KvQuantMode::kQ8_0) {
+      if (is_hd64) {
+        attn64_accumulate_kv_range(q_rot, tok, head, q_dim, inv_sqrt_d, k_pages, k_scales, v_pages,
+                                   v_scales, page_table, n_kv_heads, kvh, kv_begin, kv_end,
+                                   swa_ring_cap, m_max, l_sum, o0);
+      } else {
+        load_q_and_accum_range<kKvQuant>(q_rot, tok, head, q_dim, inv_sqrt_d, k_pages, k_scales,
+                                         v_pages, v_scales, page_table, n_kv_heads, kvh, kv_begin,
+                                         kv_end, m_max, l_sum, o0, o1);
+      }
+    } else {
+      load_q_and_accum_range<kKvQuant>(q_rot, tok, head, q_dim, inv_sqrt_d, k_pages, k_scales,
+                                       v_pages, v_scales, page_table, n_kv_heads, kvh, kv_begin,
+                                       kv_end, m_max, l_sum, o0, o1);
+    }
   }
 
-  sycl::half* dst = attn_out + static_cast<size_t>(tok) * q_dim + head * kHeadDim;
-  attn_slm_merge_and_store<SPLIT_KV>(h_slm, s, total_blks, m_max, l_sum, o0, o1, dst);
+  const int head_dim = is_hd64 ? 64 : 128;
+  sycl::half* dst = attn_out + static_cast<size_t>(tok) * q_dim + head * head_dim;
+  attn_slm_merge_and_store<SPLIT_KV>(h_slm, s, total_blks, is_hd64, m_max, l_sum, o0, o1, dst);
 }
 
 }  // namespace detail
 
 template <int SPLIT_KV, KvQuantMode kKvQuant = KvQuantMode::kQ8_0>
-inline sycl::event launch_gqa_flash_decoding_slm(sycl::queue& q, const sycl::half* q_rot,
-                                                 const int8_t* k_pages, const sycl::half* k_scales,
-                                                 const int8_t* v_pages, const sycl::half* v_scales,
-                                                 const int32_t* page_table, sycl::half* attn_out,
-                                                 int m, int pos_start_imm,
-                                                 const int32_t* pos_start_dev, int n_heads,
-                                                 int n_kv_heads, int kv_cap = 0) {
+inline sycl::event launch_gqa_flash_decoding_slm(
+    sycl::queue& q, const sycl::half* q_rot, const int8_t* k_pages, const sycl::half* k_scales,
+    const int8_t* v_pages, const sycl::half* v_scales, const int32_t* page_table,
+    sycl::half* attn_out, int m, int pos_start_imm, const int32_t* pos_start_dev, int n_heads,
+    int n_kv_heads, int kv_cap = 0, const float* sinks = nullptr, int head_dim = 128,
+    int swa_window = 0, int swa_ring_cap = 0) {
   static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16,
                 "SPLIT_KV must be 1, 4, 8, or 16");
-  constexpr int kHeadDim = 128;
   constexpr int kHalfDim = 64;
   constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;
 
   const int gqa_ratio = n_heads / n_kv_heads;
-  const int q_dim = n_heads * kHeadDim;
-  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+  const int q_dim = n_heads * head_dim;
+  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
   const size_t total_items = static_cast<size_t>(m) * n_heads;
   const ::xedeek::GqaFlashDecodeParams p{
-      q_rot,      k_pages,       k_scales,    v_pages, v_scales,      page_table,
-      attn_out,   pos_start_dev, total_items, m,       pos_start_imm, n_heads,
-      n_kv_heads, gqa_ratio,     q_dim,       kv_cap,  inv_sqrt_d,
+      q_rot,         k_pages, k_scales,   v_pages,       v_scales,   page_table, attn_out,
+      pos_start_dev, sinks,   m,          pos_start_imm, n_heads,    n_kv_heads, gqa_ratio,
+      q_dim,         kv_cap,  swa_window, swa_ring_cap,  inv_sqrt_d,
   };
 
   if constexpr (SPLIT_KV == 1) {
@@ -325,9 +472,11 @@ inline sycl::event launch_gqa_flash_decoding_slm(sycl::queue& q, const sycl::hal
     return q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kLocal)),
         [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+          const size_t total = static_cast<size_t>(p.m) * static_cast<size_t>(p.n_heads);
           const size_t tid = item.get_global_linear_id();
-          if (tid >= p.total_items) return;
+          if (tid >= total) return;
 
+          const bool is_hd64 = (kKvQuant == KvQuantMode::kQ8_0) && (p.q_dim == p.n_heads * 64);
           const int head = static_cast<int>(tid / static_cast<size_t>(p.m));
           const int tok = static_cast<int>(tid % static_cast<size_t>(p.m));
           const int kvh = head / p.gqa_ratio;
@@ -337,8 +486,25 @@ inline sycl::event launch_gqa_flash_decoding_slm(sycl::queue& q, const sycl::hal
 
           float m_max = -1e30f;
           float l_sum = 0.0f;
+          ad::init_online_softmax(p.sinks, head, true, m_max, l_sum);
           esimd::simd<float, kHalfDim> o0 = 0.0f;
           esimd::simd<float, kHalfDim> o1 = 0.0f;
+
+          if constexpr (kKvQuant == KvQuantMode::kQ8_0) {
+            if (is_hd64) {
+              const int kv_start =
+                  (p.swa_window > 0 && seq_len > p.swa_window) ? (seq_len - p.swa_window) : 0;
+              detail::attn64_accumulate_kv_range(
+                  static_cast<const sycl::half*>(p.q_rot), tok, head, p.q_dim, p.inv_sqrt_d,
+                  p.k_pages, static_cast<const sycl::half*>(p.k_scales), p.v_pages,
+                  static_cast<const sycl::half*>(p.v_scales), p.page_table, p.n_kv_heads, kvh,
+                  kv_start, seq_len, p.swa_ring_cap, m_max, l_sum, o0);
+              detail::store_head64_norm(static_cast<sycl::half*>(p.attn_out) +
+                                            static_cast<size_t>(tok) * p.q_dim + head * 64,
+                                        l_sum, o0);
+              return;
+            }
+          }
 
           detail::load_q_and_accum_range<kKvQuant>(
               static_cast<const sycl::half*>(p.q_rot), tok, head, p.q_dim, p.inv_sqrt_d, p.k_pages,
@@ -347,7 +513,7 @@ inline sycl::event launch_gqa_flash_decoding_slm(sycl::queue& q, const sycl::hal
               seq_len, m_max, l_sum, o0, o1);
 
           detail::store_head128_norm(static_cast<sycl::half*>(p.attn_out) +
-                                         static_cast<size_t>(tok) * p.q_dim + head * kHeadDim,
+                                         static_cast<size_t>(tok) * p.q_dim + head * 128,
                                      l_sum, o0, o1);
         });
   } else {
@@ -363,9 +529,9 @@ inline sycl::event launch_gqa_flash_decoding_slm(sycl::queue& q, const sycl::hal
           const int head = wg % p.n_heads;
           const int kvh = head / p.gqa_ratio;
           detail::gqa_flash_split_body<SPLIT_KV, kKvQuant>(
-              tok, head, kvh, s, 0u, p.pos_start_dev, p.pos_start_imm, p.kv_cap,
-              static_cast<const sycl::half*>(p.q_rot), p.q_dim, p.inv_sqrt_d, p.k_pages,
-              static_cast<const sycl::half*>(p.k_scales), p.v_pages,
+              tok, head, kvh, s, 0u, p.pos_start_dev, p.pos_start_imm, p.kv_cap, p.swa_window,
+              p.swa_ring_cap, p.sinks, static_cast<const sycl::half*>(p.q_rot), p.n_heads, p.q_dim,
+              p.inv_sqrt_d, p.k_pages, static_cast<const sycl::half*>(p.k_scales), p.v_pages,
               static_cast<const sycl::half*>(p.v_scales), p.page_table, p.n_kv_heads,
               static_cast<sycl::half*>(p.attn_out));
         });
@@ -378,7 +544,7 @@ inline sycl::event launch_gqa_group_flash_decoding(
     sycl::queue& q, const sycl::half* q_rot, const int8_t* k_pages, const sycl::half* k_scales,
     const int8_t* v_pages, const sycl::half* v_scales, const int32_t* page_table,
     sycl::half* attn_out, int m, int pos_start_imm, const int32_t* pos_start_dev, int n_heads,
-    int n_kv_heads, int kv_cap = 0) {
+    int n_kv_heads, int kv_cap = 0, const float* sinks = nullptr) {
   static_assert(SPLIT_KV == 4 || SPLIT_KV == 8, "GQA-group SPLIT_KV must be 4 or 8");
   constexpr int kHeadDim = 128;
   constexpr int kLocal = GQA_RATIO * SPLIT_KV;
@@ -389,12 +555,9 @@ inline sycl::event launch_gqa_group_flash_decoding(
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
   const size_t num_wgs = static_cast<size_t>(m) * n_kv_heads;
   const ::xedeek::GqaFlashDecodeParams p{
-      q_rot,      k_pages,       k_scales,
-      v_pages,    v_scales,      page_table,
-      attn_out,   pos_start_dev, static_cast<uint64_t>(m) * static_cast<uint64_t>(n_heads),
-      m,          pos_start_imm, n_heads,
-      n_kv_heads, GQA_RATIO,     q_dim,
-      kv_cap,     inv_sqrt_d,
+      q_rot, k_pages, k_scales,      v_pages, v_scales,   page_table, attn_out, pos_start_dev,
+      sinks, m,       pos_start_imm, n_heads, n_kv_heads, GQA_RATIO,  q_dim,    kv_cap,
+      0,     0,       inv_sqrt_d,
   };
 
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(num_wgs * kLocal), sycl::range<1>(kLocal)),
@@ -410,8 +573,9 @@ inline sycl::event launch_gqa_group_flash_decoding(
                           const uint32_t h_slm = static_cast<uint32_t>(head_local) * kHeadSlmBytes;
                           detail::gqa_flash_split_body<SPLIT_KV, kKvQuant>(
                               tok, head, kvh, s, h_slm, p.pos_start_dev, p.pos_start_imm, p.kv_cap,
-                              static_cast<const sycl::half*>(p.q_rot), p.q_dim, p.inv_sqrt_d,
-                              p.k_pages, static_cast<const sycl::half*>(p.k_scales), p.v_pages,
+                              0, 0, p.sinks, static_cast<const sycl::half*>(p.q_rot), p.n_heads,
+                              p.q_dim, p.inv_sqrt_d, p.k_pages,
+                              static_cast<const sycl::half*>(p.k_scales), p.v_pages,
                               static_cast<const sycl::half*>(p.v_scales), p.page_table,
                               p.n_kv_heads, static_cast<sycl::half*>(p.attn_out));
                         });
@@ -448,6 +612,7 @@ inline sycl::event launch_gqa_decode_128_split_s1(sycl::queue& q,
 
         float m_max = -1e30f;
         float l_sum = 0.0f;
+        ad::init_online_softmax(p.sinks, head, sp == 0, m_max, l_sum);
         esimd::simd<float, kHalfDim> o0 = 0.0f;
         esimd::simd<float, kHalfDim> o1 = 0.0f;
         if (kv_begin < kv_end) {
@@ -521,6 +686,135 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void dpas_pv_half128(
   }
 }
 
+ESIMD_INLINE void xmx_prefill_hd64_body(sycl::nd_item<1> item,
+                                        const ::xedeek::GqaXmxPrefill128Params& prm) {
+  constexpr int kHeadDim = 64, kPageTokens = 64, kWgThreads = 16, kMQ = 4;
+  constexpr int kBM = kWgThreads * kMQ, kBN = 32;
+  constexpr uint32_t kQSlmOff = 0u;
+  constexpr uint32_t kQSlmBytes = kBM * kHeadDim * sizeof(sycl::half);
+  constexpr uint32_t kKsSlmOff = kQSlmOff + kQSlmBytes;
+  constexpr uint32_t kKsSlmBytes = kBN * sizeof(float);
+  constexpr uint32_t kKvSlmOff = kKsSlmOff + kKsSlmBytes;
+  constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
+
+  auto st = ad::prefill_init_wg<kHeadDim, kBM, kMQ, 8, 0u>(item, prm);
+  auto& [lid, head, kvh, wg_m0, wg_max_kv, m_thr, valid_q, k_nb, v_ks, v_p, m_max, l_sum, o_tile,
+         p_offs] = st;
+  const int wg_min_raw = (prm.swa_window > 0 && (prm.pos_start + wg_m0 + 1) > prm.swa_window)
+                             ? (prm.pos_start + wg_m0 + 1 - prm.swa_window)
+                             : 0;
+  const int kv_start_aligned = wg_min_raw & ~31;
+  const uint32_t q_thr_base = kQSlmOff + static_cast<uint32_t>(lid * 4) * 128u;
+  const esimd::simd<int32_t, kBN> lanes32(0, 1);
+  const int thr_min_kv = (prm.swa_window > 0 && (prm.pos_start + m_thr + 1) > prm.swa_window)
+                             ? (prm.pos_start + m_thr + 1 - prm.swa_window)
+                             : 0;
+  const auto* k_sc_p = static_cast<const sycl::half*>(prm.k_scales);
+  const auto* v_sc_p = static_cast<const sycl::half*>(prm.v_scales);
+
+  for (int kv0 = kv_start_aligned; kv0 < wg_max_kv; kv0 += kBN) {
+    const int eff_kv0 = (prm.swa_ring_cap > 0) ? (kv0 % prm.swa_ring_cap) : kv0;
+    const int p_idx = eff_kv0 / kPageTokens;
+    const int pid = (prm.swa_ring_cap > 0) ? p_idx : prm.page_table[p_idx];
+    const int slot0 = eff_kv0 & (kPageTokens - 1);
+    const int my_slot = slot0 + lid * 2;
+    const size_t my_sc_off =
+        (static_cast<size_t>(pid) * prm.n_kv_heads + kvh) * kPageTokens + my_slot;
+    const size_t my_data_off = my_sc_off * kHeadDim;
+    const int t0 = kv0 + lid * 2;
+    const int t1 = t0 + 1;
+
+    esimd::simd<uint32_t, 32> k_raw = esimd::block_load<uint32_t, 32>(
+        reinterpret_cast<const uint32_t*>(prm.k_pages + my_data_off), kLoadProps);
+    esimd::simd<float, 2> ks2;
+    ks2[0] = (t0 < wg_max_kv) ? (static_cast<float>(k_sc_p[my_sc_off]) * prm.inv_sqrt_d) : 0.0f;
+    ks2[1] = (t1 < wg_max_kv) ? (static_cast<float>(k_sc_p[my_sc_off + 1]) * prm.inv_sqrt_d) : 0.0f;
+    esimd::slm_block_store<float, 2>(kKsSlmOff + static_cast<uint32_t>(lid) * 8u, ks2,
+                                     esimd::properties{esimd::alignment<8>});
+
+    auto k_b = k_raw.bit_cast_view<int8_t>();
+#pragma unroll
+    for (int dstep = 0; dstep < 4; ++dstep) {
+      const int d0 = dstep * 16;
+      ad::scatter_k_vnni_16(k_b.select<16, 1>(d0), k_b.select<16, 1>(kHeadDim + d0), p_offs,
+                            kKvSlmOff + static_cast<uint32_t>(k_nb * 4 + dstep) * 256u);
+    }
+    esimd::barrier();
+
+    const bool thr_active =
+        valid_q > 0 && kv0 <= (prm.pos_start + m_thr + valid_q - 1) && (kv0 + kBN) > thr_min_kv;
+    esimd::simd<float, kMQ * 8> s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (thr_active) {
+#pragma unroll
+      for (int dstep = 0; dstep < 4; ++dstep) {
+        const esimd::simd<sycl::half, kMQ * 16> Aa = esimd::slm_block_load<sycl::half, kMQ * 16>(
+            q_thr_base + static_cast<uint32_t>(dstep) * 128u);
+        const uint32_t d_off = static_cast<uint32_t>(dstep) * 256u;
+        s0 = esimd::xmx::dpas<8, kMQ, float>(
+            s0, esimd::slm_block_load<sycl::half, 128>(kKvSlmOff + 0u * 256u + d_off), Aa);
+        s1 = esimd::xmx::dpas<8, kMQ, float>(
+            s1, esimd::slm_block_load<sycl::half, 128>(kKvSlmOff + 4u * 256u + d_off), Aa);
+        s2 = esimd::xmx::dpas<8, kMQ, float>(
+            s2, esimd::slm_block_load<sycl::half, 128>(kKvSlmOff + 8u * 256u + d_off), Aa);
+        s3 = esimd::xmx::dpas<8, kMQ, float>(
+            s3, esimd::slm_block_load<sycl::half, 128>(kKvSlmOff + 12u * 256u + d_off), Aa);
+      }
+    }
+
+    esimd::simd<uint32_t, 32> v_raw = esimd::block_load<uint32_t, 32>(
+        reinterpret_cast<const uint32_t*>(prm.v_pages + my_data_off), kLoadProps);
+    const float vs0 = (t0 < wg_max_kv) ? static_cast<float>(v_sc_p[my_sc_off]) : 0.0f;
+    const float vs1 = (t1 < wg_max_kv) ? static_cast<float>(v_sc_p[my_sc_off + 1]) : 0.0f;
+
+    esimd::simd<sycl::half, kMQ * 16> p_lo = 0, p_hi = 0;
+    if (thr_active) {
+      const esimd::simd<float, kBN> ks_all = esimd::slm_block_load<float, kBN>(kKsSlmOff);
+      const esimd::simd<int32_t, kBN> kv_pos = kv0 + lanes32;
+#pragma unroll
+      for (int r = 0; r < kMQ; ++r) {
+        const int q_pos = prm.pos_start + m_thr + r;
+        const int q_kv_begin =
+            (prm.swa_window > 0 && (q_pos + 1) > prm.swa_window) ? (q_pos + 1 - prm.swa_window) : 0;
+        if (r < valid_q && kv0 <= q_pos && (kv0 + kBN) > q_kv_begin) {
+          ad::prefill_softmax_pack32_row<kMQ, 8, true>(r, s0, s1, s2, s3, ks_all,
+                                                       (kv_pos > q_pos) | (kv_pos < q_kv_begin),
+                                                       m_max, l_sum, o_tile, p_lo, p_hi);
+        }
+      }
+    }
+    esimd::barrier();
+
+    auto v_b = v_raw.bit_cast_view<int8_t>();
+    esimd::simd<sycl::half, kHeadDim> va_h =
+        esimd::simd<float, kHeadDim>(v_b.select<kHeadDim, 1>(0)) * vs0;
+    esimd::simd<sycl::half, kHeadDim> vb_h =
+        esimd::simd<float, kHeadDim>(v_b.select<kHeadDim, 1>(kHeadDim)) * vs1;
+    const uint32_t v_half_base =
+        kKvSlmOff + static_cast<uint32_t>(v_ks * 8) * 256u + static_cast<uint32_t>(v_p) * 32u;
+    ad::pack_store_v_vnni_slm<8>(va_h, vb_h, v_half_base);
+    esimd::barrier();
+
+    if (thr_active) {
+      auto dpas_v8 = [&](uint32_t base_off,
+                         const esimd::simd<sycl::half, kMQ * 16>& ph) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+          const esimd::simd<sycl::half, 128> Bv =
+              esimd::slm_block_load<sycl::half, 128>(base_off + static_cast<uint32_t>(db) * 256u);
+          o_tile[db] = esimd::xmx::dpas<8, kMQ, float>(o_tile[db], Bv, ph);
+        }
+      };
+      dpas_v8(kKvSlmOff, p_lo);
+      if (kv0 + 16 < wg_max_kv) dpas_v8(kKvSlmOff + 8u * 256u, p_hi);
+    }
+    esimd::barrier();
+  }
+
+  ad::prefill_final_norm_store<kHeadDim, kMQ, 8>(o_tile, m_max, l_sum, false, 0.0f, m_thr, valid_q,
+                                                 prm.q_dim, head,
+                                                 static_cast<sycl::half*>(prm.attn_out));
+}
+
 template <KvQuantMode kKvQuant>
 static sycl::event xmx_prefill_forward_impl(sycl::queue& q, ::xedeek::GqaXmxPrefill128Params prm) {
   constexpr bool kKIsQ4 = (kKvQuant == KvQuantMode::kQ4_0);
@@ -544,7 +838,14 @@ static sycl::event xmx_prefill_forward_impl(sycl::queue& q, ::xedeek::GqaXmxPref
 
   return q.parallel_for(
       esimd_lsc::nd_range_1d(num_wgs, kWgThreads), [prm](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        auto st = ad::prefill_init_wg<kHeadDim, kBM, kMQ, 16, kTotalSlmBytes>(item, prm);
+        esimd::slm_init<kTotalSlmBytes>();
+        if constexpr (kKvQuant == KvQuantMode::kQ8_0) {
+          if (prm.q_dim == prm.n_heads * 64) {
+            xmx_prefill_hd64_body(item, prm);
+            return;
+          }
+        }
+        auto st = ad::prefill_init_wg<kHeadDim, kBM, kMQ, 16, 0u>(item, prm);
         auto& [lid, head, kvh, wg_m0, wg_max_kv, m_thr, valid_q, k_nb, v_ks, v_p, m_max, l_sum,
                o_tile, p_offs] = st;
 

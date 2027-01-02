@@ -13,7 +13,7 @@ use xedeek_gpu::{
     AttnKernels, ComputeSink, DeviceArena, DeviceBuffer, DsaIndexerScoresArgs, EventPool,
     FusedQknormRopeKvwriteParams, Gqa256Params, GqaSparseDecode256Params,
     GqaUsmSparseDecode256Params, ImmediateList, KernelCatalog, L0Context, L0Runtime,
-    LayerNormF16Args, NemoChonkKernels, PagedKvBufs, PinnedHostBuffer,
+    LayerNormF16Args, MiscKernels, NemoChonkKernels, PagedKvBufs, PinnedHostBuffer,
 };
 
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
@@ -338,7 +338,7 @@ pub(crate) fn run_dsa_kv_and_indexer_k<S: ComputeSink + ?Sized>(
         .addr();
     let ln = args!(LayerNormF16Args; x: ws.d_idx_k_raw.addr(), w: dsa.idx_k_norm_w.addr(),
         b: dsa.idx_k_norm_b.addr(), out: ik_dst, m: m, dim: id, eps: env.cfg.nemochonk.dsa_idx_norm_eps);
-    Ok(NemoChonkKernels::new(env.catalog).layernorm_f16(sink, &ln, None, &[])?)
+    Ok(MiscKernels::new(env.catalog).layernorm_f16(sink, &ln, None, &[])?)
 }
 
 fn dispatch_dsa_indexer_prep<S: ComputeSink + ?Sized>(
@@ -352,7 +352,7 @@ fn dispatch_dsa_indexer_prep<S: ComputeSink + ?Sized>(
     let (dim, ws) = (env.cfg.hidden_size as i32, *env.ws);
     let ln = args!(LayerNormF16Args; x: x_in.addr(), w: dsa.idx_q_norm_w.addr(),
         b: dsa.idx_q_norm_b.addr(), out: ws.d_idx_q_norm.addr(), m: m, dim: dim, eps: nc_cfg.dsa_idx_norm_eps);
-    NemoChonkKernels::new(env.catalog).layernorm_f16(sink, &ln, None, &[])?;
+    MiscKernels::new(env.catalog).layernorm_f16(sink, &ln, None, &[])?;
     sink.append_barrier()?;
     env.lin(sink, &dsa.idx_wq_b, (ws.d_idx_q_norm, ws.d_idx_q), m)?;
     env.lin(sink, &dsa.idx_weights_proj, (x_in, ws.d_idx_w), m)?;

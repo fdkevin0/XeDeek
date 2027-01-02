@@ -249,7 +249,7 @@ fields = [
 
 [[structs]]
 name = "GqaUsmSparseDecode256Params"
-doc = "152-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`)."
+doc = "160-byte by-value parameter block for dual-source USM sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, q_dim]`." },
@@ -266,6 +266,7 @@ fields = [
   { name = "page_table_h", ty = "const_i32_ptr", doc = "Host USM tier logical-to-physical page table." },
   { name = "row_slots", ty = "const_i32_ptr", doc = "Selected sparse token slots per row." },
   { name = "row_counts", ty = "const_i32_ptr", doc = "Active sparse slot counts per row." },
+  { name = "sinks", ty = "const_f32_ptr", doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`." },
   { name = "out", ty = "ptr", doc = "Output buffer (`attn_out` FP16 for 1-stage, `split_scratch` FP32 for split-S1)." },
   { name = "m", ty = "i32", doc = "Batch token count." },
   { name = "n_heads", ty = "i32", doc = "Number of query heads." },
@@ -279,14 +280,15 @@ fields = [
 
 [[structs]]
 name = "MoeRouter512Stage2Params"
-doc = "144-byte by-value parameter block shared by MoE router Stage-2 Top-K (`M=1` fast, batched, `DeviceHotBatchMeta`, & prefill)."
+doc = "152-byte by-value parameter block shared by unified MoE router Stage-2 Top-K (Softmax, Sigmoid, SigmoidBias, TopPMinK, hot-pack, & `DeviceHotBatchMeta`)."
 by_value = true
 fields = [
   { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[m, hidden]`." },
   { name = "logits_scratch", ty = "const_f32_ptr", doc = "Stage-1 router FP32 logits `[m, num_experts]`." },
+  { name = "score_bias", ty = "const_f32_ptr", doc = "Optional FP32 score-space bias `[num_experts]` (`key = sigmoid(logit) + score_bias`, weights from unbiased `sigmoid(logit)`)." },
   { name = "out_ids", ty = "i32_ptr", doc = "Output selected expert IDs `[m, top_k]`." },
   { name = "out_wts", ty = "f32_ptr", doc = "Output routing weights `[m, top_k]`." },
-  { name = "out_k_eff", ty = "i32_ptr", doc = "Optional output effective-K buffer `[m]`." },
+  { name = "out_k_eff", ty = "i32_ptr", doc = "Optional output effective-K buffer (`[m]` or scalar accumulator when `accum_k_eff != 0`)." },
   { name = "shared_gate_w", ty = "const_ptr", doc = "Optional FP16 shared-expert gate weight `[hidden]`." },
   { name = "mlp_hc_post", ty = "const_f32_ptr", doc = "Optional FP32 MLP HC post weights." },
   { name = "out_shared_hc_post", ty = "f32_ptr", doc = "Optional FP32 scaled shared-expert HC post output." },
@@ -304,8 +306,8 @@ fields = [
   { name = "norm_topk_prob", ty = "u32", doc = "Non-zero to renormalize selected top-K probabilities." },
   { name = "broadcast_mlp_post", ty = "u32", doc = "Non-zero to broadcast row-0 `mlp_hc_post` across batch rows." },
   { name = "route_scale", ty = "f32", doc = "Post-normalization routing weight scale." },
-  { name = "moe_top_p", ty = "f32", doc = "Optional cumulative probability cutoff (`<= 0` disabled)." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+  { name = "moe_top_p", ty = "f32", doc = "Optional cumulative probability cutoff (`>= 1.0` disabled)." },
+  { name = "accum_k_eff", ty = "u32", doc = "Non-zero to atomically accumulate `k_eff` into `out_k_eff[0]` instead of writing `out_k_eff[tok]`." },
 ]
 
 [[structs]]
@@ -832,28 +834,6 @@ fields = [
 ]
 
 [[structs]]
-name = "InklingMoeRouterTopkParams"
-doc = "88-byte by-value parameter block shared by both stages of `launch_inkling_moe_router_topk`."
-by_value = true
-fields = [
-  { name = "x", ty = "const_ptr", doc = "Input FP16 activations `[batch_m, hidden]`." },
-  { name = "router_weight", ty = "const_ptr", doc = "FP16 router weights `[num_experts, hidden]`." },
-  { name = "router_bias", ty = "const_f32_ptr", doc = "Optional FP32 router bias `[num_experts]`." },
-  { name = "logits_scratch", ty = "f32_ptr", doc = "Intermediate FP32 logits `[batch_m, num_experts]`." },
-  { name = "out_expert_ids", ty = "i32_ptr", doc = "Output selected expert IDs `[batch_m, top_k]`." },
-  { name = "out_expert_weights", ty = "f32_ptr", doc = "Output FP32 routing weights `[batch_m, top_k]`." },
-  { name = "k_eff_accum", ty = "i32_ptr", doc = "Optional FP32/INT32 effective-K accumulator." },
-  { name = "num_wgs", ty = "i32", doc = "Stage-1 expert workgroups (`ceil(num_experts / 4)`)." },
-  { name = "num_experts", ty = "i32", doc = "Total routed expert count." },
-  { name = "hidden", ty = "i32", doc = "Hidden dimension." },
-  { name = "k_slice", ty = "i32", doc = "Split-K slice (`hidden / 4`)." },
-  { name = "top_k", ty = "i32", doc = "Top-K experts per token." },
-  { name = "min_k", ty = "i32", doc = "Minimum experts kept under top-p truncation." },
-  { name = "top_p", ty = "f32", doc = "Dynamic top-p probability threshold." },
-  { name = "route_scale", ty = "f32", doc = "Post-normalization routing weight scale." },
-]
-
-[[structs]]
 name = "GdnRestoreReplay36lParams"
 doc = "128-byte by-value parameter block for `launch_gdn_restore_and_replay_36l_impl`."
 by_value = true
@@ -908,31 +888,33 @@ fields = [
 
 [[structs]]
 name = "GqaFlashDecodeParams"
-doc = "104-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm` and `launch_gqa_group_flash_decoding` (`Q8_0`, `Q4_0`, & `K8V4`)."
+doc = "112-byte by-value parameter block shared by `launch_gqa_flash_decoding_slm`, `launch_gqa_group_flash_decoding`, and `launch_gqa_decode_128_split_s1` (head_dim 64 & 128, `Q8_0`/`Q4_0`/`K8V4`, optional SWA window/ring, and optional learned softmax sinks)."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, q_dim]`." },
-  { name = "k_pages", ty = "const_i8_ptr", doc = "Quantized paged K cache storage." },
-  { name = "k_scales", ty = "const_ptr", doc = "FP16 paged K per-head scales." },
-  { name = "v_pages", ty = "const_i8_ptr", doc = "Quantized paged V cache storage." },
-  { name = "v_scales", ty = "const_ptr", doc = "FP16 paged V per-head scales." },
-  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table." },
-  { name = "attn_out", ty = "ptr", doc = "Output FP16 attention tensor `[m, q_dim]`." },
+  { name = "k_pages", ty = "const_i8_ptr", doc = "Quantized paged/ring K cache storage." },
+  { name = "k_scales", ty = "const_ptr", doc = "FP16 paged/ring K per-head scales." },
+  { name = "v_pages", ty = "const_i8_ptr", doc = "Quantized paged/ring V cache storage." },
+  { name = "v_scales", ty = "const_ptr", doc = "FP16 paged/ring V per-head scales." },
+  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table (unused when `swa_ring_cap > 0`)." },
+  { name = "attn_out", ty = "ptr", doc = "Output FP16 attention tensor `[m, q_dim]` or FP32 split scratch." },
   { name = "pos_start_dev", ty = "const_i32_ptr", doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)." },
-  { name = "total_items", ty = "u64", doc = "`m * n_heads` (used by `SPLIT_KV == 1`)." },
+  { name = "sinks", ty = "const_f32_ptr", doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`." },
   { name = "m", ty = "i32", doc = "Batch token count." },
   { name = "pos_start_imm", ty = "i32", doc = "Immediate starting token position." },
   { name = "n_heads", ty = "i32", doc = "Number of query heads." },
   { name = "n_kv_heads", ty = "i32", doc = "Number of KV heads." },
   { name = "gqa_ratio", ty = "i32", doc = "`n_heads / n_kv_heads`." },
-  { name = "q_dim", ty = "i32", doc = "`n_heads * 128`." },
-  { name = "kv_cap", ty = "i32", doc = "Optional ring KV capacity (`0` = unbounded)." },
-  { name = "inv_sqrt_d", ty = "f32", doc = "`1.0f / sqrt(128.0f)`." },
+  { name = "q_dim", ty = "i32", doc = "`n_heads * head_dim` (`head_dim == 64` when `q_dim == n_heads * 64`, else 128)." },
+  { name = "kv_cap", ty = "i32", doc = "Optional KV length cap (`0` = unbounded)." },
+  { name = "swa_window", ty = "i32", doc = "Sliding window span (`0` = full causal)." },
+  { name = "swa_ring_cap", ty = "i32", doc = "SWA ring capacity in tokens (`0` = linear paged)." },
+  { name = "inv_sqrt_d", ty = "f32", doc = "`1.0f / sqrt(head_dim)`." },
 ]
 
 [[structs]]
 name = "GqaSparseDecode256Params"
-doc = "104-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`)."
+doc = "120-byte by-value parameter block for single-tier sparse head_dim=256 GQA decode and split-KV Stage 1 (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, q_dim]`." },
@@ -944,6 +926,7 @@ fields = [
   { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table." },
   { name = "row_slots", ty = "const_i32_ptr", doc = "Selected sparse token slots per row." },
   { name = "row_counts", ty = "const_i32_ptr", doc = "Active sparse slot counts per row." },
+  { name = "sinks", ty = "const_f32_ptr", doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`." },
   { name = "out", ty = "ptr", doc = "Output buffer (`attn_out` FP16 for 1-stage, `split_scratch` FP32 for split-S1)." },
   { name = "m", ty = "i32", doc = "Batch token count." },
   { name = "n_heads", ty = "i32", doc = "Number of query heads." },
@@ -1007,33 +990,6 @@ fields = [
 ]
 
 [[structs]]
-name = "Gqa64SinkParams"
-doc = "112-byte by-value parameter block shared by `launch_gqa64_sink_decode_impl` and `launch_gqa64_sink_prefill`."
-by_value = true
-fields = [
-  { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, q_dim]`." },
-  { name = "k_pages", ty = "const_i8_ptr", doc = "INT8 paged/ring K cache storage." },
-  { name = "k_scales", ty = "const_ptr", doc = "FP16 paged/ring K scales." },
-  { name = "v_pages", ty = "const_i8_ptr", doc = "INT8 paged/ring V cache storage." },
-  { name = "v_scales", ty = "const_ptr", doc = "FP16 paged/ring V scales." },
-  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table." },
-  { name = "sinks", ty = "const_f32_ptr", doc = "Optional FP32 learned softmax sink logits `[n_heads]`." },
-  { name = "out", ty = "ptr", doc = "Output FP16 attention tensor `[m, q_dim]`." },
-  { name = "m", ty = "i32", doc = "Query token count (`1` for decode)." },
-  { name = "pos_start", ty = "i32", doc = "Starting token position (`pos` for decode)." },
-  { name = "n_heads", ty = "i32", doc = "Number of query heads." },
-  { name = "n_kv", ty = "i32", doc = "Number of KV heads." },
-  { name = "gqa_ratio", ty = "i32", doc = "`n_heads / n_kv`." },
-  { name = "q_dim", ty = "i32", doc = "`n_heads * 64`." },
-  { name = "q_wg_tiles", ty = "i32", doc = "Prefill query WG tiles `ceil(m / 64)` (`0` for decode)." },
-  { name = "kv_start", ty = "i32", doc = "Decode window start token index (`0` for prefill)." },
-  { name = "kv_len", ty = "i32", doc = "Decode active KV length `pos + 1` (`0` for prefill)." },
-  { name = "win_len", ty = "i32", doc = "Decode active window length `kv_len - kv_start` (`0` for prefill)." },
-  { name = "swa_window", ty = "i32", doc = "Sliding window span (`0` = full causal)." },
-  { name = "swa_ring_cap", ty = "i32", doc = "SWA ring capacity (`0` = linear paged)." },
-]
-
-[[structs]]
 name = "Dflash2RmsnormF32ToF16Params"
 doc = "40-byte by-value parameter block for `launch_dflash2_rmsnorm_f32_to_f16_fast`."
 by_value = true
@@ -1074,7 +1030,7 @@ fields = [
 
 [[structs]]
 name = "Gqa256Params"
-doc = "104-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`)."
+doc = "112-byte by-value parameter block shared by head_dim=256 dense GQA decode, split-KV Stage 1, and XMX prefill (`Q8_0`/`Q4_0`/`K8V4`) with optional learned softmax sinks."
 by_value = true
 fields = [
   { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, n_heads * 256]`." },
@@ -1085,6 +1041,7 @@ fields = [
   { name = "v_scales", ty = "const_ptr", doc = "FP16 paged V per-head scales." },
   { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table." },
   { name = "pos_start_dev", ty = "const_i32_ptr", doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)." },
+  { name = "sinks", ty = "const_f32_ptr", doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`." },
   { name = "out", ty = "ptr", doc = "Output buffer (`attn_out` FP16 for decode/prefill, `split_scratch` FP32 for split-S1)." },
   { name = "m", ty = "i32", doc = "Batch token count." },
   { name = "pos_start_imm", ty = "i32", doc = "Immediate starting token position (`pos_start` for prefill)." },
@@ -1098,24 +1055,27 @@ fields = [
 
 [[structs]]
 name = "GqaXmxPrefill128Params"
-doc = "88-byte by-value parameter block for head_dim=128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`)."
+doc = "104-byte by-value parameter block for head_dim 64 & 128 XMX causal GQA prefill (`Q8_0`, `Q4_0`, or `K8V4`) with optional SWA window/ring and learned softmax sinks."
 by_value = true
 fields = [
-  { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, n_heads * 128]`." },
-  { name = "k_pages", ty = "const_i8_ptr", doc = "Quantized paged K cache storage." },
-  { name = "k_scales", ty = "const_ptr", doc = "FP16 paged K quantization scales." },
-  { name = "v_pages", ty = "const_i8_ptr", doc = "Quantized paged V cache storage." },
-  { name = "v_scales", ty = "const_ptr", doc = "FP16 paged V quantization scales." },
-  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table." },
-  { name = "attn_out", ty = "ptr", doc = "Output FP16 attention tensor `[m, n_heads * 128]`." },
+  { name = "q_rot", ty = "const_ptr", doc = "Rotated FP16 queries `[m, q_dim]`." },
+  { name = "k_pages", ty = "const_i8_ptr", doc = "Quantized paged/ring K cache storage." },
+  { name = "k_scales", ty = "const_ptr", doc = "FP16 paged/ring K quantization scales." },
+  { name = "v_pages", ty = "const_i8_ptr", doc = "Quantized paged/ring V cache storage." },
+  { name = "v_scales", ty = "const_ptr", doc = "FP16 paged/ring V quantization scales." },
+  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table (unused when `swa_ring_cap > 0`)." },
+  { name = "sinks", ty = "const_f32_ptr", doc = "Optional FP32 learned per-head softmax sink logits `[n_heads]`." },
+  { name = "attn_out", ty = "ptr", doc = "Output FP16 attention tensor `[m, q_dim]`." },
   { name = "m", ty = "i32", doc = "Query token count." },
   { name = "pos_start", ty = "i32", doc = "Starting token position." },
   { name = "n_heads", ty = "i32", doc = "Number of query attention heads." },
   { name = "n_kv_heads", ty = "i32", doc = "Number of KV attention heads." },
   { name = "gqa_ratio", ty = "i32", doc = "`n_heads / n_kv_heads`." },
-  { name = "q_dim", ty = "i32", doc = "`n_heads * 128`." },
+  { name = "q_dim", ty = "i32", doc = "`n_heads * head_dim` (`head_dim == 64` when `q_dim == n_heads * 64`, else 128)." },
   { name = "q_wg_tiles", ty = "i32", doc = "`ceil(m / 64)`." },
-  { name = "inv_sqrt_d", ty = "f32", doc = "`1.0f / sqrt(128.0f)`." },
+  { name = "swa_window", ty = "i32", doc = "Sliding window span (`0` = full causal)." },
+  { name = "swa_ring_cap", ty = "i32", doc = "SWA ring capacity in tokens (`0` = linear paged)." },
+  { name = "inv_sqrt_d", ty = "f32", doc = "`1.0f / sqrt(head_dim)`." },
 ]
 
 [[structs]]
@@ -1224,26 +1184,6 @@ fields = [
   { name = "num_sh_tiles", ty = "i32", doc = "`sh_inter / 16`." },
   { name = "sh_inter", ty = "i32", doc = "Shared-expert intermediate width (`% 16 == 0`)." },
   { name = "m", ty = "i32", doc = "Actual batch token count (`1..=4`)." },
-]
-
-[[structs]]
-name = "NemoChonkRouterParams"
-doc = "72-byte by-value parameter block for `launch_nemochonk_router_topk`."
-by_value = true
-fields = [
-  { name = "x", ty = "const_ptr", doc = "Normalized shortcut FP16 hidden states `[m, hidden]`." },
-  { name = "router_w", ty = "const_ptr", doc = "FP16 router weights `[num_experts, hidden]`." },
-  { name = "router_bias", ty = "const_f32_ptr", doc = "Optional FP32 load-balancing router biases `[num_experts]`." },
-  { name = "out_ids", ty = "i32_ptr", doc = "Output INT32 selected expert IDs `[m, top_k]`." },
-  { name = "out_wts", ty = "f32_ptr", doc = "Output FP32 renormalized routing weights `[m, top_k]`." },
-  { name = "num_experts", ty = "i32", doc = "Total routed experts (`1..=512`)." },
-  { name = "hidden", ty = "i32", doc = "Hidden width (`% 32 == 0`)." },
-  { name = "num_c32", ty = "i32", doc = "`hidden / 32`." },
-  { name = "top_k", ty = "i32", doc = "Active experts per token (`1..=16`)." },
-  { name = "routed_scale", ty = "f32", doc = "Routing weight multiplier." },
-  { name = "bias_in_score_space", ty = "u32", doc = "Non-zero for score-space bias (`sigmoid(z) + b`)." },
-  { name = "m", ty = "i32", doc = "Batch token count." },
-  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
 ]
 
 [[structs]]

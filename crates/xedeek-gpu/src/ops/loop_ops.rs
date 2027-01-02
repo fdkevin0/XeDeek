@@ -11,8 +11,8 @@ use crate::hot_kernels::HotKernel;
 use crate::ops_common::finalize_moe_m1_gu;
 use crate::pack::pod_abi::{
     InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
-    InklingMoeRouterTopkParams, InklingOProjSconvResParams, InklingQrgsKvW4a16Params,
-    MoeDownSconvResParams, MoeM1GateUpParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    InklingOProjSconvResParams, InklingQrgsKvW4a16Params, MoeDownSconvResParams, MoeM1GateUpParams,
+    SwaAttnDecodeParams, SwaAttnVerifyParams,
 };
 use crate::unit::KernelUnit;
 use crate::{define_args, define_kernel_facade, dispatch_kernel, dispatch_pod, ensure_l0_arg};
@@ -460,54 +460,6 @@ impl LoopKernels<'_> {
             esimd(KernelUnit::LoopOps, &["launch_inkling_o_proj_sconv_res"]),
             1d(12, (num_n_tiles + 1) / 2),
             &params
-        )
-    }
-
-    /// Inkling-2-Mini MoE sigmoid router + top-k (+ optional dynamic top-p truncation).
-    pub fn inkling_moe_router_topk<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        p: &InklingMoeRouterTopkParams,
-        batch_m: i32,
-    ) -> L0Result<()> {
-        ensure_l0_arg!(
-            (p.hidden % 256) == 0 && p.num_experts == 128 && p.top_k == 8 && batch_m > 0,
-            "inkling_moe_router_topk invalid dims: E={}, H={}, top_k={}, m={batch_m}",
-            p.num_experts,
-            p.hidden,
-            p.top_k
-        );
-        let (num_wgs, batched) = ((p.num_experts + 3) / 4, batch_m > 1);
-        let k1_tag = if batched {
-            "integral_constantIbLb1EEE"
-        } else {
-            "integral_constantIbLb0EEE"
-        };
-        let params = InklingMoeRouterTopkParams {
-            num_wgs,
-            k_slice: p.hidden / 4,
-            ..*p
-        };
-        let log_b = bytes_2d_i32(batch_m, p.num_experts, 4);
-        dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", k1_tag]),
-            1d(16, batch_m * num_wgs),
-            [pod_struct_raw: &params,
-             acc_r: (params.x, bytes_2d_i32(batch_m, p.hidden, 2), "x"),
-             acc_r: (params.router_weight, 1, "router_weight"),
-             acc_r: (params.router_bias, 1, "router_bias"),
-             acc_w: (params.logits_scratch, log_b, "logits_scratch")]
-        )?;
-        sink.append_barrier()?;
-        dispatch_kernel!(
-            self.0, sink,
-            esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", "nd_itemILi1EEEE0_"]),
-            1d(1, batch_m),
-            [pod_struct_raw: &params,
-             acc_r: (params.logits_scratch, log_b, "logits_scratch"),
-             acc_w: (params.out_expert_ids, bytes_2d_i32(batch_m, p.top_k, 4), "out_expert_ids"),
-             acc_w: (params.out_expert_weights, bytes_2d_i32(batch_m, p.top_k, 4), "out_expert_weights"),
-             acc_rw: (params.k_eff_accum, 4, "k_eff_accum")]
         )
     }
 

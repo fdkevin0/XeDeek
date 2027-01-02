@@ -11,7 +11,7 @@ use xedeek_core::{ModelConfig, ModelFamily};
 use xedeek_engine::compiled::{CompiledProgram, FusedOp, LowerConfig, WsSlot};
 use xedeek_engine::state::StateLayout;
 use xedeek_gpu::{
-    CommandListGraph, CommandQueue, ComputeSink, DeviceBuffer, Gqa64SinkKernels, Gqa64SinkParams,
+    AttnKernels, CommandListGraph, CommandQueue, ComputeSink, DeviceBuffer, GqaFlashDecodeParams,
     KvQuantMode, MiscKernels, PinnedHostBuffer, QkvBiasRopeKvwrite64Params, TypedQ8LinearArgs,
     TypedResidual, W4a16Kernels,
 };
@@ -164,7 +164,7 @@ fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
     let (misc, w4, gqa) = (
         MiscKernels::new(catalog),
         W4a16Kernels::new(catalog),
-        Gqa64SinkKernels::new(catalog),
+        AttnKernels::new(catalog),
     );
     let mut first_norm = true;
     for &op in ops {
@@ -215,8 +215,9 @@ fn emit_compiled_decode_step<S: ComputeSink + ?Sized>(
                 swa_ring_cap,
                 ..
             } => {
-                let p = pod!(Gqa64SinkParams; q_rot = b.act[3].device_addr(), k_pages = b.kv[0].device_addr(), k_scales = b.kv[1].device_addr(), v_pages = b.kv[2].device_addr(), v_scales = b.kv[3].device_addr(), page_table = b.pt.device_addr(), sinks = b.w[5].device_addr(), out = b.act[4].device_addr(), m = 1, pos_start = pos, n_heads = 4, n_kv = 2, swa_window = swa_window, swa_ring_cap = swa_ring_cap);
-                gqa.gqa64_sink_decode(sink, &p, None, &[]).unwrap();
+                let p = pod!(GqaFlashDecodeParams; q_rot = b.act[3].device_addr(), k_pages = b.kv[0].device_addr(), k_scales = b.kv[1].device_addr(), v_pages = b.kv[2].device_addr(), v_scales = b.kv[3].device_addr(), page_table = b.pt.device_addr(), sinks = b.w[5].device_addr(), attn_out = b.act[4].device_addr(), m = 1, pos_start_imm = pos, n_heads = 4, n_kv_heads = 2, q_dim = 4 * 64, swa_window = swa_window, swa_ring_cap = swa_ring_cap);
+                gqa.gqa_flash_decoding(sink, &p, KvQuantMode::Q8_0, None, &[])
+                    .unwrap();
             }
             FusedOp::OProjAddResidual { .. } | FusedOp::MoeBlock { .. } => {
                 let src_idx = if matches!(op, FusedOp::OProjAddResidual { .. }) {

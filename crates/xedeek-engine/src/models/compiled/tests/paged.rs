@@ -734,7 +734,7 @@ fn compiled_hybrid_moe_router512_modes_strict() {
     check_run!(
         h.env,
         h.sgl(1, 12, MoePass::Decode),
-        "gqa_flash_decoding moe_router_stage2_fast_256_m1 moe_gate_up_swiglu",
+        "gqa_flash_decoding moe_router_512_topk_stage2 moe_gate_up_swiglu",
         ""
     );
     check_run!(

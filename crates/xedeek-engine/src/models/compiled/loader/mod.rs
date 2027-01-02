@@ -60,7 +60,7 @@ const STD_KERNEL_UNITS: &[KernelUnit] = &[
     KernelUnit::MoeW4a16,
     KernelUnit::Dflash2,
     KernelUnit::Mxfp4,
-    KernelUnit::Gqa64Sink,
+    KernelUnit::FlashAttn,
 ];
 
 pub(super) fn lin_bytes(dt: TensorDType, rows: usize, cols: usize) -> (usize, usize) {
