@@ -560,7 +560,7 @@ fn mamba2_verify_rollback_plan_and_restore_replay_matches_clean_prefix() {
 
 #[test]
 fn paged_nemotron_h_hot_slices_collect_moe_layers_in_compact_moe_idx_order() {
-    use super::super::ops::dhc_exec::collect_moe_hot_slices;
+    use super::super::exec::collect_moe_hot_slices;
     use crate::moe::HotExpertSlices;
     use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 

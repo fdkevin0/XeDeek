@@ -638,33 +638,7 @@ impl CompiledEngine {
             .prefill_plan
             .checkpoints(prompt_ids.len(), off, prior_lcp, plan, allow_nvme)
         {
-            if self.is_dhc() {
-                self.prefill_dhc_with_hc(
-                    &prompt_ids[off..cp],
-                    off,
-                    false,
-                    false,
-                    |_, _, _| Ok(()),
-                )?;
-            } else {
-                crate::models::causal::run_prefill_chunks(
-                    "CompiledEngine",
-                    &prompt_ids[off..cp],
-                    off,
-                    (self.max_ctx, self.prefill_chunk_m),
-                    false,
-                    false,
-                    |c, p, cl, wl| {
-                        self.forward_chunk_slot(
-                            0,
-                            c,
-                            p,
-                            (cl, wl, false),
-                            crate::moe::MoePass::Prefill,
-                        )
-                    },
-                )?;
-            }
+            self.prefill_slot0(&prompt_ids[off..cp], off, false, false)?;
             self.with_prefix_cache(|e, pc| {
                 if plan.sys_prefix_len > 0 && cp == plan.sys_prefix_len {
                     pc.pin_root_prefix(&prompt_ids[..cp], &[]);

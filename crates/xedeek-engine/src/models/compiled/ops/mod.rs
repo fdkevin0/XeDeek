@@ -3,14 +3,12 @@
 mod attn;
 mod attnres;
 pub(crate) mod dhc;
-pub(crate) mod dhc_exec;
 pub(crate) mod dsa;
 pub(crate) mod ffn;
 pub(crate) mod gdn;
 mod gdp;
 pub(crate) mod mamba2;
 mod mla;
-pub(crate) mod mtp_verify;
 pub(crate) mod ple;
 pub(crate) mod qsa;
 mod wide_res;
@@ -92,6 +90,10 @@ pub(crate) enum CompiledBackend<'a, S: ComputeSink + ?Sized = ImmediateList> {
         &'a mut u64,
         Option<WideProbeCapture<'a>>,
         Option<&'a mut TieredKvDevice>,
+        Option<(
+            &'a mut crate::telemetry::step_metrics::EngineStepTracker,
+            u64,
+        )>,
     ),
     Sink(&'a mut S, Option<MockMoeHook<'a, S>>),
 }
@@ -410,12 +412,13 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
         }
         FusedOp::DhcMoeBlock { layer, .. } => {
             return match backend {
-                CompiledBackend::Live(rt, mx_opt, _, total_lt, ..) => {
+                CompiledBackend::Live(rt, mx_opt, _, total_lt, _, _, tracker) => {
                     **total_lt += ctx.batch.m() as u64;
                     let mx = mx_opt
                         .as_deref_mut()
                         .ok_or_else(|| EngineError::Runtime("missing MoeExecutor".into()))?;
-                    dhc::run_live_dhc_moe(ctx, rt, mx, None, layer as usize)
+                    let tr = tracker.as_mut().map(|(t, b)| (&mut **t, *b));
+                    dhc::run_live_dhc_moe(ctx, rt, mx, tr, layer as usize)
                 }
                 CompiledBackend::Sink(s, _) => {
                     let l = layer as usize;
@@ -445,7 +448,7 @@ pub(crate) fn dispatch_fused_op<S: ComputeSink + ?Sized>(
         }
         FusedOp::DsaAttention(l, di, s, d) => {
             return match backend {
-                CompiledBackend::Live(rt, _, _, _, _, Some(tkv)) => {
+                CompiledBackend::Live(rt, _, _, _, _, Some(tkv), _) => {
                     dsa::dispatch_dsa_attention_live(ctx, rt, tkv, (l, di, s, d))
                 }
                 CompiledBackend::Live(rt, ..) => {

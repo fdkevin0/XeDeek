@@ -93,8 +93,10 @@ pub use model_loader::flash_budget::{
     dhc_block_weight_bytes, estimate_vram_budget, summarize_manifest_dhc, ManifestDhcSummary,
     VramBudgetEstimate, VramBudgetParams, VRAM_ARENA_ALIGN,
 };
-pub use models::compiled::ops::dhc_exec::{LogitReadout, SingleTokenDecodeOpts, SingleTokenPhase};
-pub use models::compiled::{CompiledEngine, CompiledLoadOptions, PrefillParityMode};
+pub use models::compiled::{
+    CompiledEngine, CompiledLoadOptions, LogitReadout, PrefillParityMode, SingleTokenDecodeOpts,
+    SingleTokenPhase,
+};
 pub use moe::{MAX_PCIE_MISSES, PREFILL_CHUNK_M};
 pub use ple::table::{
     compute_ple_global_rows, PleCache, PleCompressedFormat, PleMetaBlob, PleMmapSpan,

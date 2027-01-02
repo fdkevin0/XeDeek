@@ -7,8 +7,8 @@ use xedeek_core::{
     NemoChonkMixerKind,
 };
 use xedeek_gpu::{
-    AttnKernels, DeviceArena, ImmediateList, L0Context, INKLING_ATTNRES_MAX_BLOCKS,
-    INKLING_CROSS_PASS_RANK,
+    AttnKernels, DeviceArena, ImmediateList, L0Context, PinnedHostBuffer,
+    INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK,
 };
 
 use crate::arena_upload::{define_arena_workspace, ArenaLayout};
@@ -33,6 +33,21 @@ use super::{
 };
 
 pub(crate) const NEMOCHONK_PFX_HEADER_BYTES: usize = 48;
+
+/// Host Top-K staging scratch shared by batched `M = B` decode and `M = 2..=8` verify.
+pub(crate) struct BatchDecodeScratch {
+    pub(crate) h_topk_vals: PinnedHostBuffer,
+    pub(crate) h_topk_ids: PinnedHostBuffer,
+}
+
+impl BatchDecodeScratch {
+    pub(crate) fn alloc(ctx: &L0Context, topk_bytes: usize) -> Result<Self, EngineError> {
+        Ok(Self {
+            h_topk_vals: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
+            h_topk_ids: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
+        })
+    }
+}
 /// Fixed per-query KV tile width for `d_idx_scores` at max prefill chunk (`128 * 8192 * 4 = 4 MiB`).
 ///
 /// Keeps `d_idx_scores` strictly `O(1)` across all `max_ctx` (`16K`..`1M+`), while `m == 1` decode

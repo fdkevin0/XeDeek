@@ -8,6 +8,7 @@ mod budget;
 mod dc_box;
 pub(crate) mod exec;
 pub(crate) mod loader;
+pub(crate) mod mtp_verify;
 pub(crate) mod ops;
 pub(crate) mod prefix_host;
 pub mod program;
@@ -25,8 +26,8 @@ use xedeek_core::arch::{AttnWindow, LayerPlan, ResidualSpec, ScheduleSpec, Token
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig};
 use xedeek_gpu::{
-    DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime, PagedKvBufs, PinnedHostBuffer,
-    INKLING_SCONV_RING_SLOTS,
+    CommandListGraph, CommandQueue, DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime,
+    PagedKvBufs, PinnedHostBuffer, INKLING_SCONV_RING_SLOTS,
 };
 use xedeek_model_io::PleRamQuant;
 use xedeek_runtime::api::{MultimodalEmbedding, MultimodalSpanKey};
@@ -67,10 +68,8 @@ pub use crate::gdn::gdn_slot_state_bytes;
 pub(crate) use dc_box::CompiledSparseOverride;
 pub(crate) use dc_box::{plan_zero_host_kv_window, SparseOverrideSource};
 pub use dc_box::{CompiledDcBoxState, MlaDcBoxSelection};
-pub use exec::{CompiledGraphReplay, GraphReplayPolicy, ReplayPath};
 pub(crate) use ops::dhc::PackedMoeLayerWeights;
 pub use ops::dhc::{DynamicHcDeviceWeights, HcLayerWeights, PrefillParityMode};
-pub(crate) use ops::dhc_exec::BatchDecodeScratch;
 pub(crate) use ops::gdn::GdnVerifyMode;
 pub(crate) use ops::mamba2::{mamba2_layer_state_bytes, Mamba2LayerWeights};
 pub use ops::qsa::QsaLayerDeviceWeights;
@@ -124,6 +123,150 @@ pub(crate) const INKLING_UNPADDED_VOCAB: usize = 200_058;
 pub(crate) const INKLING_MAX_MOE_GROUPS: usize = 384;
 pub(crate) const ATTNRES_IO_OUT_OFF: usize = COMPILED_PREFILL_CHUNK_M * 4;
 pub(crate) const ATTNRES_IO_KEFF_OFF: usize = (COMPILED_PREFILL_CHUNK_M + 1) * 4;
+
+/// Policy for Level Zero mutable [`CommandListGraph`] replay on `M == 1` pure-GPU decode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GraphReplayPolicy {
+    /// Always submit directly to `ImmediateList`.
+    Disabled,
+    /// Select the empirically fastest safe transport (direct `ImmediateList` on Arc A770).
+    #[default]
+    Auto,
+    /// Force live `MutableCmdListExp` record -> POD arg patch -> replay on eligible `M == 1` steps.
+    Force,
+}
+
+impl GraphReplayPolicy {
+    /// Returns `true` when `forward_chunk_slot` should actively use mutable graph replay.
+    #[inline]
+    #[must_use]
+    pub const fn should_replay_live(self) -> bool {
+        matches!(self, Self::Force)
+    }
+}
+
+/// Level Zero [`CommandListGraph`] decode-step recording and replay manager for [`CompiledEngine`].
+#[derive(Default)]
+pub struct CompiledGraphReplay {
+    policy: GraphReplayPolicy,
+    pub(crate) graph: Option<CommandListGraph>,
+    pub(crate) fallback_queue: Option<CommandQueue>,
+    pub(crate) recorded_key: Option<(usize, usize)>,
+    pub(crate) recorded_slot_lm: Option<(usize, CompiledLmMode)>,
+    pub(crate) patches: Vec<MutableDecodePatch>,
+}
+
+impl CompiledGraphReplay {
+    /// Creates an empty, unrecorded [`CompiledGraphReplay`] state (`0 B` overhead until used).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_policy(GraphReplayPolicy::Auto)
+    }
+    /// Creates an empty [`CompiledGraphReplay`] state with explicit [`GraphReplayPolicy`].
+    #[must_use]
+    pub const fn with_policy(policy: GraphReplayPolicy) -> Self {
+        args!(Self; policy: policy, graph: None, fallback_queue: None, recorded_key: None, recorded_slot_lm: None, patches: Vec::new())
+    }
+    /// Active [`GraphReplayPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> GraphReplayPolicy {
+        self.policy
+    }
+    /// Updates [`GraphReplayPolicy`] and invalidates any cached graph if disabled.
+    pub fn set_policy(&mut self, policy: GraphReplayPolicy) {
+        self.policy = policy;
+        if !policy.should_replay_live() {
+            self.invalidate();
+        }
+    }
+    /// Returns the currently recorded `(slot, pos)` key if a closed graph is cached.
+    #[must_use]
+    pub const fn recorded_key(&self) -> Option<(usize, usize)> {
+        self.recorded_key
+    }
+    /// Number of kernel launches recorded inside the cached graph (`0` if unrecorded).
+    #[must_use]
+    pub fn launch_count(&self) -> usize {
+        self.graph
+            .as_ref()
+            .map_or(0, CommandListGraph::launch_count)
+    }
+    /// Invalidates any cached recorded graph key and mutable patch descriptors.
+    pub fn invalidate(&mut self) {
+        (self.recorded_key, self.recorded_slot_lm) = (None, None);
+        self.patches.clear();
+    }
+}
+
+/// Level Zero graph replay transport actually executed by [`CompiledEngine::replay_decode_step_graph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayPath {
+    /// Replayed via `zeCommandListImmediateAppendCommandListsExp` on the immediate list.
+    ImmediateExp,
+    /// Replayed via `zeCommandQueueExecuteCommandLists` fallback queue.
+    CommandQueue,
+}
+
+/// Output readout mode for single-token forward (`M=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogitReadout {
+    /// Skip LM head and synchronize state updates only.
+    Skip,
+    /// Compute LM head and return argmax token ID only.
+    ArgmaxOnly,
+    /// Compute LM head and return both argmax token ID and full FP32 logits.
+    FullLogits,
+}
+
+impl LogitReadout {
+    /// Derives [`LogitReadout`] from `(compute_logits, want_logits)`.
+    #[must_use]
+    pub const fn from_flags(compute_logits: bool, want_logits: bool) -> Self {
+        match (compute_logits, want_logits) {
+            (false, _) => Self::Skip,
+            (true, true) => Self::FullLogits,
+            (true, false) => Self::ArgmaxOnly,
+        }
+    }
+}
+
+/// Execution phase for single-token forward (`M=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleTokenPhase {
+    /// Autoregressive decode step.
+    Decode,
+    /// Single-token prompt prefill step.
+    Prefill,
+}
+
+/// Typed options for [`CompiledEngine::forward_dhc_single_token_slot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingleTokenDecodeOpts {
+    /// LM-head readout mode.
+    pub readout: LogitReadout,
+    /// Decode vs single-token prefill phase.
+    pub phase: SingleTokenPhase,
+    /// Whether async EPLB hot/cold expert promotions are permitted.
+    pub allow_eplb: bool,
+}
+
+impl SingleTokenDecodeOpts {
+    /// Decode options with EPLB enabled and optional full FP32 logits.
+    #[must_use]
+    pub const fn decode(want_logits: bool) -> Self {
+        args!(Self; readout: LogitReadout::from_flags(true, want_logits), phase: SingleTokenPhase::Decode, allow_eplb: true)
+    }
+    /// Greedy decode options (`argmax` only, EPLB enabled).
+    #[must_use]
+    pub const fn decode_greedy() -> Self {
+        Self::decode(false)
+    }
+    /// Single-token prefill options (`allow_eplb = false`).
+    #[must_use]
+    pub const fn prefill(compute_logits: bool, want_logits: bool) -> Self {
+        args!(Self; readout: LogitReadout::from_flags(compute_logits, want_logits), phase: SingleTokenPhase::Prefill, allow_eplb: false)
+    }
+}
 
 /// Cumulative MoE routing and EPLB residency statistics.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1065,7 +1208,6 @@ pub(crate) struct CompiledStatePlanes {
 
 pub(crate) struct CompiledMoeState {
     pub(crate) exec: Option<MoeExecutor>,
-    pub(crate) layer_indices: Vec<usize>,
     pub(crate) top_p: f32,
     pub(crate) min_k: i32,
     pub(crate) total_layer_tokens: u64,

@@ -40,11 +40,10 @@ use crate::EngineError;
 
 use super::attnres::ATTNRES_KERNEL_UNITS;
 use super::ops::dhc::HcLayerWeights;
-use super::ops::dhc_exec::BatchDecodeScratch;
 use super::program::{plan_to_compiled_config, CompiledPlanMeta};
 use super::{
     args, compiled_ws_spec_full, compiled_ws_spec_wide_res, compiled_ws_spec_with_flags,
-    plan_zero_host_kv_window, AttnResRuntime, ChannelMixerWeights, CompiledCacheState,
+    plan_zero_host_kv_window, AttnResRuntime, BatchDecodeScratch, CompiledCacheState,
     CompiledDcBoxState, CompiledEngine, CompiledGraphReplay, CompiledKvStore, CompiledLayerWeights,
     CompiledLoadOptions, CompiledMoeState, CompiledProgram, CompiledSlotState, CompiledSpecState,
     CompiledStatePlanes, CompiledWsSlices, DhcFinalWeights, EmbeddedMtpState, LowerConfig,
@@ -770,20 +769,6 @@ impl CompiledEngine {
                 .map_or(0, DenseNvfp4SeqBuf::vram_bytes)
             + kv_b
             + parts.lm_head.as_ref().map_or(0, LmHeadDevice::vram_bytes);
-        let moe_layer_indices = parts
-            .layers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, l)| {
-                matches!(
-                    l.channel_mixer,
-                    ChannelMixerWeights::Moe(_)
-                        | ChannelMixerWeights::LatentMoe(_)
-                        | ChannelMixerWeights::PackedMoe(_)
-                )
-                .then_some(i)
-            })
-            .collect();
         let bitmask_staging = crate::lm_head::GpuBitmaskStaging::new(&ctx);
         let mut engine = args!(Self;
             model_name: model_name, model_dir: model_path.to_path_buf(),
@@ -801,7 +786,7 @@ impl CompiledEngine {
             h_ple_emb: h_ple_emb, h_out_tok: h_out_tok, h_logits: h_logits, lbl_ws: None,
             batch_scratch: parts.batch_scratch, bitmask_staging: bitmask_staging, gdn_rec_alt: None, gdn_rec_swapped: false,
             slot_tok_hist: vec![[0, 0]; max_slots],
-            moe: args!(CompiledMoeState; exec: parts.moe_exec, layer_indices: moe_layer_indices, top_p: moe_top_p,
+            moe: args!(CompiledMoeState; exec: parts.moe_exec, top_p: moe_top_p,
                 min_k: moe_min_k as i32, total_layer_tokens: 0, hot_order_path: parts.hot_order_path),
             cache: args!(CompiledCacheState; nvme_cache: nvme_cache, eagle3_nvme: None, h_nvme_stage: h_nvme_stage,
                 h_gdp_ckpt_stage: None, dc_box: dc_box, radix_prefix: crate::prefix_cache::radix::RadixPrefixTree::default(),
