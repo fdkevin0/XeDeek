@@ -18,7 +18,6 @@ use crate::causal_target::{
 use crate::kv::{KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
-use crate::models::causal::run_prefill_chunks;
 use crate::moe::{MoePass, PREFILL_CHUNK_M};
 use crate::prefix_cache::state_l1::{StateArenaL1Cache, StateL1RestorePlan};
 use crate::state::SnapshotMask;
@@ -26,12 +25,11 @@ use crate::telemetry::op_profiler::{OpClass, NUM_OP_CLASSES};
 use crate::telemetry::step_metrics::{EngineStepTracker, StepEvent};
 use crate::EngineError;
 
-use super::ops::dhc_exec::SingleTokenDecodeOpts;
 use super::{
     args, AttnResGlobals, AttnResLayerWeights, ChannelMixerWeights, CompiledAttnWindow,
     CompiledDcBoxState, CompiledEngine, CompiledKvStore, CompiledLayerWeights, CompiledProgram,
-    DenseMlpWeights, DynamicHcDeviceWeights, GdnSpecRollback, MoeLayerWeights, TokenMixerWeights,
-    MLA_KV_BYTES_PER_TOK_LAYER,
+    DenseMlpWeights, DynamicHcDeviceWeights, GdnSpecRollback, MoeLayerWeights,
+    SingleTokenDecodeOpts, TokenMixerWeights, MLA_KV_BYTES_PER_TOK_LAYER,
 };
 
 const L1_STAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -535,11 +533,7 @@ impl CausalTarget for CompiledEngine {
         pos: usize,
         wl: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        if self.is_dhc() {
-            self.forward_dhc_single_token_slot(0, tok, pos, SingleTokenDecodeOpts::decode(wl))
-        } else {
-            self.forward_chunk_slot(0, &[tok], pos, (true, wl, false), MoePass::Decode)
-        }
+        self.forward_chunk_slot(0, &[tok], pos, (true, wl, false), MoePass::Decode)
     }
     fn verify_batch_topk64(
         &mut self,
@@ -575,7 +569,7 @@ impl CausalTarget for CompiledEngine {
         measured_d2d_bw_gb_s: f64,
     ) -> Result<Option<crate::telemetry::op_profiler::OpProfileReport>, EngineError> {
         if batch_m > 1 && self.is_dhc() {
-            let mut vws = super::ops::mtp_verify::VerifyWorkspace::new();
+            let mut vws = super::mtp_verify::VerifyWorkspace::new();
             vws.ensure_allocated(self)?;
             let rep = crate::causal_target::profile_causal_target_ops_with(
                 self,
@@ -588,7 +582,13 @@ impl CausalTarget for CompiledEngine {
                 |t| &mut t.runtime,
                 Self::compute_op_bytes_per_tok,
                 |t, ws, b, p, v, i| {
-                    t.verify_batch_core(ws, b, p, crate::lm_head::BatchLmOut::TopK64(v, i))
+                    t.verify_batch_core(
+                        ws,
+                        b,
+                        (p, 0),
+                        None,
+                        crate::lm_head::BatchLmOut::TopK64(v, i),
+                    )
                 },
                 Self::verify_commit,
             )?;
@@ -606,7 +606,9 @@ impl CausalTarget for CompiledEngine {
                 measured_d2d_bw_gb_s,
                 |t| &mut t.runtime,
                 Self::compute_op_bytes_per_tok,
-                |t, (), b, p, v, i| t.forward_wide_verify_topk64(b, p, v, i),
+                |t, (), b, p, v, i| {
+                    t.forward_wide_verify_topk64_masked(b, p, 0, &mut |_| None, v, i)
+                },
                 |_t, (), _m| Ok(()),
             )
             .map(Some);
@@ -631,24 +633,7 @@ impl CausalTarget for CompiledEngine {
         compute_last: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        if self.is_dhc() {
-            return self.prefill_dhc_with_hc(
-                prompt_ids,
-                pos_start,
-                compute_last,
-                want_logits,
-                |_, _, _| Ok(()),
-            );
-        }
-        run_prefill_chunks(
-            "CompiledEngine",
-            prompt_ids,
-            pos_start,
-            (self.max_ctx, self.prefill_chunk_m),
-            compute_last,
-            want_logits,
-            |c, p, cl, wl| self.forward_chunk_slot(0, c, p, (cl, wl, false), MoePass::Prefill),
-        )
+        self.prefill_slot0(prompt_ids, pos_start, compute_last, want_logits)
     }
 
     fn prefill_chunk_slot(
@@ -700,16 +685,14 @@ impl CausalTarget for CompiledEngine {
         out_topk_vals: &mut [f32],
         out_topk_ids: &mut [i32],
     ) -> Result<bool, EngineError> {
-        self.run_with_step_delta(&[0], false, 0, |e| {
-            e.forward_single_decode_masked_topk64(
-                tok,
-                pos,
-                prepare_mask,
-                out_topk_vals,
-                out_topk_ids,
-            )
-        })?;
-        Ok(true)
+        self.prefill_chunk_slot_masked_topk64(
+            0,
+            &[tok],
+            pos,
+            prepare_mask,
+            out_topk_vals,
+            out_topk_ids,
+        )
     }
 
     fn decode_batch_topk64(
@@ -720,9 +703,14 @@ impl CausalTarget for CompiledEngine {
         out_topk_vals: &mut [f32],
         out_topk_ids: &mut [i32],
     ) -> Result<(), EngineError> {
-        self.run_with_step_delta(slots, false, 0, |e| {
-            e.forward_batch_decode(slots, tokens, positions, out_topk_vals, out_topk_ids)
-        })
+        self.decode_batch_topk64_masked(
+            slots,
+            tokens,
+            positions,
+            &mut |_| None,
+            out_topk_vals,
+            out_topk_ids,
+        )
     }
 
     fn decode_batch_topk64_masked(

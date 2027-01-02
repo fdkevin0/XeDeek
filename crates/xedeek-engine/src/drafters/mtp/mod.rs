@@ -19,9 +19,8 @@ use crate::causal_target::{
     SpeculativeStats, MAX_VERIFY_M,
 };
 use crate::lm_head::BatchLmOut;
-use crate::models::compiled::ops::dhc_exec::SingleTokenDecodeOpts;
-use crate::models::compiled::ops::mtp_verify::{VerifyWorkspace, GPU_VERIFY_TOPK};
-use crate::models::compiled::CompiledEngine;
+use crate::models::compiled::mtp_verify::{VerifyWorkspace, GPU_VERIFY_TOPK};
+use crate::models::compiled::{CompiledEngine, SingleTokenDecodeOpts};
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
     copy_recent_window, ms_since, prefill_tail_len, run_draft_backend,
@@ -503,7 +502,8 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
             self.model.verify_batch_core(
                 self.vws,
                 batch,
-                pos,
+                (pos, 0),
+                None,
                 BatchLmOut::Argmax(&mut am[..batch.len()]),
             )?;
             for (i, &id) in am[..batch.len()].iter().enumerate() {
@@ -511,8 +511,13 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
             }
             Ok(())
         } else {
-            self.model
-                .verify_batch_core(self.vws, batch, pos, BatchLmOut::TopK64(vvals, vids))
+            self.model.verify_batch_core(
+                self.vws,
+                batch,
+                (pos, 0),
+                None,
+                BatchLmOut::TopK64(vvals, vids),
+            )
         }
     }
 
@@ -526,14 +531,12 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
         vvals: &mut [f32],
         vids: &mut [i32],
     ) -> Result<(), EngineError> {
-        self.model.verify_batch_core_masked(
+        self.model.verify_batch_core(
             self.vws,
             batch,
-            pos,
-            skip_lm_rows,
-            prepare_mask,
-            vvals,
-            vids,
+            (pos, skip_lm_rows),
+            Some(prepare_mask),
+            BatchLmOut::TopK64(vvals, vids),
         )
     }
 
@@ -558,7 +561,7 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
             let chunk = &tokens[off..end];
             let is_last = end == tokens.len();
             if is_last {
-                self.model.prefill_dhc_chunk_slot_masked_topk64(
+                self.model.forward_chunk_slot_masked_topk64(
                     0,
                     chunk,
                     pos_start + off,
@@ -567,8 +570,13 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
                     out_ids,
                 )?;
             } else {
-                self.model
-                    .prefill_dhc_chunk_slot(0, chunk, pos_start + off, false, false)?;
+                self.model.forward_chunk_slot(
+                    0,
+                    chunk,
+                    pos_start + off,
+                    (false, false, false),
+                    crate::moe::MoePass::Prefill,
+                )?;
             }
             if self.mtp.remaining_ctx() >= chunk.len() {
                 if off > 0 {
@@ -608,7 +616,7 @@ impl SpecSession for EmbeddedMtpBackend<'_> {
         out_ids: &mut [i32],
     ) -> Result<bool, EngineError> {
         self.model.wait_pending_moe_promo()?;
-        self.model.forward_dhc_batch_decode_masked(
+        self.model.forward_batch_decode_masked(
             &[0],
             &[cur_tok],
             &[pos],

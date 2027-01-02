@@ -1314,7 +1314,8 @@ impl SpecSession for (&mut CompiledEngine, CompiledMtpState) {
         vv: &mut [f32],
         vi: &mut [i32],
     ) -> Result<(), EngineError> {
-        self.0.forward_wide_verify_topk64(b, p, vv, vi)
+        self.0
+            .forward_wide_verify_topk64_masked(b, p, 0, &mut |_| None, vv, vi)
     }
     fn verify_batch_masked(
         &mut self,

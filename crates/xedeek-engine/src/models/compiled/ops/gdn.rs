@@ -11,6 +11,7 @@ use crate::causal_target::{upload_buf, MAX_VERIFY_M};
 use crate::gdn::{
     dispatch_gdn_core, gdn_layer_state_bytes, GdnDispatchEnv, GdnRecurrentMode, GdnStepArgs,
 };
+use crate::moe::MoePass;
 use crate::telemetry::op_profiler::{
     OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT, OP_TAG_GDN_SNAPSHOT,
 };
@@ -59,7 +60,7 @@ pub(crate) fn encode_gdn_replay_layer_ptrs(
 
 pub(crate) struct GdnSpecRollback {
     pub(crate) d_conv_snap: DeviceBuffer,
-    pub(crate) d_rec_snap: DeviceBuffer,
+    pub(crate) d_rec_snap: Option<DeviceBuffer>,
     pub(crate) d_replay_qkv: DeviceBuffer,
     pub(crate) d_replay_a: DeviceBuffer,
     pub(crate) d_replay_b: DeviceBuffer,
@@ -73,15 +74,19 @@ impl GdnSpecRollback {
         cfg: &ModelConfig,
         layers: &[CompiledLayerWeights],
         num_gdn: usize,
+        alloc_rec: bool,
     ) -> Result<Self, EngineError> {
         let (qkv, vh, (c1, r1)) = (
             cfg.gdn_qkv_dim() as usize,
             cfg.mixer.gdn_num_v_heads as usize,
             gdn_layer_state_bytes(cfg),
         );
+        let rec = alloc_rec
+            .then(|| DeviceBuffer::alloc_aligned(ctx, num_gdn * r1))
+            .transpose()?;
         Ok(args!(Self;
             d_conv_snap: DeviceBuffer::alloc_aligned(ctx, num_gdn * c1)?,
-            d_rec_snap: DeviceBuffer::alloc_aligned(ctx, num_gdn * r1)?,
+            d_rec_snap: rec,
             d_replay_qkv: DeviceBuffer::alloc_aligned(ctx, num_gdn * MAX_VERIFY_M * qkv * 2)?,
             d_replay_a: DeviceBuffer::alloc_aligned(ctx, num_gdn * MAX_VERIFY_M * vh * 2)?,
             d_replay_b: DeviceBuffer::alloc_aligned(ctx, num_gdn * MAX_VERIFY_M * vh * 2)?,
@@ -91,7 +96,6 @@ impl GdnSpecRollback {
     pub(crate) fn vram_bytes(&self) -> u64 {
         [
             &self.d_conv_snap,
-            &self.d_rec_snap,
             &self.d_replay_qkv,
             &self.d_replay_a,
             &self.d_replay_b,
@@ -99,7 +103,8 @@ impl GdnSpecRollback {
         ]
         .iter()
         .map(|b| b.len() as u64)
-        .sum()
+        .sum::<u64>()
+            + self.d_rec_snap.as_ref().map_or(0, |b| b.len() as u64)
     }
 }
 
@@ -149,10 +154,12 @@ pub(crate) fn dispatch_gdn_recurrent<S: ComputeSink + ?Sized>(
     );
     let (replay_qkv, a_dst, b_dst) =
         if let (true, Some(rb)) = (ctx.record_gdn_replay, ctx.spec_rollback.as_deref_mut()) {
-            let (qo, ao) = (
-                g_idx * MAX_VERIFY_M * gqkv * 2,
-                (g_idx * MAX_VERIFY_M * gvh * 2) as u64,
-            );
+            let rrow = match ctx.moe_pass {
+                MoePass::VerifyAt(r) => r,
+                _ => 0,
+            };
+            let row0 = g_idx * MAX_VERIFY_M + rrow;
+            let (qo, ao) = (row0 * gqkv * 2, (row0 * gvh * 2) as u64);
             (
                 Some(rb.d_replay_qkv.typed_subslice_mut::<u16>(qo, m * gqkv)?),
                 rb.d_replay_a.device_addr() + ao,
@@ -163,7 +170,7 @@ pub(crate) fn dispatch_gdn_recurrent<S: ComputeSink + ?Sized>(
         };
     let rec_mode = if is_dhc {
         match ctx.dhc_exec.gdn_verify_mode {
-            Some(GdnVerifyMode::PingPongM2) => {
+            Some(m @ (GdnVerifyMode::PingPongM2 | GdnVerifyMode::PingPongBatched)) => {
                 let primary = ctx
                     .state_arena
                     .slice(rec_id, 0)
@@ -176,22 +183,11 @@ pub(crate) fn dispatch_gdn_recurrent<S: ComputeSink + ?Sized>(
                 } else {
                     (primary, alt)
                 };
-                GdnRecurrentMode::PingPongM2(s, d)
-            }
-            Some(GdnVerifyMode::PingPongBatched) => {
-                let primary = ctx
-                    .state_arena
-                    .slice(rec_id, 0)
-                    .ok_or_else(|| EngineError::Runtime("GDN slot 0 OOB".into()))?
-                    .addr()
-                    + rec_off;
-                let alt = ctx.gdn_rec_alt_addr + rec_off;
-                let (s, d) = if ctx.gdn_rec_swapped {
-                    (alt, primary)
+                if m == GdnVerifyMode::PingPongM2 {
+                    GdnRecurrentMode::PingPongM2(s, d)
                 } else {
-                    (primary, alt)
-                };
-                GdnRecurrentMode::PingPongBatched(s, d)
+                    GdnRecurrentMode::PingPongBatched(s, d)
+                }
             }
             _ if ctx.dhc_exec.use_chunked_gdn => GdnRecurrentMode::Chunked,
             _ => GdnRecurrentMode::Standard,
@@ -202,42 +198,48 @@ pub(crate) fn dispatch_gdn_recurrent<S: ComputeSink + ?Sized>(
         GdnRecurrentMode::Standard
     };
     let (ws, n) = (*ctx.ws, slots.len());
-    let (d_src, d_acc) = (ws_slot(&ws, src), ws_slot(&ws, acc));
-    let gate_type = match ctx.cfg.mixer.gdn_gate_type {
-        AttnGateType::None => AttnGateType::Swish,
-        o => o,
+    let sa = args!(GdnStepArgs; replay_qkv: replay_qkv, a_dst: a_dst, b_dst: b_dst, conv_states: &cs[..n], rec_states: &rs[..n],
+        positions: &pos[..n], step_m: step_m, use_fused_ab_conv: is_dhc && ctx.dhc_exec.use_fused_ab_conv, rec_mode: rec_mode);
+    let (d_src, gate_type) = if is_dhc {
+        (ws.d_norm, ctx.cfg.effective_gdn_gate_type())
+    } else {
+        (
+            ws_slot(&ws, src),
+            match ctx.cfg.mixer.gdn_gate_type {
+                AttnGateType::None => AttnGateType::Swish,
+                o => o,
+            },
+        )
     };
     let mut env = args!(GdnDispatchEnv; catalog: ctx.catalog, cfg: ctx.cfg, weight_arena: ctx.weight_arena, ws_arena: ctx.ws_arena,
         ws: [d_src, ws.d_gdn_qkv, ws.d_gdn_qkv_conv, ws.d_gdn_z, ws.d_gdn_out], gate_type: gate_type,
         profile_tags: Some([OP_TAG_GDN_QKV_Z, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_RECURRENT]));
-    let sa = args!(GdnStepArgs; replay_qkv: replay_qkv, a_dst: a_dst, b_dst: b_dst, conv_states: &cs[..n], rec_states: &rs[..n],
-        positions: &pos[..n], step_m: step_m, use_fused_ab_conv: is_dhc && ctx.dhc_exec.use_fused_ab_conv, rec_mode: rec_mode);
     let m_i32 = dispatch_gdn_core(&mut env, sink, &gdn_w, sa)?;
     sink.append_barrier()?;
     sink.set_profile_tag(OP_TAG_GDN_OUT);
     if is_dhc {
         let l = layer as usize;
-        let attn_hc = ctx.dhc_hc[l][0];
+        let ahc = ctx.dhc_hc[l][0];
         let fuse = dhc_mixer_fuses_hc(ctx.cfg, &ctx.layers[l], ctx.dhc_exec.allow_fuse_hc);
-        let fuse_hc = (fuse, attn_hc.post_addr(ws.d_hc_post), attn_hc.post_stride());
-        dispatch_linear_or_hc_inject(
+        let hc = (fuse, ahc.post_addr(ws.d_hc_post), ahc.post_stride());
+        return dispatch_linear_or_hc_inject(
             (ctx.catalog, ctx.weight_arena, ctx.ws_arena, &ws),
             sink,
             ws.d_gdn_out,
             &gdn_w.out,
             m_i32,
-            fuse_hc,
-        )
-    } else {
-        Ok(gdn_w.out.linear_f16_residual(
-            ctx.catalog,
-            sink,
-            ctx.weight_arena,
-            ctx.ws_arena,
-            (ws.d_gdn_out, d_acc, Some(d_acc)),
-            m_i32,
-        )?)
+            hc,
+        );
     }
+    let d_acc = ws_slot(&ws, acc);
+    Ok(gdn_w.out.linear_f16_residual(
+        ctx.catalog,
+        sink,
+        ctx.weight_arena,
+        ctx.ws_arena,
+        (ws.d_gdn_out, d_acc, Some(d_acc)),
+        m_i32,
+    )?)
 }
 
 pub(crate) fn dispatch_snapshot_gdn_slot0<S: ComputeSink + ?Sized>(

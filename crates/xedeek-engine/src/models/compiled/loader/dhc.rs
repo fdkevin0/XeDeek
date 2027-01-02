@@ -55,11 +55,11 @@ use crate::EngineError;
 use super::super::ops::dhc::{
     DynamicHcDeviceWeights, HcLayerWeights, PackedMoeLayerWeights, PrefillParityMode,
 };
-use super::super::ops::dhc_exec::BatchDecodeScratch;
 use super::super::ops::qsa::{QsaLayerDeviceWeights, TieredKvDevice};
 use super::super::{
-    alloc_dhc_workspace, args, ChannelMixerWeights, CompiledKvStore, CompiledLayerWeights,
-    CompiledLoadOptions, DhcFinalWeights, TokenMixerWeights, MAX_COMPILED_BATCH_SIZE,
+    alloc_dhc_workspace, args, BatchDecodeScratch, ChannelMixerWeights, CompiledKvStore,
+    CompiledLayerWeights, CompiledLoadOptions, DhcFinalWeights, TokenMixerWeights,
+    MAX_COMPILED_BATCH_SIZE,
 };
 use super::{BackendParts, LoadCtx};
 
