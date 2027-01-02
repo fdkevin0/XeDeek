@@ -24,9 +24,11 @@ xedeek pull ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS    # 256/256 experts 
 xedeek pull ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q3_K_XXS   # 256/256 experts in 12.4–13.0 GiB VRAM (85.3/90.4 tok/s Pure/MTP)
 ```
 
-Or run the zero-UMD distroless container directly (`ghcr.io/fdkevin0/xedeek`, no Intel userspace GPU drivers or Python; see [OCI Container](docs/WORKFLOWS.md#oci-container-zero-umd-direct-xe)):
+Or install a native `.deb` / `.rpm` package from [GitHub Releases](https://github.com/fdkevin0/XeDeek/releases) (installs `/usr/bin/xedeek` and `/usr/lib/systemd/user/xedeek.service`, glibc >= 2.35), or run the zero-UMD distroless container directly (`ghcr.io/fdkevin0/xedeek`, no Intel userspace GPU drivers or Python; see [OCI Container](docs/WORKFLOWS.md#oci-container-zero-umd-direct-xe)):
 
 ```bash
+sudo apt install ./xedeek_<ver>_amd64.deb      # Debian / Ubuntu
+sudo dnf install ./xedeek-<ver>-1.x86_64.rpm   # Fedora / RHEL / openSUSE
 docker run --device=/dev/dri -p 8080:8080 ghcr.io/fdkevin0/xedeek
 ```
 

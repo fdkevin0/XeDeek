@@ -14,7 +14,7 @@ use futures_core::Stream;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use xedeek_frontend::tokenizer::{trim_ws, ChatStreamOutput, ChatStreamParser};
+use xedeek_frontend::tokenizer::{trim_ws, ChatStreamOutput, ChatStreamParser, ParsedToolCall};
 
 pub(crate) struct EventStream {
     batches: mpsc::Receiver<Vec<Event>>,
@@ -476,46 +476,6 @@ impl SseQueue {
     }
 }
 
-pub(crate) async fn drain_stream_to_sse(
-    services: &DaemonServices,
-    session: &ModelSession,
-    req: &PreparedRequest,
-    token_rx: mpsc::Receiver<TokenBatch>,
-    cancel: &CancellationToken,
-    tx: &SseQueue,
-    emitter: &mut (dyn SseBatchEmitter + Send),
-) -> DrainOutcome {
-    drain_token_stream(
-        services,
-        session,
-        req,
-        token_rx,
-        cancel,
-        DrainSink::Sse { tx, emitter },
-    )
-    .await
-}
-
-pub(crate) async fn drain_stream_buffered(
-    services: &DaemonServices,
-    session: &ModelSession,
-    req: &PreparedRequest,
-    token_rx: mpsc::Receiver<TokenBatch>,
-    cancel: &CancellationToken,
-) -> DrainOutcome {
-    drain_token_stream(
-        services,
-        session,
-        req,
-        token_rx,
-        cancel,
-        DrainSink::Buffered {
-            logprobs: Vec::new(),
-        },
-    )
-    .await
-}
-
 async fn drain_token_stream(
     services: &DaemonServices,
     session: &ModelSession,
@@ -715,6 +675,487 @@ fn finalize_sse_ok_stream(
     emitter.push_final_chunks(finish_reason, usage, timings, &mut events);
     sse_tx.finish(events);
     (finish_reason, effective_decode_ms)
+}
+
+pub(crate) fn sse_named_event(name: &str, payload: &Value) -> Event {
+    Event::default().event(name).data(payload.to_string())
+}
+
+pub(crate) enum SseProtocolError<'a> {
+    Overflow,
+    Shutdown,
+    Engine(&'a InferenceError),
+}
+
+pub(crate) trait SseProtocolEmitter: Send {
+    fn initial_events(&mut self, req: &PreparedRequest) -> Vec<Event>;
+
+    fn emit_parsed(&mut self, parsed: &ChatStreamOutput, out: &mut Vec<Event>);
+
+    fn finish_ok(
+        &mut self,
+        req: &PreparedRequest,
+        hit_stop: bool,
+        base_finish: &'static str,
+        metrics: &GenMetrics,
+        out: &mut Vec<Event>,
+    ) -> &'static str;
+
+    fn emit_error(
+        &mut self,
+        req: &PreparedRequest,
+        err: SseProtocolError<'_>,
+        out: &mut Vec<Event>,
+    );
+}
+
+struct ChatProtocolSseAdapter<E> {
+    session_log_enabled: bool,
+    parser: ChatStreamParser,
+    cached_reasoning: String,
+    cached_content: String,
+    logged_content: String,
+    logged_tool_calls: Vec<Value>,
+    inner: E,
+}
+
+impl<E: SseProtocolEmitter> ChatProtocolSseAdapter<E> {
+    fn new(req: &PreparedRequest, inner: E) -> Self {
+        let style = match req.format {
+            ResponseFormat::Chat(style) => style,
+            ResponseFormat::TextCompletion => {
+                unreachable!("Chat protocol SSE endpoint always prepares Chat format")
+            }
+        };
+        Self {
+            session_log_enabled: req.session_log_enabled,
+            parser: ChatStreamParser::new(style, req.initially_in_think, req.has_tools),
+            cached_reasoning: String::new(),
+            cached_content: String::new(),
+            logged_content: String::new(),
+            logged_tool_calls: Vec::new(),
+            inner,
+        }
+    }
+
+    fn initial_events(&mut self, req: &PreparedRequest) -> Vec<Event> {
+        self.inner.initial_events(req)
+    }
+
+    fn emit_error(
+        &mut self,
+        req: &PreparedRequest,
+        err: SseProtocolError<'_>,
+        out: &mut Vec<Event>,
+    ) {
+        self.inner.emit_error(req, err, out);
+    }
+
+    fn finish_ok(
+        &mut self,
+        req: &PreparedRequest,
+        tail: &str,
+        hit_stop: bool,
+        base_finish: &'static str,
+        metrics: &GenMetrics,
+        out: &mut Vec<Event>,
+    ) -> &'static str {
+        if !tail.is_empty() {
+            let parsed = self.parser.push(tail);
+            self.record_and_emit(&parsed, out);
+        }
+        let rem = self.parser.flush();
+        self.record_and_emit(&rem, out);
+        self.inner
+            .finish_ok(req, hit_stop, base_finish, metrics, out)
+    }
+
+    fn cached_texts(&self) -> (&str, &str) {
+        (&self.cached_content, &self.cached_reasoning)
+    }
+
+    fn into_logged_parts(self) -> (String, String, Vec<Value>) {
+        (
+            self.logged_content,
+            self.cached_reasoning,
+            self.logged_tool_calls,
+        )
+    }
+
+    fn record_and_emit(&mut self, parsed: &ChatStreamOutput, out: &mut Vec<Event>) {
+        self.cached_reasoning.push_str(&parsed.reasoning);
+        self.cached_content.push_str(&parsed.raw_content);
+        if self.session_log_enabled {
+            if !parsed.content.is_empty() {
+                self.logged_content.push_str(&parsed.content);
+            }
+            for tc in &parsed.tool_calls {
+                self.logged_tool_calls.push(json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": { "name": tc.name, "arguments": tc.arguments },
+                }));
+            }
+        }
+        self.inner.emit_parsed(parsed, out);
+    }
+}
+
+impl<E: SseProtocolEmitter> SseBatchEmitter for ChatProtocolSseAdapter<E> {
+    fn decode_batch(
+        &mut self,
+        detok: &mut xedeek_frontend::tokenizer::IncrementalDetokenizer<'_>,
+        ids: &[i32],
+    ) -> Result<String, xedeek_frontend::tokenizer::TokenizerError> {
+        self.parser.decode(detok, ids)
+    }
+
+    fn emit_batch(
+        &mut self,
+        text: &str,
+        _batch_logprobs: &[TokenLogprob],
+        _decode_token: &mut dyn FnMut(u32) -> String,
+        out: &mut Vec<Event>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let parsed = self.parser.push(text);
+        self.record_and_emit(&parsed, out);
+    }
+}
+
+fn finalize_protocol_sse_ok<E: SseProtocolEmitter>(
+    session: &ModelSession,
+    req: &PreparedRequest,
+    drain: &DrainOutcome,
+    m: &GenMetrics,
+    adapter: &mut ChatProtocolSseAdapter<E>,
+    sse_tx: SseQueue,
+) -> (&'static str, f64) {
+    let hit_stop = drain.end == DrainEnd::MatchedStop;
+    if session.is_cancelled() {
+        let mut events = Vec::new();
+        adapter.emit_error(req, SseProtocolError::Shutdown, &mut events);
+        sse_tx.finish(events);
+        return ("shutdown", 0.0);
+    }
+    if drain.end == DrainEnd::Closed || (m.cancelled && !hit_stop) {
+        return ("disconnect", 0.0);
+    }
+    let base_finish = compute_finish_reason_with_stops(
+        &m.generated,
+        req.effective_eos_id,
+        &req.effective_stop_token_ids,
+    );
+    let tail = if hit_stop { "" } else { drain.tail.as_str() };
+    let mut events = Vec::new();
+    let final_stop = adapter.finish_ok(req, tail, hit_stop, base_finish, m, &mut events);
+    if !hit_stop {
+        let (cached_content, cached_reasoning) = adapter.cached_texts();
+        session.cache_assistant_turn(
+            req.prev_turn_fnv1a,
+            cached_content,
+            cached_reasoning,
+            &m.generated,
+            req.effective_eos_id,
+            &req.effective_stop_token_ids,
+        );
+    }
+    sse_tx.finish(events);
+    let t_end = Instant::now();
+    let dec_ms = if m.decode_ms > 0.0 {
+        m.decode_ms
+    } else {
+        drain.t_first.map_or(0.0, |tf| {
+            t_end.saturating_duration_since(tf).as_secs_f64() * 1000.0
+        })
+    };
+    (final_stop, dec_ms)
+}
+
+pub(crate) fn spawn_protocol_sse_response<E: SseProtocolEmitter + 'static>(
+    services: DaemonServices,
+    session: Arc<ModelSession>,
+    req: PreparedRequest,
+    token_rx: mpsc::Receiver<TokenBatch>,
+    engine_task: EngineTaskHandle,
+    cancel: CancellationToken,
+    emitter: E,
+) -> Response {
+    let (sse_tx, sse_rx) = SseQueue::channel(token_rx.max_capacity() + 1);
+
+    tokio::spawn(async move {
+        let drop_guard = cancel.clone().drop_guard();
+        let mut adapter = ChatProtocolSseAdapter::new(&req, emitter);
+        let initial = adapter.initial_events(&req);
+        if sse_tx.try_batch(initial, &cancel).is_err() {
+            let (queue_wait_ms, gen_res, mut active_guard) =
+                await_engine_task(engine_task, req.t_enqueue).await;
+            let gen = gen_res.unwrap_or_default();
+            let empty_tc = json!([]);
+            session.finalize_completion(
+                &services,
+                &req,
+                &CompletionOutcome::aborted(
+                    "disconnect",
+                    queue_wait_ms,
+                    0.0,
+                    0.0,
+                    req.t_arrival.elapsed().as_secs_f64(),
+                    &gen,
+                    &empty_tc,
+                ),
+                &mut active_guard,
+                drop_guard,
+            );
+            return;
+        }
+
+        let drain = drain_token_stream(
+            &services,
+            &session,
+            &req,
+            token_rx,
+            &cancel,
+            DrainSink::Sse {
+                tx: &sse_tx,
+                emitter: &mut adapter,
+            },
+        )
+        .await;
+        let (queue_wait_ms, gen_res, mut active_guard) =
+            await_engine_task(engine_task, req.t_enqueue).await;
+        let ttft_ms = gen_res.as_ref().map_or(0.0, |m| {
+            compute_ttft_ms(req.t_arrival, drain.t_first, queue_wait_ms, m.prefill_ms)
+        });
+
+        let (finish_reason, final_metrics, mut effective_decode_ms) = match (drain.end, gen_res) {
+            (DrainEnd::Overflow, Ok(m)) => {
+                let mut events = Vec::new();
+                adapter.emit_error(&req, SseProtocolError::Overflow, &mut events);
+                sse_tx.finish(events);
+                ("error", m, 0.0)
+            }
+            (_, Ok(m)) => {
+                let (stop, dec_ms) =
+                    finalize_protocol_sse_ok(&session, &req, &drain, &m, &mut adapter, sse_tx);
+                (stop, m, dec_ms)
+            }
+            (_, Err(err)) => {
+                let mut events = Vec::new();
+                adapter.emit_error(&req, SseProtocolError::Engine(&err), &mut events);
+                sse_tx.finish(events);
+                ("error", GenMetrics::default(), 0.0)
+            }
+        };
+
+        let wall_s = req.t_arrival.elapsed().as_secs_f64();
+        if effective_decode_ms <= 0.0 {
+            effective_decode_ms = final_metrics.decode_ms;
+        }
+        let tpot_ms = compute_tpot_ms(final_metrics.generated.len(), effective_decode_ms);
+        let (logged_content, cached_reasoning, logged_tool_calls) = adapter.into_logged_parts();
+        let tc_val = Value::Array(logged_tool_calls);
+        session.finalize_completion(
+            &services,
+            &req,
+            &CompletionOutcome {
+                stream: true,
+                finish_reason,
+                queue_wait_ms,
+                ttft_ms,
+                decode_ms: effective_decode_ms,
+                tpot_ms,
+                wall_s,
+                content: &logged_content,
+                reasoning: &cached_reasoning,
+                tool_calls: &tc_val,
+                gen: &final_metrics,
+            },
+            &mut active_guard,
+            drop_guard,
+        );
+    });
+
+    Sse::new(sse_rx)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+pub(crate) struct DecodedChatCompletion {
+    pub(crate) text: String,
+    pub(crate) reasoning: String,
+    pub(crate) tool_calls: Vec<ParsedToolCall>,
+    pub(crate) hit_stop: bool,
+    pub(crate) base_finish: &'static str,
+}
+
+pub(crate) trait NonStreamingChatProtocol {
+    fn map_engine_error(&self, err: InferenceError) -> Response;
+    fn map_shutdown_error(&self) -> Response;
+    fn build_payload(
+        self,
+        req: &PreparedRequest,
+        metrics: &GenMetrics,
+        decoded: &DecodedChatCompletion,
+    ) -> (Value, &'static str);
+}
+
+fn decode_protocol_chat_completion(
+    session: &ModelSession,
+    req: &PreparedRequest,
+    m: &GenMetrics,
+    hit_stop: bool,
+    logprobs: &mut Vec<TokenLogprob>,
+) -> (DecodedChatCompletion, Value) {
+    let (parser, raw_content, truncated_by_stop) =
+        decode_non_streaming_text(session, req, &m.generated, logprobs);
+    let mut parser = parser.expect("chat decoder created for chat protocol response");
+    let (a, b) = (parser.push(&raw_content), parser.flush());
+    let reasoning = format!("{}{}", a.reasoning, b.reasoning);
+    let raw_cached = format!("{}{}", a.raw_content, b.raw_content);
+    let mut text = format!("{}{}", a.content, b.content);
+    let mut tool_calls = a.tool_calls;
+    tool_calls.extend(b.tool_calls);
+    if !tool_calls.is_empty() {
+        text = trim_ws(&text).to_string();
+    }
+    if !hit_stop && !truncated_by_stop {
+        session.cache_assistant_turn(
+            req.prev_turn_fnv1a,
+            &raw_cached,
+            &reasoning,
+            &m.generated,
+            req.effective_eos_id,
+            &req.effective_stop_token_ids,
+        );
+    }
+    let base_finish = compute_finish_reason_with_stops(
+        &m.generated,
+        req.effective_eos_id,
+        &req.effective_stop_token_ids,
+    );
+    let logged_tc = if tool_calls.is_empty() {
+        json!([])
+    } else {
+        tool_calls_to_json(&tool_calls)
+    };
+    let decoded = DecodedChatCompletion {
+        text,
+        reasoning,
+        tool_calls,
+        hit_stop: hit_stop || truncated_by_stop,
+        base_finish,
+    };
+    (decoded, logged_tc)
+}
+
+pub(crate) async fn finish_protocol_chat_non_streaming<P: NonStreamingChatProtocol>(
+    services: DaemonServices,
+    session: Arc<ModelSession>,
+    req: PreparedRequest,
+    token_rx: mpsc::Receiver<TokenBatch>,
+    engine_task: EngineTaskHandle,
+    cancel: CancellationToken,
+    protocol: P,
+) -> Response {
+    let drop_guard = cancel.clone().drop_guard();
+    let mut drain = drain_token_stream(
+        &services,
+        &session,
+        &req,
+        token_rx,
+        &cancel,
+        DrainSink::Buffered {
+            logprobs: Vec::new(),
+        },
+    )
+    .await;
+    let (queue_wait_ms, gen_res, mut active_guard) =
+        await_engine_task(engine_task, req.t_enqueue).await;
+    let wall_s = req.t_arrival.elapsed().as_secs_f64();
+
+    let m = match gen_res {
+        Ok(m) => m,
+        Err(err) => {
+            let (empty, empty_tc) = (GenMetrics::default(), json!([]));
+            session.finalize_completion(
+                &services,
+                &req,
+                &CompletionOutcome::aborted(
+                    "error",
+                    queue_wait_ms,
+                    0.0,
+                    0.0,
+                    wall_s,
+                    &empty,
+                    &empty_tc,
+                ),
+                &mut active_guard,
+                drop_guard,
+            );
+            return protocol.map_engine_error(err);
+        }
+    };
+
+    let ttft_ms = compute_ttft_ms(req.t_arrival, drain.t_first, queue_wait_ms, m.prefill_ms);
+    let tpot_ms = compute_tpot_ms(m.generated.len(), m.decode_ms);
+    let hit_stop = drain.end == DrainEnd::MatchedStop;
+    if m.cancelled && !hit_stop {
+        let shutting_down = session.is_cancelled();
+        let empty_tc = json!([]);
+        session.finalize_completion(
+            &services,
+            &req,
+            &CompletionOutcome::aborted(
+                if shutting_down {
+                    "shutdown"
+                } else {
+                    "disconnect"
+                },
+                queue_wait_ms,
+                ttft_ms,
+                tpot_ms,
+                wall_s,
+                &m,
+                &empty_tc,
+            ),
+            &mut active_guard,
+            drop_guard,
+        );
+        return if shutting_down {
+            protocol.map_shutdown_error()
+        } else {
+            StatusCode::from_u16(499)
+                .unwrap_or(StatusCode::BAD_REQUEST)
+                .into_response()
+        };
+    }
+
+    let (decoded, logged_tc) =
+        decode_protocol_chat_completion(&session, &req, &m, hit_stop, &mut drain.logprobs);
+    let (payload, finish_reason) = protocol.build_payload(&req, &m, &decoded);
+    session.finalize_completion(
+        &services,
+        &req,
+        &CompletionOutcome {
+            stream: false,
+            finish_reason,
+            queue_wait_ms,
+            ttft_ms,
+            decode_ms: m.decode_ms,
+            tpot_ms,
+            wall_s,
+            content: &decoded.text,
+            reasoning: &decoded.reasoning,
+            tool_calls: &logged_tc,
+            gen: &m,
+        },
+        &mut active_guard,
+        drop_guard,
+    );
+    Json(payload).into_response()
 }
 
 pub(crate) fn spawn_sse_response(

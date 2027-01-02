@@ -1,34 +1,30 @@
 //! Native Anthropic Messages API (`POST /v1/messages`) translation and SSE/JSON response layer.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use xedeek_frontend::tokenizer::{
-    trim_ws, ChatStreamOutput, ChatStreamParser, IncrementalDetokenizer, TokenizerError,
-};
-use xedeek_runtime::sampler::{ResponseFormatMode, TokenLogprob};
+use xedeek_frontend::tokenizer::{trim_ws, ChatStreamOutput};
+use xedeek_runtime::sampler::ResponseFormatMode;
 
 use crate::engine_trait::{GenMetrics, InferenceError, TokenBatch};
-use crate::forensics::{CompletionOutcome, PreparedRequest, ResponseFormat};
+use crate::forensics::PreparedRequest;
 use crate::openai::{
-    extract_tool_defs, parse_request_dto, tool_calls_to_json, validate_tool_choice_against_defs,
-    CommonGenParamsDto, RequestValidationError, StopSequencesDto, ToolChoice, ValidatedChatRequest,
+    extract_tool_defs, parse_request_dto, validate_tool_choice_against_defs, CommonGenParamsDto,
+    RequestValidationError, StopSequencesDto, ToolChoice, ValidatedChatRequest,
     ValidatedCommonParams,
 };
-use crate::session::{await_engine_task, DaemonServices, EngineTaskHandle, ModelSession};
+use crate::session::{DaemonServices, EngineTaskHandle, ModelSession};
 use crate::sse::{
-    decode_non_streaming_text, drain_stream_buffered, drain_stream_to_sse, DrainEnd,
-    SseBatchEmitter, SseQueue,
+    finish_protocol_chat_non_streaming, spawn_protocol_sse_response, sse_named_event,
+    DecodedChatCompletion, NonStreamingChatProtocol, SseProtocolEmitter, SseProtocolError,
 };
-use crate::timings::{compute_finish_reason_with_stops, compute_tpot_ms, compute_ttft_ms};
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -559,74 +555,23 @@ fn anthropic_stop_reason(has_tool_calls: bool, hit_stop: bool, base_finish: &str
     }
 }
 
-fn sse_event(name: &str, payload: &Value) -> Event {
-    Event::default().event(name).data(payload.to_string())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveBlock {
     Thinking,
     Text,
 }
 
-struct AnthropicSseEmitter<'a> {
-    req: &'a PreparedRequest,
-    parser: ChatStreamParser,
+#[derive(Default)]
+struct AnthropicSseEmitter {
     next_index: usize,
     active: Option<(usize, ActiveBlock)>,
     emitted_tool_calls: bool,
-    cached_reasoning: String,
-    cached_content: String,
-    logged_content: String,
-    logged_tool_calls: Vec<Value>,
 }
 
-impl<'a> AnthropicSseEmitter<'a> {
-    fn new(req: &'a PreparedRequest) -> Self {
-        let style = match req.format {
-            ResponseFormat::Chat(style) => style,
-            ResponseFormat::TextCompletion => {
-                unreachable!("Anthropic /v1/messages always prepares Chat format")
-            }
-        };
-        Self {
-            req,
-            parser: ChatStreamParser::new(style, req.initially_in_think, req.has_tools),
-            next_index: 0,
-            active: None,
-            emitted_tool_calls: false,
-            cached_reasoning: String::new(),
-            cached_content: String::new(),
-            logged_content: String::new(),
-            logged_tool_calls: Vec::new(),
-        }
-    }
-
-    fn message_start_event(&self) -> Event {
-        sse_event(
-            "message_start",
-            &json!({
-                "type": "message_start",
-                "message": {
-                    "id": self.req.cmpl_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [],
-                    "model": self.req.model_name,
-                    "stop_reason": Value::Null,
-                    "stop_sequence": Value::Null,
-                    "usage": {
-                        "input_tokens": self.req.prompt_len,
-                        "output_tokens": 0,
-                    }
-                }
-            }),
-        )
-    }
-
+impl AnthropicSseEmitter {
     fn close_active(&mut self, out: &mut Vec<Event>) {
         if let Some((idx, _)) = self.active.take() {
-            out.push(sse_event(
+            out.push(sse_named_event(
                 "content_block_stop",
                 &json!({ "type": "content_block_stop", "index": idx }),
             ));
@@ -646,7 +591,7 @@ impl<'a> AnthropicSseEmitter<'a> {
             ActiveBlock::Thinking => json!({ "type": "thinking", "thinking": "" }),
             ActiveBlock::Text => json!({ "type": "text", "text": "" }),
         };
-        out.push(sse_event(
+        out.push(sse_named_event(
             "content_block_start",
             &json!({
                 "type": "content_block_start",
@@ -657,13 +602,35 @@ impl<'a> AnthropicSseEmitter<'a> {
         self.active = Some((idx, kind));
         idx
     }
+}
+
+impl SseProtocolEmitter for AnthropicSseEmitter {
+    fn initial_events(&mut self, req: &PreparedRequest) -> Vec<Event> {
+        vec![sse_named_event(
+            "message_start",
+            &json!({
+                "type": "message_start",
+                "message": {
+                    "id": req.cmpl_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": req.model_name,
+                    "stop_reason": Value::Null,
+                    "stop_sequence": Value::Null,
+                    "usage": {
+                        "input_tokens": req.prompt_len,
+                        "output_tokens": 0,
+                    }
+                }
+            }),
+        )]
+    }
 
     fn emit_parsed(&mut self, parsed: &ChatStreamOutput, out: &mut Vec<Event>) {
-        self.cached_reasoning.push_str(&parsed.reasoning);
-        self.cached_content.push_str(&parsed.raw_content);
         if !parsed.reasoning.is_empty() {
             let idx = self.ensure_block(ActiveBlock::Thinking, out);
-            out.push(sse_event(
+            out.push(sse_named_event(
                 "content_block_delta",
                 &json!({
                     "type": "content_block_delta",
@@ -673,11 +640,8 @@ impl<'a> AnthropicSseEmitter<'a> {
             ));
         }
         if !parsed.content.is_empty() {
-            if self.req.session_log_enabled {
-                self.logged_content.push_str(&parsed.content);
-            }
             let idx = self.ensure_block(ActiveBlock::Text, out);
-            out.push(sse_event(
+            out.push(sse_named_event(
                 "content_block_delta",
                 &json!({
                     "type": "content_block_delta",
@@ -689,16 +653,9 @@ impl<'a> AnthropicSseEmitter<'a> {
         for tc in &parsed.tool_calls {
             self.close_active(out);
             self.emitted_tool_calls = true;
-            if self.req.session_log_enabled {
-                self.logged_tool_calls.push(json!({
-                    "id": tc.id,
-                    "type": "function",
-                    "function": { "name": tc.name, "arguments": tc.arguments },
-                }));
-            }
             let idx = self.next_index;
             self.next_index += 1;
-            out.push(sse_event(
+            out.push(sse_named_event(
                 "content_block_start",
                 &json!({
                     "type": "content_block_start",
@@ -712,7 +669,7 @@ impl<'a> AnthropicSseEmitter<'a> {
                 }),
             ));
             if !tc.arguments.is_empty() {
-                out.push(sse_event(
+                out.push(sse_named_event(
                     "content_block_delta",
                     &json!({
                         "type": "content_block_delta",
@@ -724,30 +681,24 @@ impl<'a> AnthropicSseEmitter<'a> {
                     }),
                 ));
             }
-            out.push(sse_event(
+            out.push(sse_named_event(
                 "content_block_stop",
                 &json!({ "type": "content_block_stop", "index": idx }),
             ));
         }
     }
 
-    fn finish_stream(
+    fn finish_ok(
         &mut self,
-        tail: &str,
+        _req: &PreparedRequest,
         hit_stop: bool,
-        base_finish: &str,
-        output_tokens: usize,
+        base_finish: &'static str,
+        metrics: &GenMetrics,
         out: &mut Vec<Event>,
     ) -> &'static str {
-        if !tail.is_empty() {
-            let parsed = self.parser.push(tail);
-            self.emit_parsed(&parsed, out);
-        }
-        let rem = self.parser.flush();
-        self.emit_parsed(&rem, out);
         self.close_active(out);
         let stop_reason = anthropic_stop_reason(self.emitted_tool_calls, hit_stop, base_finish);
-        out.push(sse_event(
+        out.push(sse_named_event(
             "message_delta",
             &json!({
                 "type": "message_delta",
@@ -755,100 +706,46 @@ impl<'a> AnthropicSseEmitter<'a> {
                     "stop_reason": stop_reason,
                     "stop_sequence": Value::Null,
                 },
-                "usage": { "output_tokens": output_tokens },
+                "usage": { "output_tokens": metrics.generated.len() },
             }),
         ));
-        out.push(sse_event(
+        out.push(sse_named_event(
             "message_stop",
             &json!({ "type": "message_stop" }),
         ));
         stop_reason
     }
-}
 
-impl SseBatchEmitter for AnthropicSseEmitter<'_> {
-    fn decode_batch(
+    fn emit_error(
         &mut self,
-        detok: &mut IncrementalDetokenizer<'_>,
-        ids: &[i32],
-    ) -> Result<String, TokenizerError> {
-        self.parser.decode(detok, ids)
-    }
-
-    fn emit_batch(
-        &mut self,
-        text: &str,
-        _batch_logprobs: &[TokenLogprob],
-        _decode_token: &mut dyn FnMut(u32) -> String,
+        _req: &PreparedRequest,
+        err: SseProtocolError<'_>,
         out: &mut Vec<Event>,
     ) {
-        if text.is_empty() {
-            return;
-        }
-        let parsed = self.parser.push(text);
-        self.emit_parsed(&parsed, out);
+        let (err_type, message) = match err {
+            SseProtocolError::Overflow => (
+                "overloaded_error",
+                "Client did not consume the event stream fast enough",
+            ),
+            SseProtocolError::Shutdown => (
+                "overloaded_error",
+                "Server shutting down or model unloading",
+            ),
+            SseProtocolError::Engine(InferenceError::InvalidRequest(m)) => {
+                ("invalid_request_error", m.as_str())
+            }
+            SseProtocolError::Engine(
+                InferenceError::Execution(_) | InferenceError::MultimodalPrefixEvicted { .. },
+            ) => ("api_error", "Internal inference error"),
+        };
+        out.push(sse_named_event(
+            "error",
+            &json!({
+                "type": "error",
+                "error": { "type": err_type, "message": message },
+            }),
+        ));
     }
-}
-
-fn finish_anthropic_sse_error(sse_tx: SseQueue, err_type: &str, message: &str) {
-    sse_tx.finish(vec![sse_event(
-        "error",
-        &json!({
-            "type": "error",
-            "error": { "type": err_type, "message": message },
-        }),
-    )]);
-}
-
-fn finalize_anthropic_sse_ok(
-    session: &ModelSession,
-    req: &PreparedRequest,
-    drain: &crate::sse::DrainOutcome,
-    m: &GenMetrics,
-    emitter: &mut AnthropicSseEmitter<'_>,
-    sse_tx: SseQueue,
-) -> (&'static str, f64) {
-    let hit_stop = drain.end == DrainEnd::MatchedStop;
-    if session.is_cancelled() {
-        finish_anthropic_sse_error(
-            sse_tx,
-            "overloaded_error",
-            "Server shutting down or model unloading",
-        );
-        return ("shutdown", 0.0);
-    }
-    if drain.end == DrainEnd::Closed || (m.cancelled && !hit_stop) {
-        return ("disconnect", 0.0);
-    }
-    let base_finish = compute_finish_reason_with_stops(
-        &m.generated,
-        req.effective_eos_id,
-        &req.effective_stop_token_ids,
-    );
-    let tail = if hit_stop { "" } else { drain.tail.as_str() };
-    let mut events = Vec::new();
-    let final_stop =
-        emitter.finish_stream(tail, hit_stop, base_finish, m.generated.len(), &mut events);
-    if !hit_stop {
-        session.cache_assistant_turn(
-            req.prev_turn_fnv1a,
-            &emitter.cached_content,
-            &emitter.cached_reasoning,
-            &m.generated,
-            req.effective_eos_id,
-            &req.effective_stop_token_ids,
-        );
-    }
-    sse_tx.finish(events);
-    let t_end = Instant::now();
-    let dec_ms = if m.decode_ms > 0.0 {
-        m.decode_ms
-    } else {
-        drain.t_first.map_or(0.0, |tf| {
-            t_end.saturating_duration_since(tf).as_secs_f64() * 1000.0
-        })
-    };
-    (final_stop, dec_ms)
 }
 
 pub(crate) fn spawn_anthropic_sse_response(
@@ -859,201 +756,82 @@ pub(crate) fn spawn_anthropic_sse_response(
     engine_task: EngineTaskHandle,
     cancel: CancellationToken,
 ) -> Response {
-    let (sse_tx, sse_rx) = SseQueue::channel(token_rx.max_capacity() + 1);
+    spawn_protocol_sse_response(
+        services,
+        session,
+        req,
+        token_rx,
+        engine_task,
+        cancel,
+        AnthropicSseEmitter::default(),
+    )
+}
 
-    tokio::spawn(async move {
-        let drop_guard = cancel.clone().drop_guard();
-        let mut emitter = AnthropicSseEmitter::new(&req);
-        if sse_tx
-            .try_batch(vec![emitter.message_start_event()], &cancel)
-            .is_err()
+struct AnthropicNonStreaming;
+
+impl NonStreamingChatProtocol for AnthropicNonStreaming {
+    fn map_engine_error(&self, err: InferenceError) -> Response {
+        match err {
+            InferenceError::InvalidRequest(msg) => {
+                anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+            }
+            InferenceError::Execution(_) | InferenceError::MultimodalPrefixEvicted { .. } => {
+                anthropic_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    "Internal inference error",
+                )
+            }
+        }
+    }
+
+    fn map_shutdown_error(&self) -> Response {
+        anthropic_unavailable_response("Server shutting down or model unloading")
+    }
+
+    fn build_payload(
+        self,
+        req: &PreparedRequest,
+        metrics: &GenMetrics,
+        decoded: &DecodedChatCompletion,
+    ) -> (Value, &'static str) {
+        let stop_reason = anthropic_stop_reason(
+            !decoded.tool_calls.is_empty(),
+            decoded.hit_stop,
+            decoded.base_finish,
+        );
+        let mut content_blocks = Vec::new();
+        if !decoded.reasoning.is_empty() {
+            content_blocks.push(json!({ "type": "thinking", "thinking": decoded.reasoning }));
+        }
+        if !decoded.text.is_empty()
+            || (decoded.reasoning.is_empty() && decoded.tool_calls.is_empty())
         {
-            let (queue_wait_ms, gen_res, mut active_guard) =
-                await_engine_task(engine_task, req.t_enqueue).await;
-            let gen = gen_res.unwrap_or_default();
-            let empty_tc = json!([]);
-            session.finalize_completion(
-                &services,
-                &req,
-                &CompletionOutcome::aborted(
-                    "disconnect",
-                    queue_wait_ms,
-                    0.0,
-                    0.0,
-                    req.t_arrival.elapsed().as_secs_f64(),
-                    &gen,
-                    &empty_tc,
-                ),
-                &mut active_guard,
-                drop_guard,
-            );
-            return;
+            content_blocks.push(json!({ "type": "text", "text": decoded.text }));
         }
-
-        let drain = drain_stream_to_sse(
-            &services,
-            &session,
-            &req,
-            token_rx,
-            &cancel,
-            &sse_tx,
-            &mut emitter,
-        )
-        .await;
-        let (queue_wait_ms, gen_res, mut active_guard) =
-            await_engine_task(engine_task, req.t_enqueue).await;
-        let ttft_ms = gen_res.as_ref().map_or(0.0, |m| {
-            compute_ttft_ms(req.t_arrival, drain.t_first, queue_wait_ms, m.prefill_ms)
-        });
-
-        let (finish_reason, final_metrics, mut effective_decode_ms) = match (drain.end, gen_res) {
-            (DrainEnd::Overflow, Ok(m)) => {
-                finish_anthropic_sse_error(
-                    sse_tx,
-                    "overloaded_error",
-                    "Client did not consume the event stream fast enough",
-                );
-                ("error", m, 0.0)
-            }
-            (_, Ok(m)) => {
-                let (stop, dec_ms) =
-                    finalize_anthropic_sse_ok(&session, &req, &drain, &m, &mut emitter, sse_tx);
-                (stop, m, dec_ms)
-            }
-            (_, Err(err)) => {
-                let (err_type, msg) = match &err {
-                    InferenceError::InvalidRequest(m) => ("invalid_request_error", m.as_str()),
-                    InferenceError::Execution(_)
-                    | InferenceError::MultimodalPrefixEvicted { .. } => {
-                        ("api_error", "Internal inference error")
-                    }
-                };
-                finish_anthropic_sse_error(sse_tx, err_type, msg);
-                ("error", GenMetrics::default(), 0.0)
-            }
-        };
-
-        let wall_s = req.t_arrival.elapsed().as_secs_f64();
-        if effective_decode_ms <= 0.0 {
-            effective_decode_ms = final_metrics.decode_ms;
+        for tc in &decoded.tool_calls {
+            content_blocks.push(json!({
+                "type": "tool_use",
+                "id": tc.id,
+                "name": tc.name,
+                "input": parse_tool_input(&tc.arguments),
+            }));
         }
-        let tpot_ms = compute_tpot_ms(final_metrics.generated.len(), effective_decode_ms);
-        let tc_val = Value::Array(emitter.logged_tool_calls);
-        session.finalize_completion(
-            &services,
-            &req,
-            &CompletionOutcome {
-                stream: true,
-                finish_reason,
-                queue_wait_ms,
-                ttft_ms,
-                decode_ms: effective_decode_ms,
-                tpot_ms,
-                wall_s,
-                content: &emitter.logged_content,
-                reasoning: &emitter.cached_reasoning,
-                tool_calls: &tc_val,
-                gen: &final_metrics,
+        let payload = json!({
+            "id": req.cmpl_id,
+            "type": "message",
+            "role": "assistant",
+            "model": req.model_name,
+            "content": content_blocks,
+            "stop_reason": stop_reason,
+            "stop_sequence": Value::Null,
+            "usage": {
+                "input_tokens": req.prompt_len,
+                "output_tokens": metrics.generated.len(),
+                "cache_read_input_tokens": metrics.cached_tokens,
             },
-            &mut active_guard,
-            drop_guard,
-        );
-    });
-
-    Sse::new(sse_rx)
-        .keep_alive(KeepAlive::default())
-        .into_response()
-}
-
-struct AnthropicBuiltMessage {
-    payload: Value,
-    stop_reason: &'static str,
-    text: String,
-    reasoning: String,
-    logged_tc: Value,
-}
-
-fn build_anthropic_message(
-    session: &ModelSession,
-    req: &PreparedRequest,
-    m: &GenMetrics,
-    hit_stop: bool,
-    logprobs: &mut Vec<TokenLogprob>,
-) -> AnthropicBuiltMessage {
-    let (parser, raw_content, truncated_by_stop) =
-        decode_non_streaming_text(session, req, &m.generated, logprobs);
-    let mut parser = parser.expect("chat decoder created for Anthropic message");
-    let (a, b) = (parser.push(&raw_content), parser.flush());
-    let reasoning = format!("{}{}", a.reasoning, b.reasoning);
-    let raw_cached = format!("{}{}", a.raw_content, b.raw_content);
-    let mut text = format!("{}{}", a.content, b.content);
-    let mut tool_calls = a.tool_calls;
-    tool_calls.extend(b.tool_calls);
-    if !tool_calls.is_empty() {
-        text = trim_ws(&text).to_string();
-    }
-    if !hit_stop && !truncated_by_stop {
-        session.cache_assistant_turn(
-            req.prev_turn_fnv1a,
-            &raw_cached,
-            &reasoning,
-            &m.generated,
-            req.effective_eos_id,
-            &req.effective_stop_token_ids,
-        );
-    }
-
-    let base_finish = compute_finish_reason_with_stops(
-        &m.generated,
-        req.effective_eos_id,
-        &req.effective_stop_token_ids,
-    );
-    let stop_reason = anthropic_stop_reason(
-        !tool_calls.is_empty(),
-        hit_stop || truncated_by_stop,
-        base_finish,
-    );
-
-    let mut content_blocks = Vec::new();
-    if !reasoning.is_empty() {
-        content_blocks.push(json!({ "type": "thinking", "thinking": reasoning }));
-    }
-    if !text.is_empty() || (reasoning.is_empty() && tool_calls.is_empty()) {
-        content_blocks.push(json!({ "type": "text", "text": text }));
-    }
-    for tc in &tool_calls {
-        content_blocks.push(json!({
-            "type": "tool_use",
-            "id": tc.id,
-            "name": tc.name,
-            "input": parse_tool_input(&tc.arguments),
-        }));
-    }
-    let payload = json!({
-        "id": req.cmpl_id,
-        "type": "message",
-        "role": "assistant",
-        "model": req.model_name,
-        "content": content_blocks,
-        "stop_reason": stop_reason,
-        "stop_sequence": Value::Null,
-        "usage": {
-            "input_tokens": req.prompt_len,
-            "output_tokens": m.generated.len(),
-            "cache_read_input_tokens": m.cached_tokens,
-        },
-    });
-    let logged_tc = if tool_calls.is_empty() {
-        json!([])
-    } else {
-        tool_calls_to_json(&tool_calls)
-    };
-    AnthropicBuiltMessage {
-        payload,
-        stop_reason,
-        text,
-        reasoning,
-        logged_tc,
+        });
+        (payload, stop_reason)
     }
 }
 
@@ -1065,99 +843,14 @@ pub(crate) async fn finish_anthropic_non_streaming(
     engine_task: EngineTaskHandle,
     cancel: CancellationToken,
 ) -> Response {
-    let drop_guard = cancel.clone().drop_guard();
-    let mut drain = drain_stream_buffered(&services, &session, &req, token_rx, &cancel).await;
-    let (queue_wait_ms, gen_res, mut active_guard) =
-        await_engine_task(engine_task, req.t_enqueue).await;
-    let wall_s = req.t_arrival.elapsed().as_secs_f64();
-
-    let m = match gen_res {
-        Ok(m) => m,
-        Err(err) => {
-            let (empty, empty_tc) = (GenMetrics::default(), json!([]));
-            session.finalize_completion(
-                &services,
-                &req,
-                &CompletionOutcome::aborted(
-                    "error",
-                    queue_wait_ms,
-                    0.0,
-                    0.0,
-                    wall_s,
-                    &empty,
-                    &empty_tc,
-                ),
-                &mut active_guard,
-                drop_guard,
-            );
-            return match err {
-                InferenceError::InvalidRequest(msg) => {
-                    anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
-                }
-                InferenceError::Execution(_) | InferenceError::MultimodalPrefixEvicted { .. } => {
-                    anthropic_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "api_error",
-                        "Internal inference error",
-                    )
-                }
-            };
-        }
-    };
-
-    let ttft_ms = compute_ttft_ms(req.t_arrival, drain.t_first, queue_wait_ms, m.prefill_ms);
-    let tpot_ms = compute_tpot_ms(m.generated.len(), m.decode_ms);
-    let hit_stop = drain.end == DrainEnd::MatchedStop;
-    if m.cancelled && !hit_stop {
-        let shutting_down = session.is_cancelled();
-        let empty_tc = json!([]);
-        session.finalize_completion(
-            &services,
-            &req,
-            &CompletionOutcome::aborted(
-                if shutting_down {
-                    "shutdown"
-                } else {
-                    "disconnect"
-                },
-                queue_wait_ms,
-                ttft_ms,
-                tpot_ms,
-                wall_s,
-                &m,
-                &empty_tc,
-            ),
-            &mut active_guard,
-            drop_guard,
-        );
-        return if shutting_down {
-            anthropic_unavailable_response("Server shutting down or model unloading")
-        } else {
-            StatusCode::from_u16(499)
-                .unwrap_or(StatusCode::BAD_REQUEST)
-                .into_response()
-        };
-    }
-
-    let built = build_anthropic_message(&session, &req, &m, hit_stop, &mut drain.logprobs);
-    session.finalize_completion(
-        &services,
-        &req,
-        &CompletionOutcome {
-            stream: false,
-            finish_reason: built.stop_reason,
-            queue_wait_ms,
-            ttft_ms,
-            decode_ms: m.decode_ms,
-            tpot_ms,
-            wall_s,
-            content: &built.text,
-            reasoning: &built.reasoning,
-            tool_calls: &built.logged_tc,
-            gen: &m,
-        },
-        &mut active_guard,
-        drop_guard,
-    );
-    Json(built.payload).into_response()
+    finish_protocol_chat_non_streaming(
+        services,
+        session,
+        req,
+        token_rx,
+        engine_task,
+        cancel,
+        AnthropicNonStreaming,
+    )
+    .await
 }

@@ -10,6 +10,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/build_zebin_pack.sh"
+      - "scripts/package_linux.sh"
       - "Dockerfile"
       - ".dockerignore"
       - "docker/**"
@@ -402,12 +403,18 @@ jobs:
           path: staging/kernels
           key: ${{ needs.resolve.outputs.kernel_cache_key }}
 
-      - name: Package single-file linux-x86_64 archive and SHA256SUMS.txt
+      - name: Install native Linux packaging tools (rpm, cpio)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm cpio
+
+      - name: Package linux-x86_64 archive, .deb, .rpm, and SHA256SUMS.txt
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           set -euo pipefail
+          VER="${RELEASE_TAG#v}"
           PKG_NAME="xedeek-${RELEASE_TAG}-linux-x86_64"
+          DEB_NAME="xedeek_${VER}_amd64.deb"
+          RPM_NAME="xedeek-${VER}-1.x86_64.rpm"
           STAGE_DIR="dist/${PKG_NAME}"
           mkdir -p "$STAGE_DIR"
           cp staging/xedeek "$STAGE_DIR/xedeek"
@@ -416,10 +423,18 @@ jobs:
           cp -R examples "$STAGE_DIR/examples"
           tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
           rm -rf "$STAGE_DIR"
-          (cd dist && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
-          ls -lh staging/xedeek "dist/${PKG_NAME}.tar.gz"
+          ./scripts/package_linux.sh \
+            --binary staging/xedeek \
+            --version "$VER" \
+            --out-dir dist \
+            --format all \
+            --verify-binary-tool ./staging/xedeek-pack-zebin
+          (cd dist && sha256sum "${PKG_NAME}.tar.gz" "$DEB_NAME" "$RPM_NAME" > SHA256SUMS.txt)
+          ls -lh staging/xedeek "dist/${PKG_NAME}.tar.gz" "dist/${DEB_NAME}" "dist/${RPM_NAME}"
           stat -c 'fat-binary-bytes=%s (%n)' staging/xedeek
           stat -c 'archive-bytes=%s (%n)' "dist/${PKG_NAME}.tar.gz"
+          stat -c 'deb-bytes=%s (%n)' "dist/${DEB_NAME}"
+          stat -c 'rpm-bytes=%s (%n)' "dist/${RPM_NAME}"
           cat dist/SHA256SUMS.txt
 
       - name: Upload packaged release bundle
@@ -428,6 +443,8 @@ jobs:
           name: release-bundle
           path: |
             dist/xedeek-*.tar.gz
+            dist/xedeek_*.deb
+            dist/xedeek-*.rpm
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -468,6 +485,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          VER="${RELEASE_TAG#v}"
           CLIFF_NOTES="$(git-cliff --config cliff.toml --unreleased --tag "$RELEASE_TAG")"
           {
             if [ -n "$CLIFF_NOTES" ]; then
@@ -482,6 +500,16 @@ jobs:
 
           \`\`\`sh
           curl -fsSL https://raw.githubusercontent.com/fdkevin0/XeDeek/main/scripts/install.sh | sh -s -- --tag ${RELEASE_TAG}
+          \`\`\`
+
+          ### Native Linux packages (\`.deb\` / \`.rpm\`)
+
+          \`\`\`bash
+          # Debian / Ubuntu (glibc >= 2.35)
+          sudo apt install ./xedeek_${VER}_amd64.deb
+          # Fedora / RHEL / openSUSE (glibc >= 2.35)
+          sudo dnf install ./xedeek-${VER}-1.x86_64.rpm
+          systemctl --user enable --now xedeek.service
           \`\`\`
 
           ### Manual tarball verify & install
@@ -505,6 +533,8 @@ jobs:
         with:
           subject-path: |
             release-assets/xedeek-*.tar.gz
+            release-assets/xedeek_*.deb
+            release-assets/xedeek-*.rpm
             release-assets/SHA256SUMS.txt
 
       - name: Publish GitHub Release (draft then atomic publish)
@@ -516,10 +546,13 @@ jobs:
           BODY_FILE: ${{ runner.temp }}/RELEASE_BODY.md
         run: |
           set -euo pipefail
+          VER="${RELEASE_TAG#v}"
           ARCHIVE="release-assets/xedeek-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          DEB_PKG="release-assets/xedeek_${VER}_amd64.deb"
+          RPM_PKG="release-assets/xedeek-${VER}-1.x86_64.rpm"
           CHECKSUMS="release-assets/SHA256SUMS.txt"
-          test -f "$ARCHIVE" && test -f "$CHECKSUMS"
-          gh release create "$RELEASE_TAG" "$ARCHIVE" "$CHECKSUMS" \
+          test -f "$ARCHIVE" && test -f "$DEB_PKG" && test -f "$RPM_PKG" && test -f "$CHECKSUMS"
+          gh release create "$RELEASE_TAG" "$ARCHIVE" "$DEB_PKG" "$RPM_PKG" "$CHECKSUMS" \
             --draft \
             --target "$TARGET_SHA" \
             --repo "$GH_REPO" \

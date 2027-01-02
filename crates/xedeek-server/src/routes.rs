@@ -27,12 +27,17 @@ use crate::lifecycle::DaemonState;
 use crate::openai::{
     openai_error_response, unix_epoch_ms, ValidatedChatRequest, ValidatedCompletionRequest,
 };
+use crate::responses::{
+    finish_responses_non_streaming, parse_responses_request, spawn_responses_sse_response,
+    ResponsesMeta,
+};
 use crate::session::{reject_bad_request, reject_unavailable, ModelSession, PrepareInput};
 use crate::sse::{finish_non_streaming, spawn_sse_response};
 
 static COMPLETION_SEQ: AtomicU64 = AtomicU64::new(0);
 static TEXT_COMPLETION_SEQ: AtomicU64 = AtomicU64::new(0);
 static ANTHROPIC_MSG_SEQ: AtomicU64 = AtomicU64::new(0);
+static RESPONSES_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cross-Origin Resource Sharing policy for the HTTP data plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +239,10 @@ pub fn build_daemon_router_with_auth(
             post(handle_daemon_anthropic_messages).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route(
+            "/v1/responses",
+            post(handle_daemon_responses).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
             "/v1/embeddings",
             post(handle_daemon_embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
@@ -332,7 +341,7 @@ async fn handle_daemon_models(State(state): State<Arc<DaemonState>>) -> Json<Val
                 "id": s.model_id,
                 "object": "model",
                 "owned_by": "xedeek",
-                "capabilities": ["chat", "completions"],
+                "capabilities": ["chat", "completions", "responses"],
             })]
         })
     } else {
@@ -395,6 +404,7 @@ fn active_session_or_unavailable(state: &DaemonState) -> Result<Arc<ModelSession
 enum InferenceEndpoint {
     OpenAiChat,
     OpenAiCompletion,
+    OpenAiResponses,
     AnthropicMessages,
 }
 
@@ -403,13 +413,19 @@ impl InferenceEndpoint {
         self,
         raw_body: &[u8],
         metrics: &xedeek_runtime::telemetry::ServerMetrics,
-    ) -> Result<PrepareInput, Box<Response>> {
+    ) -> Result<(PrepareInput, Option<ResponsesMeta>), Box<Response>> {
         let parsed = match self {
-            Self::OpenAiChat => ValidatedChatRequest::parse(raw_body).map(PrepareInput::Chat),
-            Self::OpenAiCompletion => {
-                ValidatedCompletionRequest::parse(raw_body).map(PrepareInput::Completion)
+            Self::OpenAiChat => {
+                ValidatedChatRequest::parse(raw_body).map(|r| (PrepareInput::Chat(r), None))
             }
-            Self::AnthropicMessages => parse_anthropic_request(raw_body).map(PrepareInput::Chat),
+            Self::OpenAiCompletion => ValidatedCompletionRequest::parse(raw_body)
+                .map(|r| (PrepareInput::Completion(r), None)),
+            Self::OpenAiResponses => {
+                parse_responses_request(raw_body).map(|(r, m)| (PrepareInput::Chat(r), Some(m)))
+            }
+            Self::AnthropicMessages => {
+                parse_anthropic_request(raw_body).map(|r| (PrepareInput::Chat(r), None))
+            }
         };
         parsed.map_err(|e| {
             Box::new(match self {
@@ -421,7 +437,7 @@ impl InferenceEndpoint {
                         e.message,
                     )
                 }
-                Self::OpenAiChat | Self::OpenAiCompletion => {
+                Self::OpenAiChat | Self::OpenAiCompletion | Self::OpenAiResponses => {
                     reject_bad_request(metrics, e.message, Some(e.code))
                 }
             })
@@ -429,13 +445,14 @@ impl InferenceEndpoint {
     }
 
     fn next_id(self) -> String {
-        let (seq, prefix) = match self {
-            Self::OpenAiChat => (&COMPLETION_SEQ, "chatcmpl"),
-            Self::OpenAiCompletion => (&TEXT_COMPLETION_SEQ, "cmpl"),
-            Self::AnthropicMessages => (&ANTHROPIC_MSG_SEQ, "msg"),
+        let (seq, prefix, sep) = match self {
+            Self::OpenAiChat => (&COMPLETION_SEQ, "chatcmpl", '-'),
+            Self::OpenAiCompletion => (&TEXT_COMPLETION_SEQ, "cmpl", '-'),
+            Self::OpenAiResponses => (&RESPONSES_SEQ, "resp", '_'),
+            Self::AnthropicMessages => (&ANTHROPIC_MSG_SEQ, "msg", '-'),
         };
         format!(
-            "{prefix}-{}-{}",
+            "{prefix}{sep}{}{sep}{}",
             unix_epoch_ms(),
             seq.fetch_add(1, Ordering::Relaxed) + 1
         )
@@ -447,7 +464,7 @@ impl InferenceEndpoint {
                 metrics.record_http_rejection(503);
                 anthropic_unavailable_response("Server shutting down")
             }
-            Self::OpenAiChat | Self::OpenAiCompletion => {
+            Self::OpenAiChat | Self::OpenAiCompletion | Self::OpenAiResponses => {
                 reject_unavailable(metrics, "Server shutting down", "server_shutting_down")
             }
         }
@@ -489,7 +506,9 @@ fn reject_embedding_model_on_chat(
             metrics.record_http_rejection(400);
             anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
         }
-        InferenceEndpoint::OpenAiChat | InferenceEndpoint::OpenAiCompletion => {
+        InferenceEndpoint::OpenAiChat
+        | InferenceEndpoint::OpenAiCompletion
+        | InferenceEndpoint::OpenAiResponses => {
             reject_bad_request(metrics, msg, Some("model_not_chat"))
         }
     })
@@ -512,7 +531,7 @@ async fn dispatch_inference(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
-    let input = match endpoint.parse_input(&raw_body, &services.metrics) {
+    let (input, responses_meta) = match endpoint.parse_input(&raw_body, &services.metrics) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -549,11 +568,40 @@ async fn dispatch_inference(
         prepared.skipped_images,
         admitted,
     );
+    finish_dispatched_inference(
+        endpoint,
+        stream,
+        responses_meta,
+        services,
+        session,
+        prepared.req,
+        token_rx,
+        engine_task,
+        child_cancel,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "routes prepared inference stream handles to the selected HTTP protocol handler"
+)]
+async fn finish_dispatched_inference(
+    endpoint: InferenceEndpoint,
+    stream: bool,
+    responses_meta: Option<ResponsesMeta>,
+    services: crate::session::DaemonServices,
+    session: Arc<ModelSession>,
+    req: crate::forensics::PreparedRequest,
+    token_rx: tokio::sync::mpsc::Receiver<crate::engine_trait::TokenBatch>,
+    engine_task: crate::session::EngineTaskHandle,
+    child_cancel: tokio_util::sync::CancellationToken,
+) -> Response {
     match (endpoint, stream) {
         (InferenceEndpoint::AnthropicMessages, true) => spawn_anthropic_sse_response(
             services,
             session,
-            prepared.req,
+            req,
             token_rx,
             engine_task,
             child_cancel,
@@ -562,31 +610,39 @@ async fn dispatch_inference(
             finish_anthropic_non_streaming(
                 services,
                 session,
-                prepared.req,
+                req,
                 token_rx,
                 engine_task,
                 child_cancel,
             )
             .await
         }
-        (_, true) => spawn_sse_response(
+        (InferenceEndpoint::OpenAiResponses, true) => spawn_responses_sse_response(
             services,
             session,
-            prepared.req,
+            req,
+            responses_meta.expect("responses metadata present for /v1/responses"),
             token_rx,
             engine_task,
             child_cancel,
         ),
-        (_, false) => {
-            finish_non_streaming(
+        (InferenceEndpoint::OpenAiResponses, false) => {
+            finish_responses_non_streaming(
                 services,
                 session,
-                prepared.req,
+                req,
+                responses_meta.expect("responses metadata present for /v1/responses"),
                 token_rx,
                 engine_task,
                 child_cancel,
             )
             .await
+        }
+        (_, true) => {
+            spawn_sse_response(services, session, req, token_rx, engine_task, child_cancel)
+        }
+        (_, false) => {
+            finish_non_streaming(services, session, req, token_rx, engine_task, child_cancel).await
         }
     }
 }
@@ -629,6 +685,20 @@ async fn handle_daemon_anthropic_messages(
         connect_info,
         raw_body,
         InferenceEndpoint::AnthropicMessages,
+    )
+    .await
+}
+
+async fn handle_daemon_responses(
+    State(state): State<Arc<DaemonState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    raw_body: Bytes,
+) -> Response {
+    dispatch_inference(
+        &state,
+        connect_info,
+        raw_body,
+        InferenceEndpoint::OpenAiResponses,
     )
     .await
 }

@@ -580,7 +580,7 @@ impl ValidatedChatRequest {
         let response_format = validate_response_format(dto.response_format)?;
         let tool_defs = extract_tool_defs(dto.tools.as_deref().unwrap_or(&[]));
         let tool_count = dto.tools.as_ref().map_or(0, Vec::len);
-        let tool_choice = validate_openai_tool_choice(dto.tool_choice.as_ref(), &tool_defs)?;
+        let tool_choice = validate_openai_tool_choice(dto.tool_choice.as_ref(), &tool_defs, false)?;
         let thinking_budget =
             validate_thinking_budget(dto.thinking_budget, dto.reasoning_effort.as_deref())?;
         let enable_thinking = dto
@@ -655,9 +655,10 @@ pub(crate) fn validate_tool_choice_against_defs(
     }
 }
 
-fn validate_openai_tool_choice(
+pub(crate) fn validate_openai_tool_choice(
     raw: Option<&Value>,
     tool_defs: &[ToolDef],
+    allow_flat_name: bool,
 ) -> Result<ToolChoice, RequestValidationError> {
     let err = |msg: String| RequestValidationError::new("invalid_tool_choice", msg);
     let Some(val) = raw.filter(|v| !v.is_null()) else {
@@ -680,14 +681,22 @@ fn validate_openai_tool_choice(
                     "`tool_choice.type` must be \"function\" when an object is provided".into(),
                 ));
             }
-            let name = map
-                .get("function")
-                .and_then(|f| f.get("name"))
+            let raw_name = if allow_flat_name {
+                map.get("name")
+                    .or_else(|| map.get("function").and_then(|f| f.get("name")))
+            } else {
+                map.get("function").and_then(|f| f.get("name"))
+            };
+            let name = raw_name
                 .and_then(Value::as_str)
                 .map(trim_ws)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    err("`tool_choice.function.name` must be a non-empty string".into())
+                    err(if allow_flat_name {
+                        "`tool_choice.name` must be a non-empty string".into()
+                    } else {
+                        "`tool_choice.function.name` must be a non-empty string".into()
+                    })
                 })?;
             ToolChoice::Function(name.to_owned())
         }
@@ -802,6 +811,25 @@ fn validate_chat_logprobs(
     }))
 }
 
+pub(crate) fn validate_json_schema_spec(
+    name: &str,
+    schema: Option<Value>,
+    field_prefix: &str,
+) -> Result<ResponseFormatMode, RequestValidationError> {
+    let err = |msg: String| RequestValidationError::new("invalid_response_format", msg);
+    if name.trim().is_empty() {
+        return Err(err(format!(
+            "`{field_prefix}.name` must be a non-empty string"
+        )));
+    }
+    let schema = schema
+        .filter(Value::is_object)
+        .ok_or_else(|| err(format!("`{field_prefix}.schema` must be a JSON object")))?;
+    validate_json_schema(&schema)
+        .map_err(|e| err(format!("Invalid `{field_prefix}.schema`: {e}")))?;
+    Ok(ResponseFormatMode::JsonSchema(schema))
+}
+
 fn validate_response_format(
     dto: Option<ResponseFormatDto>,
 ) -> Result<ResponseFormatMode, RequestValidationError> {
@@ -816,17 +844,7 @@ fn validate_response_format(
             let js = rf.json_schema.ok_or_else(|| {
                 err("`response_format.json_schema` object is required when `type = \"json_schema\"`".into())
             })?;
-            if js.name.trim().is_empty() {
-                return Err(err(
-                    "`response_format.json_schema.name` must be a non-empty string".into(),
-                ));
-            }
-            let schema = js.schema.filter(Value::is_object).ok_or_else(|| {
-                err("`response_format.json_schema.schema` must be a JSON object".into())
-            })?;
-            validate_json_schema(&schema)
-                .map_err(|e| err(format!("Invalid `response_format.json_schema.schema`: {e}")))?;
-            Ok(ResponseFormatMode::JsonSchema(schema))
+            validate_json_schema_spec(&js.name, js.schema, "response_format.json_schema")
         }
         other => Err(err(format!(
             "Invalid `response_format.type` `{other}`: expected \"text\", \"json_object\", or \"json_schema\""

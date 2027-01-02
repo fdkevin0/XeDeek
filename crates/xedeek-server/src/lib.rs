@@ -30,6 +30,7 @@ pub mod embeddings;
 pub mod engine_trait;
 mod forensics;
 pub mod openai;
+pub mod responses;
 pub mod routes;
 pub mod sse;
 pub mod timings;
