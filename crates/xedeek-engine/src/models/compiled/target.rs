@@ -1194,6 +1194,9 @@ impl CausalTarget for CompiledEngine {
 
 impl Drop for CompiledEngine {
     fn drop(&mut self) {
+        if let Some(pc) = self.prefix_cache.as_mut() {
+            let _ = pc.await_pending_snapshot();
+        }
         let _ = self.flush_moe_hot_order();
         self.cache.nvme_cache.flush();
     }

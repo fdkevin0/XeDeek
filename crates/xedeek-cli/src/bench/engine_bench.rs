@@ -106,6 +106,7 @@ pub struct WaterfallMs {
     pub draft_ms: f64,
     pub lm_head_ms: f64,
     pub commit_ms: f64,
+    /// Residual decode telemetry bucket (`decode_ms - accounted_buckets`), not pure CPU submit overhead.
     pub submit_gap_ms: f64,
 }
 

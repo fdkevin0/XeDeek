@@ -12,7 +12,7 @@ use crate::kv::nvme::{ColdBoxDirectory, MountedCheckpointGuard};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::prefix_cache::store::{
     ColdExtentCapture, ExternalKvTransfer, HostCacheMeta, PrefixCacheHost, SlotTransferMeta,
-    StagedSnapshot, SKETCH_TOP_K,
+    SKETCH_TOP_K,
 };
 use crate::prefix_cache::CacheLookupOutcome;
 use crate::state::{SnapshotMask, SnapshotSegment, StateArena};
@@ -409,28 +409,11 @@ impl CompiledEngine {
         }
     }
 
-    pub(crate) fn stage_prefix_slot0(
-        &mut self,
-        ids: &[i32],
-        next: i32,
-        allow_nvme: bool,
-    ) -> Option<StagedSnapshot> {
-        (!self.slot0_is_multimodal())
-            .then(|| {
-                self.with_prefix_cache(|e, pc| {
-                    pc.stage_prompt_checkpoint(e, ids, &[], Some(next), allow_nvme)
-                        .ok()
-                        .flatten()
-                })
-                .flatten()
-            })
-            .flatten()
-    }
-
-    pub(crate) fn finalize_staged_prefix(&mut self, staged: StagedSnapshot) {
+    pub(crate) fn await_pending_prefix_snapshot(&mut self) -> Result<(), EngineError> {
         if let Some(pc) = self.prefix_cache.as_mut() {
-            pc.finalize_staged_checkpoint(staged);
+            pc.await_pending_snapshot()?;
         }
+        Ok(())
     }
 
     pub(crate) fn finish_prefix_slot0(&mut self, ids: &[i32], gen: &[i32], next: Option<i32>) {

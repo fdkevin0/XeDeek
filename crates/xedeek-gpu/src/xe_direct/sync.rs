@@ -50,6 +50,9 @@ pub(crate) struct XeSignal {
 pub(crate) struct XeWait {
     pub(crate) vram_va: u64,
     pub(crate) value: u64,
+    /// `true` when the signaling CCS command already emitted a full L3/LLC flush to GDDR6
+    /// before writing `vram_va`, so a waiting BCS batch needs no host-side CCS ring park.
+    pub(crate) ccs_flushed_l3: bool,
 }
 
 /// Backing storage for one `EventPool`.
@@ -103,10 +106,11 @@ impl XeEventSlots {
         }
     }
 
-    pub(crate) fn wait(&self, index: u32, value: u64) -> XeWait {
+    pub(crate) fn wait(&self, index: u32, value: u64, ccs_flushed_l3: bool) -> XeWait {
         XeWait {
             vram_va: self.vram.gpu_va() + (index as usize * EVENT_SLOT_STRIDE) as u64,
             value,
+            ccs_flushed_l3,
         }
     }
 
@@ -419,6 +423,7 @@ mod tests {
             &XeWait {
                 vram_va: 0x10_0040_0000,
                 value: 3,
+                ccs_flushed_l3: false,
             },
             &mut out,
         );
@@ -435,6 +440,7 @@ mod tests {
             &XeWait {
                 vram_va: 0x10_0040_0000,
                 value: 3,
+                ccs_flushed_l3: true,
             },
             &mut bcs,
         );

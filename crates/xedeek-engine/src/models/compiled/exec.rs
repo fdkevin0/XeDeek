@@ -1707,6 +1707,9 @@ impl CompiledEngine {
     }
 
     pub(crate) fn reset_internal_states(&mut self) -> Result<(), EngineError> {
+        if let Some(pc) = self.prefix_cache.as_mut() {
+            pc.await_pending_snapshot()?;
+        }
         if self.is_wide_res() {
             return self.reset_wide_state();
         }
@@ -1767,6 +1770,9 @@ impl CompiledEngine {
             return Err(EngineError::Runtime(format!(
                 "reset_slot {slot} out of bounds"
             )));
+        }
+        if let Some(pc) = self.prefix_cache.as_mut() {
+            pc.await_pending_snapshot_for_slot(slot)?;
         }
         if self.is_wide_res() {
             return self.reset_wide_state();

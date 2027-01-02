@@ -6,7 +6,7 @@ use crate::kv::{KvError, KV_PAGE_TOKENS};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
-use xedeek_gpu::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
+use xedeek_gpu::{DeviceArena, DeviceBuffer, Event, ImmediateList, L0Context, PinnedHostBuffer};
 
 macro_rules! ensure_plan {
     ($c:expr, $m:expr) => {
@@ -585,6 +585,28 @@ fn for_each_run_plane_page(
     }
 }
 
+/// Deferred CPU de-interleave descriptor for coalesced physical-run Paged KV D2H captures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PagedDeinterleaveSpec {
+    pub(crate) page_table: Vec<i32>,
+    pub(crate) num_layers: usize,
+    pub(crate) plane_bytes: [usize; 4],
+}
+
+impl PagedDeinterleaveSpec {
+    /// De-interleaves `(run, layer, plane, page_in_run)` staged D2H bytes into canonical
+    /// `[page][layer][kd, ks, vd, vs]` snapshot layout.
+    pub(crate) fn deinterleave(&self, staged: &[u8], out: &mut [u8]) {
+        deinterleave_page_runs(
+            &self.page_table,
+            self.num_layers,
+            self.plane_bytes,
+            staged,
+            out,
+        );
+    }
+}
+
 /// De-interleaves `(run, layer, plane, page_in_run)` staged D2H bytes into the canonical
 /// `[page][layer][kd, ks, vd, vs]` KV snapshot layout.
 fn deinterleave_page_runs(
@@ -761,6 +783,103 @@ impl PagedKvDevice {
             Ok::<(), KvError>(())
         })?;
         Ok(pages)
+    }
+
+    pub(crate) fn deinterleave_spec(
+        &self,
+        slot: usize,
+        num_pages: usize,
+    ) -> Result<PagedDeinterleaveSpec, KvError> {
+        let pt = self.pool.page_table(slot);
+        ensure_plan!(
+            num_pages <= pt.len(),
+            "deinterleave_spec exceeds allocated pages for slot"
+        );
+        Ok(PagedDeinterleaveSpec {
+            page_table: pt[..num_pages].to_vec(),
+            num_layers: self.layers.len(),
+            plane_bytes: self.plane_bytes,
+        })
+    }
+
+    /// Enqueues a tiny CCS D2D copy of ONLY the single partial tail KV page (`tokens % 64 != 0`)
+    /// into `dst_gpu[dst_off..]` in canonical `[layer][kd, ks, vd, vs]` order.
+    pub(crate) fn stage_partial_tail_page_d2d(
+        &self,
+        slot: usize,
+        list: &mut ImmediateList,
+        dst_gpu: &mut DeviceBuffer,
+        dst_off: usize,
+        num_tokens: usize,
+    ) -> Result<usize, KvError> {
+        if num_tokens == 0 || num_tokens.is_multiple_of(KV_PAGE_TOKENS) {
+            return Ok(0);
+        }
+        let tail_logical = num_tokens / KV_PAGE_TOKENS;
+        let pt = self.pool.page_table(slot);
+        ensure_plan!(
+            tail_logical < pt.len(),
+            "stage_partial_tail_page_d2d exceeds allocated pages for slot"
+        );
+        let phys = usize::try_from(pt[tail_logical])
+            .map_err(|_| KvError::InvalidPlan("negative physical KV page id"))?;
+        let mut cur = dst_off;
+        for layer in &self.layers {
+            for (slice, n) in layer.0.into_iter().zip(self.plane_bytes) {
+                slice.offset_bytes(phys * n).copy_d2d_to_buf(
+                    &self.kv_arena,
+                    list,
+                    dst_gpu,
+                    cur,
+                    n,
+                    None,
+                    &[],
+                )?;
+                cur += n;
+            }
+        }
+        Ok(cur - dst_off)
+    }
+
+    /// Enqueues coalesced BCS D2H copies of immutable full pages `pt[page_start..page_start + num_pages]`
+    /// into `stage[stage_off..]`, applying `wait` to the first DMA packet only (zero host sync).
+    pub(crate) fn enqueue_full_pages_d2h(
+        &self,
+        slot: usize,
+        list: &mut ImmediateList,
+        stage: &mut PinnedHostBuffer,
+        stage_off: usize,
+        (page_start, num_pages): (usize, usize),
+        wait: &[&Event],
+    ) -> Result<usize, KvError> {
+        if num_pages == 0 {
+            return Ok(0);
+        }
+        let pt = self.pool.page_table(slot);
+        let page_end = page_start + num_pages;
+        ensure_plan!(
+            page_end <= pt.len(),
+            "enqueue_full_pages_d2h exceeds allocated pages for slot"
+        );
+        let mut first_wait = wait;
+        try_for_each_run_plane(
+            &self.layers,
+            self.plane_bytes,
+            &pt[page_start..page_end],
+            |slice, rel_off, len| {
+                slice.copy_d2h(
+                    &self.kv_arena,
+                    list,
+                    stage,
+                    stage_off + rel_off,
+                    len,
+                    None,
+                    first_wait,
+                )?;
+                first_wait = &[];
+                Ok(())
+            },
+        )
     }
 
     pub fn capture_slot_pages_d2h(

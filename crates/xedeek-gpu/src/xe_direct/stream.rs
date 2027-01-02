@@ -87,6 +87,20 @@ const CCS_COPY_ROW_CHUNKS: usize = 512;
 /// Bounded userspace spin before falling back to `DRM_IOCTL_XE_WAIT_USER_FENCE`.
 const STREAM_SPIN_BUDGET: Duration = Duration::from_millis(2);
 
+/// Returns `true` when an explicit VRAM semaphore wait guarantees CCS already flushed L3 to GDDR6,
+/// allowing BCS to open without host-side CCS persistent-ring parking.
+#[inline]
+pub(crate) fn bcs_wait_skips_ccs_park(wait: &[XeWait]) -> bool {
+    wait.iter().any(|w| w.ccs_flushed_l3)
+}
+
+/// Returns `true` when a BCS copy writes into device VRAM (requiring CCS cache invalidation on
+/// subsequent CCS reads). Pure D2H copies (`Vram -> System`) leave VRAM untouched.
+#[inline]
+pub(crate) const fn bcs_copy_writes_vram(dst: XeBufferPlacement) -> bool {
+    matches!(dst, XeBufferPlacement::Vram)
+}
+
 /// Compute `(group_size, group_count, n_dwords)` for `launch_xe_copy_d2h_uc`, returning `None`
 /// unless the copy is a 4B-aligned `4 B..=16 KiB` VRAM->System transfer on CCS.
 pub(crate) fn plan_ccs_d2h_uc_copy(
@@ -309,6 +323,15 @@ impl HostWriteState {
     }
 }
 
+/// Tracks whether a BCS batch modified device VRAM (requiring CCS cache invalidation on next read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BcsWriteTarget {
+    /// Only Host SYSMEM was written (pure D2H); VRAM contents are unchanged.
+    HostOnly,
+    /// At least one BCS command wrote to device VRAM (`H2D`, `D2D`, or `fill_zero`).
+    Vram,
+}
+
 struct OpenBatch {
     engine: XeEngine,
     slot: usize,
@@ -322,6 +345,7 @@ struct OpenBatch {
     ccs_state: Option<CcsMode>,
     host_write: HostWriteState,
     llc_flushed: bool,
+    bcs_write_target: BcsWriteTarget,
     /// `true` immediately after a CCS `COMPUTE_WALKER` whose post-dispatch `PIPE_CONTROL`
     /// already flushed HDC/untyped data port and stalled CS, so a back-to-back `barrier()`
     /// avoids emitting a redundant second `PIPE_CONTROL` stall.
@@ -484,7 +508,11 @@ impl XeStreamQueue {
         need_dw: usize,
         need_ioh: usize,
     ) -> L0Result<&mut OpenBatch> {
-        self.begin_with_stage(engine, need_dw, need_ioh, 0)
+        self.begin_inner(engine, need_dw, need_ioh, 0, false)
+    }
+
+    fn begin_bcs(&mut self, need_dw: usize, skip_ccs_park: bool) -> L0Result<&mut OpenBatch> {
+        self.begin_inner(XeEngine::Bcs, need_dw, 0, 0, skip_ccs_park)
     }
 
     fn begin_with_stage(
@@ -493,6 +521,17 @@ impl XeStreamQueue {
         need_dw: usize,
         need_ioh: usize,
         need_stage: usize,
+    ) -> L0Result<&mut OpenBatch> {
+        self.begin_inner(engine, need_dw, need_ioh, need_stage, false)
+    }
+
+    fn begin_inner(
+        &mut self,
+        engine: XeEngine,
+        need_dw: usize,
+        need_ioh: usize,
+        need_stage: usize,
+        skip_bcs_ccs_park: bool,
     ) -> L0Result<&mut OpenBatch> {
         let (max_cmd_dw, max_ioh_bytes, max_stage_bytes, tail_reserve) = self.slot_limits(engine);
         if need_ioh + IOH_RESERVED > max_ioh_bytes {
@@ -511,11 +550,17 @@ impl XeStreamQueue {
                 || b.ioh.len() + need_ioh > max_ioh_bytes
                 || b.h2d_stage.len() + need_stage > max_stage_bytes
         });
+        let rotating_same_bcs = must_rotate
+            && engine == XeEngine::Bcs
+            && self
+                .open
+                .as_ref()
+                .is_some_and(|b| b.engine == XeEngine::Bcs);
         if must_rotate {
             self.submit()?;
         }
         if self.open.is_none() {
-            self.open_batch(engine)?;
+            self.open_batch(engine, skip_bcs_ccs_park || rotating_same_bcs)?;
         }
         self.open
             .as_mut()
@@ -530,14 +575,17 @@ impl XeStreamQueue {
         }
     }
 
-    fn open_batch(&mut self, engine: XeEngine) -> L0Result<()> {
+    fn open_batch(&mut self, engine: XeEngine, skip_bcs_ccs_park: bool) -> L0Result<()> {
         if engine == XeEngine::Bcs {
-            // Bounded park on engine switch + cross-stream L3 flush so BCS sees fresh GDDR6 data
-            // written by any persistent CCS ring in this context.
+            // Bounded park on same-stream engine switch. Cross-stream CCS L3 flush is skipped
+            // when the BCS batch explicitly waits on a CCS VRAM semaphore that already emitted
+            // `encode_ccs_full_flush`, keeping the CCS persistent ring armed with zero host stall.
             if let Some(ccs) = self.ccs.as_ref() {
                 ccs.park()?;
             }
-            self.coherence.prepare_bcs_read()?;
+            if !skip_bcs_ccs_park {
+                self.coherence.prepare_bcs_read()?;
+            }
         }
         self.engine_queue(engine)?;
         let (idx, ioh_base_va, ioh_slot_offset, stage_slot_offset, ioh_uncached) =
@@ -599,6 +647,7 @@ impl XeStreamQueue {
             let wait = XeWait {
                 vram_va: self.handoff.gpu_va(),
                 value: self.handoff_seq,
+                ccs_flushed_l3: false,
             };
             encode_wait(self.gen(), engine, &wait, &mut cmd);
         }
@@ -631,6 +680,7 @@ impl XeStreamQueue {
             ccs_state: inherited_ccs,
             host_write: HostWriteState::Clean,
             llc_flushed: false,
+            bcs_write_target: BcsWriteTarget::HostOnly,
             post_walker_flushed: false,
         });
         Ok(())
@@ -696,7 +746,7 @@ impl XeStreamQueue {
         if ccs_on_ring && !batch.llc_flushed && !need_flush {
             self.coherence.mark_ccs_l3_dirty();
         }
-        if batch.engine == XeEngine::Bcs {
+        if batch.engine == XeEngine::Bcs && batch.bcs_write_target == BcsWriteTarget::Vram {
             self.coherence.note_bcs_write();
         }
         if batch.engine == XeEngine::Ccs {
@@ -1146,7 +1196,10 @@ impl XeStreamQueue {
         }
         let blits = len / (64 * 1024 * 1024) + 4;
         let need = blits * BLIT_DWORDS + wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 16;
-        let b = self.begin(XeEngine::Bcs, need, 0)?;
+        let b = self.begin_bcs(need, bcs_wait_skips_ccs_park(wait))?;
+        if bcs_copy_writes_vram(dst.1) {
+            b.bcs_write_target = BcsWriteTarget::Vram;
+        }
         bcs_op(gen, b, signal, wait, |out| {
             encode_bcs_blits(gen, src.0, src.1, dst.0, dst.1, len, out)
         })
@@ -1286,8 +1339,9 @@ impl XeStreamQueue {
             let last = done + piece == len;
             let chunks = piece.div_ceil(ZERO_CHUNK_BYTES);
             let need = chunks * BLITS_PER_CHUNK * BLIT_DWORDS + wait.len() * WAIT_DWORDS + 64;
-            let b = self.begin(XeEngine::Bcs, need, 0)?;
             let waits = if done == 0 { wait } else { &[] };
+            let b = self.begin_bcs(need, bcs_wait_skips_ccs_park(waits))?;
+            b.bcs_write_target = BcsWriteTarget::Vram;
             let sig = if last { signal } else { None };
             bcs_op(gen, b, sig, waits, |out| {
                 (0..piece).step_by(ZERO_CHUNK_BYTES).try_for_each(|off| {
@@ -1308,12 +1362,35 @@ impl XeStreamQueue {
         Ok(())
     }
 
+    /// Flush CCS L3/LLC caches to GDDR6 VRAM and emit a VRAM-local semaphore signal for a
+    /// waiting hardware BCS queue (`PIPE_CONTROL(flush_llc)` + `MI_STORE_DATA_IMM`), keeping
+    /// the CCS persistent ring armed with zero host stall.
+    pub(crate) fn signal_vram_for_bcs(&mut self, sig: &XeSignal) -> L0Result<()> {
+        let b = self.begin(XeEngine::Ccs, SIGNAL_DWORDS + 16, 0)?;
+        encode_signal_stores(
+            XeEngine::Ccs,
+            sig.vram_va,
+            Some(sig.host_va),
+            sig.value,
+            true,
+            &mut b.cmd,
+        );
+        b.host_write = HostWriteState::Clean;
+        b.llc_flushed = true;
+        b.post_walker_flushed = true;
+        Ok(())
+    }
+
     /// Append an execution/memory barrier on the open engine (or the stream's home engine).
     pub(crate) fn barrier(&mut self, signal: Option<&XeSignal>, wait: &[XeWait]) -> L0Result<()> {
         let engine = self.open.as_ref().map_or(self.home, |b| b.engine);
         let gen = self.gen();
         let need = wait.len() * WAIT_DWORDS + SIGNAL_DWORDS + 8;
-        let b = self.begin(engine, need, 0)?;
+        let b = if engine == XeEngine::Bcs {
+            self.begin_bcs(need, bcs_wait_skips_ccs_park(wait))?
+        } else {
+            self.begin(engine, need, 0)?
+        };
         for w in wait {
             encode_wait(gen, engine, w, &mut b.cmd);
             b.post_walker_flushed = false;
@@ -1507,5 +1584,51 @@ mod tests {
         assert_eq!(plan_ccs_d2h_uc_copy(true, vram, vram, 4096), None);
         assert_eq!(plan_ccs_d2h_uc_copy(true, sys, vram, 4096), None);
         assert_eq!(plan_ccs_d2h_uc_copy(true, sys, sys, 4096), None);
+    }
+
+    #[test]
+    fn bcs_interlock_skips_ccs_park_only_for_l3_flushed_vram_waits_and_classifies_d2h() {
+        let plain_wait = XeWait {
+            vram_va: 0x10_0040_0000,
+            value: 1,
+            ccs_flushed_l3: false,
+        };
+        let flushed_wait = XeWait {
+            vram_va: 0x10_0040_0040,
+            value: 2,
+            ccs_flushed_l3: true,
+        };
+        assert!(!bcs_wait_skips_ccs_park(&[]));
+        assert!(!bcs_wait_skips_ccs_park(&[plain_wait]));
+        assert!(bcs_wait_skips_ccs_park(&[flushed_wait]));
+        assert!(bcs_wait_skips_ccs_park(&[plain_wait, flushed_wait]));
+
+        // Pure BCS D2H (VRAM -> System) does not dirty VRAM, avoiding spurious CCS invalidations.
+        assert!(!bcs_copy_writes_vram(XeBufferPlacement::System));
+        assert!(bcs_copy_writes_vram(XeBufferPlacement::Vram));
+
+        // Verify CCS cross-engine signal emits full L3/LLC PIPE_CONTROL flush + VRAM/Host stores.
+        let mut cmd = Vec::new();
+        encode_signal_stores(
+            XeEngine::Ccs,
+            0x10_0040_0040,
+            Some(0x10_0001_0000),
+            9,
+            true,
+            &mut cmd,
+        );
+        // PipeControl(6) + 2 x MiStoreDataImm(5) = 16 DW; flush_llc bit (DW1 bit 26) must be set.
+        assert_eq!(cmd.len(), 16);
+        assert_ne!(cmd[1] & (1 << 26), 0);
+        assert_eq!(
+            u64::from(cmd[7]) | (u64::from(cmd[8]) << 32),
+            0x10_0040_0040
+        );
+        assert_eq!(cmd[9], 9);
+        assert_eq!(
+            u64::from(cmd[12]) | (u64::from(cmd[13]) << 32),
+            0x10_0001_0000
+        );
+        assert_eq!(cmd[14], 9);
     }
 }

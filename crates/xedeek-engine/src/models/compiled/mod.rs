@@ -1187,9 +1187,9 @@ impl CompiledEngine {
             .as_ref()
             .map_or_else(PrefixCacheStats::default, PrefixCacheManager::stats)
     }
-    /// Blocks until all queued async L2 NVMe prefix cache writes hit disk.
-    pub fn flush_nvme_cache(&self) {
-        if let Some(pc) = self.prefix_cache.as_ref() {
+    /// Awaits any in-flight BCS snapshot and blocks until queued L2 NVMe writes hit disk.
+    pub fn flush_nvme_cache(&mut self) {
+        if let Some(pc) = self.prefix_cache.as_mut() {
             pc.flush_nvme();
         }
         self.cache.nvme_cache.flush();

@@ -193,7 +193,7 @@ tr:hover td{background:rgba(56,189,248,.04)}
   <div class="card-head"><span>Forensic Recent Requests</span><span id="tbl-summary" class="mono">last 50</span></div>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Time</th><th>Client</th><th>Tier+Restore</th><th class="num">Cached/Prompt</th><th class="num">Gen</th><th class="num">TTFT</th><th class="num">Decode</th><th class="num">Acc% / k / t·s</th><th class="num">ms/step</th><th class="num">dec / pre hit</th><th class="num">RAM GB/s</th><th class="num">swaps/r</th><th class="num">GAP (d+lm+c+s)</th><th>Finish</th></tr></thead>
+      <thead><tr><th>Time</th><th>Client</th><th>Tier+Restore</th><th class="num">Cached/Prompt</th><th class="num">Gen</th><th class="num">TTFT</th><th class="num">Decode</th><th class="num">Acc% / k / t·s</th><th class="num">ms/step</th><th class="num">dec / pre hit</th><th class="num">RAM GB/s</th><th class="num">swaps/r</th><th class="num" title="draft + lm_head + commit + submit_gap (residual decode_ms minus accounted buckets)">GAP (d+lm+c+s)</th><th>Finish</th></tr></thead>
       <tbody id="req-tbody"><tr><td colspan="14" class="empty">Waiting for requests…</td></tr></tbody>
     </table>
   </div>
@@ -213,7 +213,7 @@ const setTexts = m => Object.entries(m).forEach(([id, v]) => $(id).textContent =
 const setToggle = (id, text) => { const el = $(id); el.style.display = text ? '' : 'none'; if (text) el.textContent = text; };
 const setGauge = (id, pct, txt, bg) => { $(id).style.width = pct.toFixed(1) + '%'; if (bg) $(id).style.background = bg; $(id + '-txt').textContent = txt; };
 
-const WF_SEGS = [['route_wait','#818cf8'],['cpu_cold','#f59e0b'],['draft','#a78bfa'],['lm_head','#06b6d4'],['commit','#22c55e'],['submit_gap','#f43f5e']];
+const WF_SEGS = [['route_wait','#818cf8',''],['cpu_cold','#f59e0b',''],['draft','#a78bfa',''],['lm_head','#06b6d4',''],['commit','#22c55e',''],['submit_gap','#f43f5e',' (residual: decode_ms - accounted buckets)']];
 const SPARKS = [
   ['tok',  '#38bdf8', 'tok/s', r => Number(r.decode_tok_s || 0)],
   ['step', '#f59e0b', 'ms',    r => r.ms_per_step != null ? Number(r.ms_per_step) : null],
@@ -225,14 +225,14 @@ function renderWaterfall(wf) {
   const total = Number(wf.total_step || 0);
   $('wf-total').textContent = total.toFixed(2) + ' ms/step';
   let x = 0, rects = '';
-  $('wf-legend').innerHTML = WF_SEGS.map(([k, col]) => {
+  $('wf-legend').innerHTML = WF_SEGS.map(([k, col, note]) => {
     const v = total > 0 ? Math.max(0, Number(wf[k] || 0)) : 0, pct = total > 0 ? (v / total) * 100 : 0, rw = (pct / 100) * 600;
     if (rw > 0.3) {
-      rects += `<rect x="${x.toFixed(2)}" y="0" width="${rw.toFixed(2)}" height="34" fill="${col}"><title>${k}: ${v.toFixed(2)} ms (${pct.toFixed(1)}%)</title></rect>`;
+      rects += `<rect x="${x.toFixed(2)}" y="0" width="${rw.toFixed(2)}" height="34" fill="${col}"><title>${k}${note}: ${v.toFixed(2)} ms (${pct.toFixed(1)}%)</title></rect>`;
       if (rw > 44) rects += `<text x="${(x + rw / 2).toFixed(1)}" y="21" text-anchor="middle" fill="#090d14" font-weight="700" font-size="10.5" font-family="ui-monospace,monospace">${pct.toFixed(0)}%</text>`;
       x += rw;
     }
-    return `<div class="wf-item"><span class="wf-lbl"><span class="swatch" style="background:${col}"></span>${k}</span><span>${v.toFixed(2)}ms · ${total > 0 ? pct.toFixed(1) : '0'}%</span></div>`;
+    return `<div class="wf-item" title="${k}${note}"><span class="wf-lbl"><span class="swatch" style="background:${col}"></span>${k}</span><span>${v.toFixed(2)}ms · ${total > 0 ? pct.toFixed(1) : '0'}%</span></div>`;
   }).join('');
   $('svg-wf').innerHTML = total > 0 ? rects : `<rect width="600" height="34" fill="#151d29"/><text x="300" y="21" text-anchor="middle" fill="#7e90a8" font-size="11" font-family="ui-monospace,monospace">No verify steps recorded</text>`;
 }

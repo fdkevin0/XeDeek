@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, WeightQuant};
-use xedeek_gpu::{L0Runtime, PinnedHostBuffer};
+use xedeek_gpu::L0Runtime;
 use xedeek_runtime::api::MultimodalSpanKey;
 
 use crate::causal_target::align64;
 use crate::kv::nvme::{ColdBoxDirectory, ColdExtentPayload, MountedCheckpointGuard};
 use crate::kv::nvme_cache::NvmeStateCache;
-use crate::kv::paged::{kv_page_byte_strides, PagedKvDevice, QsaLayerKvBuffers};
+use crate::kv::paged::{
+    kv_page_byte_strides, PagedDeinterleaveSpec, PagedKvDevice, QsaLayerKvBuffers,
+};
 pub use crate::kv::MIN_EXACT_PREFIX_LEN;
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore, PrefillPlan, KV_PAGE_TOKENS};
 use crate::state::{SnapshotSegment, StateArena};
@@ -158,6 +160,36 @@ pub(crate) trait PrefixCacheHost {
     ) -> Result<bool, EngineError> {
         Ok(false)
     }
+
+    /// Optional offline deterministic BCS capture hook for Tier 1 unit tests (unused in production).
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test-only offline seam mirroring stage_snapshot_async_slot inputs"
+    )]
+    fn try_offline_async_capture(
+        &mut self,
+        _slot: usize,
+        _tokens: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+        _next_token: Option<i32>,
+        _tok_hist: [i32; 2],
+        _layout: &StateLayout,
+        _offs: &StateOffsets,
+        _mut_plan: &MutableTailPlan,
+    ) -> Option<Result<CaptureOutcome, EngineError>> {
+        None
+    }
+
+    /// Optional offline deterministic restore hook for Tier 1 unit tests (unused in production).
+    #[cfg(test)]
+    fn try_offline_restore(
+        &mut self,
+        _slot: usize,
+        _snap: &PrefixSnapshot,
+    ) -> Option<Result<(), EngineError>> {
+        None
+    }
 }
 
 /// Number of top routed experts captured per layer in a snapshot's TinyLFU sketch.
@@ -194,9 +226,97 @@ pub(crate) struct PrefixSnapshot {
     pub cold_mount: Option<(ColdBoxDirectory, MountedCheckpointGuard)>,
 }
 
+/// Deferred Paged KV de-interleave span inside a pinned host staging buffer.
+pub(crate) struct PagedDeinterleaveRegion {
+    pub buf_off: usize,
+    pub stage_off: usize,
+    pub len: usize,
+    pub spec: PagedDeinterleaveSpec,
+}
+
+/// Split of one `StateArena` segment into an immutable full-page prefix and a mutable tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArenaSplitPlan {
+    pub(crate) seg_idx: usize,
+    pub(crate) buf_off: usize,
+    pub(crate) imm_len: usize,
+    pub(crate) mut_len: usize,
+    pub(crate) gpu_off: usize,
+}
+
+/// Mutable partial tail page plan for external [`PagedKvDevice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PagedTailPlan {
+    pub(crate) buf_off: usize,
+    pub(crate) full_pages: usize,
+    pub(crate) page_bytes: usize,
+    pub(crate) gpu_off: usize,
+}
+
+/// Mutable partial tail page plan for external Tiered [`QsaLayerKvBuffers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TieredTailPlan {
+    pub(crate) imm_pages: usize,
+    pub(crate) tail_logical_page: usize,
+    pub(crate) tail_phys_page: usize,
+    pub(crate) page_k_b: usize,
+    pub(crate) page_s_b: usize,
+    /// Per-layer 64B-aligned offsets `[k, v, k_scales, v_scales]` inside `stage_gpu`.
+    pub(crate) layer_gpu_offs: Vec<[usize; 4]>,
+}
+
+/// Pure, deterministic CCS mutable-tail staging and BCS D2H layout plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MutableTailPlan {
+    pub(crate) arena: Vec<ArenaSplitPlan>,
+    pub(crate) paged_tail: Option<PagedTailPlan>,
+    pub(crate) tiered_tail: Option<TieredTailPlan>,
+    pub(crate) mutable_gpu_bytes: usize,
+    pub(crate) immutable_vram_pages: usize,
+    pub(crate) host_stage_bytes: usize,
+}
+
+/// Deterministic offline fence seam used by Tier 1 unit tests without live GPU hardware.
+#[cfg(test)]
+pub(crate) trait OfflineBcsFence {
+    fn is_complete(&self) -> bool;
+    fn wait_and_read_stage(&mut self) -> Result<Vec<u8>, EngineError>;
+}
+
+/// Completion handle for an in-flight asynchronous BCS snapshot.
+pub(crate) enum PendingFence {
+    /// Live hardware BCS completion tracked by `AsyncSnapshotBuffers`.
+    LiveGpu,
+    /// Deterministic offline BCS queue completion handle for unit tests (zero `sleep`).
+    #[cfg(test)]
+    OfflineTest(Box<dyn OfflineBcsFence + Send>),
+}
+
+/// In-flight asynchronous BCS D2H snapshot awaiting hardware fence completion before L2 commit.
+pub(crate) struct PendingBcsSnapshot {
+    pub(crate) slot: usize,
+    pub(crate) staged: StagedSnapshot,
+    pub(crate) fence: PendingFence,
+}
+
+/// Outcome of initiating an L2 snapshot capture.
+pub(crate) enum CaptureOutcome {
+    /// Snapshot is already assembled in host memory (cold-NVMe 0-DMA or >`stage_cap` overflow).
+    Ready {
+        staged: StagedSnapshot,
+        host_stall_ms: f64,
+    },
+    /// Hardware BCS D2H is in flight; CCS has already resumed Token-1 Decode with zero host wait.
+    InFlight {
+        pending: PendingBcsSnapshot,
+        host_stall_ms: f64,
+    },
+}
+
 pub(crate) enum StagedPayload {
     Staged {
         regions: Vec<(usize, usize, usize)>,
+        paged_runs: Vec<PagedDeinterleaveRegion>,
         host_copies: Vec<(usize, Vec<u8>)>,
     },
     Assembled(Vec<u8>),
@@ -216,7 +336,7 @@ pub(crate) struct StagedSnapshot {
 impl StagedSnapshot {
     pub fn into_snapshot(
         self,
-        stage_buf: Option<&PinnedHostBuffer>,
+        stage_bytes: Option<&[u8]>,
     ) -> (
         PrefixSnapshot,
         Vec<MultimodalSpanKey>,
@@ -226,13 +346,19 @@ impl StagedSnapshot {
             StagedPayload::Assembled(b) => b,
             StagedPayload::Staged {
                 regions,
+                paged_runs,
                 host_copies,
             } => {
                 let mut b = vec![0u8; self.layout.total_bytes];
-                if let Some(st) = stage_buf {
-                    let src = st.as_bytes();
+                if let Some(src) = stage_bytes {
                     for (buf_off, st_off, len) in regions {
                         b[buf_off..buf_off + len].copy_from_slice(&src[st_off..st_off + len]);
+                    }
+                    for run in paged_runs {
+                        run.spec.deinterleave(
+                            &src[run.stage_off..run.stage_off + run.len],
+                            &mut b[run.buf_off..run.buf_off + run.len],
+                        );
                     }
                 }
                 for (buf_off, data) in host_copies {
@@ -489,14 +615,14 @@ pub(crate) fn load_nvme_snapshot<H: PrefixCacheHost>(
 
 pub(crate) fn finalize_staged_checkpoint(
     staged: StagedSnapshot,
-    stage_buf: Option<&PinnedHostBuffer>,
+    stage_bytes: Option<&[u8]>,
     nvme: Option<&NvmePrefixStore>,
     fingerprint: &str,
 ) {
     let Some(store) = nvme else {
         return;
     };
-    let (snap, multimodal_spans, cold_extents) = staged.into_snapshot(stage_buf);
+    let (snap, multimodal_spans, cold_extents) = staged.into_snapshot(stage_bytes);
     let mut meta = DiskCheckpointMeta::new(
         fingerprint.to_owned(),
         snap.tokens,

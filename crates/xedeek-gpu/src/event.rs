@@ -149,6 +149,7 @@ impl EventPool {
             imp,
             bound_sync: RefCell::new(None),
             xe_producer: RefCell::new(None),
+            xe_vram_flushed: Cell::new(false),
         })
     }
 }
@@ -221,6 +222,7 @@ pub struct Event {
     imp: EventImpl,
     bound_sync: RefCell<Option<(Weak<ListSync>, u64)>>,
     xe_producer: RefCell<Option<Weak<Mutex<XeStreamQueue>>>>,
+    xe_vram_flushed: Cell<bool>,
 }
 
 // SAFETY: Level Zero event handles are opaque driver objects safe to send across threads.
@@ -244,6 +246,7 @@ impl Event {
             imp: EventImpl::Synthetic(id),
             bound_sync: RefCell::new(None),
             xe_producer: RefCell::new(None),
+            xe_vram_flushed: Cell::new(false),
         }
     }
 
@@ -324,10 +327,15 @@ impl Event {
             .map(|(slots, index, target)| slots.signal(index, target))
     }
 
+    /// Marks this event as signaled after a full CCS L3/LLC flush to GDDR6 VRAM.
+    pub(crate) fn mark_xe_vram_flushed(&self) {
+        self.xe_vram_flushed.set(true);
+    }
+
     /// GPU-side VRAM wait under `XeDirect` (`None` for Level Zero events).
     pub(crate) fn xe_wait(&self) -> Option<XeWait> {
         self.xe_parts()
-            .map(|(slots, index, target)| slots.wait(index, target))
+            .map(|(slots, index, target)| slots.wait(index, target, self.xe_vram_flushed.get()))
     }
 
     /// Non-blocking status check (`true` if signaled, `false` if still in flight).
@@ -360,6 +368,7 @@ impl Event {
     pub fn reset(&self) -> L0Result<()> {
         *self.bound_sync.borrow_mut() = None;
         *self.xe_producer.borrow_mut() = None;
+        self.xe_vram_flushed.set(false);
         if let EventImpl::Xe { index, target } = &self.imp {
             if self
                 .pool

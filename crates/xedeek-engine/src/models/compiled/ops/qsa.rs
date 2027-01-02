@@ -449,6 +449,18 @@ impl CompiledEngine {
         let CompiledKvStore::Tiered(tkv) = &mut self.kv_store else {
             return Ok(());
         };
+        let will_migrate = pos_start + m > tkv.qsa_vram_cap_tokens
+            && tkv.host_sparse_kv[slot]
+                .as_ref()
+                .is_some_and(|h| !h.migrated);
+        if will_migrate {
+            if let Some(pc) = self.prefix_cache.as_mut() {
+                pc.await_pending_snapshot_for_slot(slot)?;
+            }
+        }
+        let CompiledKvStore::Tiered(tkv) = &mut self.kv_store else {
+            return Ok(());
+        };
         ensure_slot_kv_backing(
             &self.cfg,
             tkv.kv_quant,

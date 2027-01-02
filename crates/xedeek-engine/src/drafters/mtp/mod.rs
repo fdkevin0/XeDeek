@@ -23,7 +23,6 @@ use crate::models::compiled::ops::dhc_exec::SingleTokenDecodeOpts;
 use crate::models::compiled::ops::mtp_verify::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::models::compiled::CompiledEngine;
 use crate::policy::PromptLookupIndex;
-use crate::prefix_cache::store::StagedSnapshot;
 use crate::spec_driver::{
     copy_recent_window, ms_since, prefill_tail_len, run_draft_backend,
     run_draft_backend_interruptible_constrained, sample_mtp_topk_draft, sample_or_argmax,
@@ -188,7 +187,6 @@ impl SpeculativeDecoder {
             draft_rec: Vec::new(),
             allow_nvme: false,
             tail_argmax: None,
-            staged_tail: None,
         };
         let idx = SpecIndexes::prompt_lookup_only(&mut self.lookup, self.use_prompt_lookup);
         (backend, idx)
@@ -222,7 +220,6 @@ struct EmbeddedMtpBackend<'a> {
     draft_rec: Vec<i32>,
     allow_nvme: bool,
     tail_argmax: Option<i32>,
-    staged_tail: Option<StagedSnapshot>,
 }
 
 impl EmbeddedMtpBackend<'_> {
@@ -829,20 +826,17 @@ impl DraftBackend for EmbeddedMtpBackend<'_> {
 
     fn before_decode_loop(&mut self, req: &DraftRunReq<'_>) -> Result<(), EngineError> {
         if self.use_cache {
-            self.staged_tail = self.tail_argmax.and_then(|a| {
+            if let Some(a) = self.tail_argmax {
                 self.model
-                    .stage_prefix_slot0(req.prompt_ids, a, self.allow_nvme)
-            });
+                    .save_prefix_slot0(req.prompt_ids, Some(a), self.allow_nvme);
+            }
         }
         self.vws.ensure_allocated(self.model)
     }
 
     fn after_decode_loop(&mut self) -> Result<(), EngineError> {
         self.model.wait_pending_moe_promo()?;
-        if let Some(staged) = self.staged_tail.take() {
-            self.model.finalize_staged_prefix(staged);
-        }
-        Ok(())
+        self.model.await_pending_prefix_snapshot()
     }
 
     fn on_complete(

@@ -726,6 +726,34 @@ impl ImmediateList {
         )
     }
 
+    /// Flush CCS L3/LLC caches to GDDR6 VRAM and emit a GPU-to-GPU VRAM semaphore signal so
+    /// a hardware BCS `QueueKind::Copy` list can wait on `signal` without host stalls or
+    /// parking the persistent CCS ring.
+    ///
+    /// Under `LevelZero`, appends an in-order device barrier signaling `signal`.
+    pub fn signal_for_copy(&mut self, signal: &Event) -> L0Result<()> {
+        if self.kind != QueueKind::Compute {
+            return Err(L0Error::InvalidArgument(
+                "signal_for_copy requires a Compute (CCS) ImmediateList".into(),
+            ));
+        }
+        submit_op(
+            &self.ctx,
+            &mut self.imp,
+            &self.sync,
+            Some(signal),
+            &[],
+            true,
+            |ctx, handle| append_barrier_raw(ctx, handle, Some(signal), &[]),
+            |stream, sig, _| {
+                let s = sig.ok_or_else(|| xe_only("signal_for_copy event"))?;
+                stream.signal_vram_for_bcs(s)
+            },
+        )?;
+        signal.mark_xe_vram_flushed();
+        Ok(())
+    }
+
     /// Configure group size + arguments and enqueue a kernel launch on this Compute list.
     ///
     /// # Synchronization

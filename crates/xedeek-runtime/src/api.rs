@@ -235,7 +235,8 @@ pub struct GenMetrics {
     pub lm_head_ms: f64,
     /// Token commit & snapshot latency in milliseconds.
     pub commit_ms: f64,
-    /// Residual submit-gap latency in milliseconds.
+    /// Residual decode telemetry bucket (`decode_ms - accounted_buckets`) in milliseconds;
+    /// captures uninstrumented GPU/host time rather than pure CPU submission overhead.
     pub submit_gap_ms: f64,
     /// Adaptive-K RLS slope `beta1` in ms/token.
     pub adaptive_k_rls_slope_ms: f64,

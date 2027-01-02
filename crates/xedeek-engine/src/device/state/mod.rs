@@ -148,6 +148,60 @@ impl StateKind {
         }
     }
 
+    /// Splits `snapshot_byte_len(prefix_len, max_ctx, SnapshotMask::Full)` into
+    /// `(immutable_prefix_bytes, mutable_tail_bytes)`.
+    ///
+    /// `immutable_prefix_bytes` covers only complete, append-only pages that the next decode
+    /// token will never mutate (safe for parallel hardware BCS D2H). `mutable_tail_bytes` covers
+    /// recurrent states, circular ring buffers, and any partial tail page (`tokens % page != 0`)
+    /// that must be D2D-staged on CCS before Token-1 Decode starts.
+    #[must_use]
+    pub const fn snapshot_immutable_mutable_split(
+        self,
+        prefix_len: usize,
+        max_ctx: usize,
+    ) -> (usize, usize) {
+        let total = self.snapshot_byte_len(prefix_len, max_ctx, SnapshotMask::Full);
+        if total == 0 {
+            return (0, 0);
+        }
+        match self {
+            Self::SlotEphemeral { .. } => (0, 0),
+            Self::RecurrentFixed { .. }
+            | Self::AppendOnlyPaged {
+                ring_cap: Some(_), ..
+            } => (0, total),
+            Self::AppendOnlyPaged {
+                page_tokens,
+                bytes_per_tok,
+                ring_cap: None,
+                token_bias,
+                ..
+            } => {
+                let biased = (prefix_len as isize).saturating_add(token_bias);
+                if biased <= 0 {
+                    return (0, 0);
+                }
+                let eff_tokens = biased as usize;
+                let clamped = if eff_tokens < max_ctx {
+                    eff_tokens
+                } else {
+                    max_ctx
+                };
+                let page = if page_tokens == 0 { 1 } else { page_tokens };
+                let full_bytes = (clamped / page)
+                    .saturating_mul(page)
+                    .saturating_mul(bytes_per_tok);
+                let imm = if full_bytes < total {
+                    full_bytes
+                } else {
+                    total
+                };
+                (imm, total - imm)
+            }
+        }
+    }
+
     /// Returns the number of bytes to copy from this state into a prefix snapshot at `prefix_len`.
     #[must_use]
     pub const fn snapshot_byte_len(
@@ -683,10 +737,10 @@ impl StateArena {
         sl: DevSlice,
         list: &mut xedeek_gpu::ImmediateList,
         stage: &mut PinnedHostBuffer,
-        stage_off: usize,
-        len: usize,
+        (stage_off, len): (usize, usize),
+        (sig, wait): (Option<&xedeek_gpu::Event>, &[&xedeek_gpu::Event]),
     ) -> xedeek_gpu::L0Result<()> {
-        sl.copy_d2h(&self.arena, list, stage, stage_off, len, None, &[])
+        sl.copy_d2h(&self.arena, list, stage, stage_off, len, sig, wait)
     }
 
     pub(crate) fn copy_slice_h2d_chunked(

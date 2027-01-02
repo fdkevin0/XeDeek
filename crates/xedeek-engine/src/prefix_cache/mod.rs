@@ -12,7 +12,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use xedeek_gpu::PinnedHostBuffer;
 use xedeek_runtime::api::{MultimodalSpanKey, PromptCachePlan};
 
 use crate::kv::nvme::spans_for_prefix;
@@ -25,10 +24,10 @@ use rewind::eval_l1_match;
 pub use rewind::RewindKeepConfig;
 use rewind::{eval_l1_rewind_decision, lcp_with_spans, L1ResidentView, L1RewindDecision};
 use store::{
-    finalize_staged_checkpoint, load_nvme_snapshot, match_nvme_meta, PrefixCacheHost,
-    PrefixSnapshot, StagedSnapshot, MIN_EXACT_PREFIX_LEN,
+    finalize_staged_checkpoint, load_nvme_snapshot, match_nvme_meta, CaptureOutcome,
+    PendingBcsSnapshot, PendingFence, PrefixCacheHost, PrefixSnapshot, MIN_EXACT_PREFIX_LEN,
 };
-use transfer::{ensure_stage_buf, restore_snapshot_slot, stage_snapshot_d2h_slot};
+use transfer::{mutable_tail_upper_bound, AsyncSnapshotBuffers};
 
 pub use crate::causal_target::PrefixRestore as CacheLookupOutcome;
 
@@ -57,13 +56,20 @@ pub struct PrefixCacheStats {
     pub l2_blocks_deduped: u64,
     /// Cumulative block reads served from the L2 NVMe background prefetch cache.
     pub l2_prefetch_hits: u64,
+    /// Cumulative L2 snapshots offloaded asynchronously via hardware BCS ↔ CCS interlock.
+    pub l2_async_snapshots: u64,
+    /// Host-side handoff stall duration in ms for the most recent L2 snapshot (`< 0.5 ms` target).
+    pub last_snapshot_stall_ms: f64,
+    /// Peak host-side handoff stall duration in ms across L2 snapshots.
+    pub max_snapshot_stall_ms: f64,
 }
 
 /// Manages 2-tier L1 VRAM in-place sequence reuse and L2 NVMe `DirectBlockIo` persistence.
 pub struct PrefixCacheManager {
     nvme: NvmeStateCache,
     probe: Arc<PrefixCacheProbe>,
-    stage: Option<PinnedHostBuffer>,
+    bufs: AsyncSnapshotBuffers,
+    pending_bcs: Option<PendingBcsSnapshot>,
     l1_resident_tokens: Vec<i32>,
     l1_resident_spans: Vec<MultimodalSpanKey>,
     // The remaining resident tokens entered the cache through decode.
@@ -75,6 +81,15 @@ pub struct PrefixCacheManager {
     l1_hits: u64,
     l1_rewinds: u64,
     l2_hits: u64,
+    l2_async_snapshots: u64,
+    last_snapshot_stall_ms: f64,
+    max_snapshot_stall_ms: f64,
+}
+
+impl Drop for PrefixCacheManager {
+    fn drop(&mut self) {
+        let _ = self.await_pending_snapshot();
+    }
 }
 
 impl PrefixCacheManager {
@@ -95,23 +110,23 @@ impl PrefixCacheManager {
             meta.max_ctx,
             meta.can_rewind_default,
         ));
-        let mut stage = None;
+        let mut bufs = AsyncSnapshotBuffers::default();
         if nvme.enabled() {
             let layout = store::compute_state_layout_from_parts(meta, arena_segs, meta.max_ctx);
-            let want = match meta.external_kv {
+            let host_want = match meta.external_kv {
                 store::ExternalKvKind::Paged { bytes_per_page } => {
                     layout.max_transfer_bytes().max(bytes_per_page)
                 }
                 _ => layout.max_transfer_bytes(),
             };
-            if want > 0 {
-                ensure_stage_buf(&mut stage, rt, want)?;
-            }
+            let gpu_want = mutable_tail_upper_bound(meta, arena_segs);
+            bufs.preallocate(rt, host_want, gpu_want)?;
         }
         Ok(Self {
             nvme,
             probe,
-            stage,
+            bufs,
+            pending_bcs: None,
             l1_resident_tokens: Vec::new(),
             l1_resident_spans: Vec::new(),
             l1_prompt_len: 0,
@@ -122,6 +137,9 @@ impl PrefixCacheManager {
             l1_hits: 0,
             l1_rewinds: 0,
             l2_hits: 0,
+            l2_async_snapshots: 0,
+            last_snapshot_stall_ms: 0.0,
+            max_snapshot_stall_ms: 0.0,
         })
     }
 
@@ -149,13 +167,69 @@ impl PrefixCacheManager {
         self.nvme.enabled() && (plan.allow_nvme_spill || *plan == PromptCachePlan::default())
     }
 
-    pub(crate) fn finalize_staged_checkpoint(&mut self, staged: StagedSnapshot) {
-        finalize_staged_checkpoint(
-            staged,
-            self.stage.as_ref(),
-            self.nvme.store(),
-            self.nvme.fingerprint(),
-        );
+    /// Non-blocking poll: if an in-flight hardware BCS snapshot has completed, materializes
+    /// and submits it to L2 NVMe immediately without stalling. Returns `Ok(true)` if finalized.
+    pub(crate) fn poll_pending_snapshot(&mut self) -> Result<bool, EngineError> {
+        let Some(ref pending) = self.pending_bcs else {
+            return Ok(false);
+        };
+        let done = match &pending.fence {
+            PendingFence::LiveGpu => self.bufs.is_bcs_done()?,
+            #[cfg(test)]
+            PendingFence::OfflineTest(f) => f.is_complete(),
+        };
+        if !done {
+            return Ok(false);
+        }
+        self.await_pending_snapshot()?;
+        Ok(true)
+    }
+
+    /// Blocks until any in-flight hardware BCS snapshot finishes D2H transfer, then commits
+    /// it to L2 NVMe and releases the staging buffers for reuse.
+    pub(crate) fn await_pending_snapshot(&mut self) -> Result<(), EngineError> {
+        let Some(pending) = self.pending_bcs.take() else {
+            return Ok(());
+        };
+        match pending.fence {
+            PendingFence::LiveGpu => {
+                self.bufs.wait_bcs_done()?;
+                finalize_staged_checkpoint(
+                    pending.staged,
+                    self.bufs.host_stage_bytes(),
+                    self.nvme.store(),
+                    self.nvme.fingerprint(),
+                );
+            }
+            #[cfg(test)]
+            PendingFence::OfflineTest(mut f) => {
+                let stage_bytes = f.wait_and_read_stage()?;
+                finalize_staged_checkpoint(
+                    pending.staged,
+                    Some(&stage_bytes),
+                    self.nvme.store(),
+                    self.nvme.fingerprint(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Awaits an in-flight BCS snapshot only if it is reading from `slot`'s VRAM pages.
+    pub(crate) fn await_pending_snapshot_for_slot(
+        &mut self,
+        slot: usize,
+    ) -> Result<(), EngineError> {
+        if self.pending_bcs.as_ref().is_some_and(|p| p.slot == slot) {
+            self.await_pending_snapshot()?;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when an async hardware BCS snapshot is currently in flight.
+    #[cfg(test)]
+    pub(crate) const fn has_pending_bcs_snapshot(&self) -> bool {
+        self.pending_bcs.is_some()
     }
 
     /// Invalidates L1 resident sequence tracking (called whenever `reset_states` runs directly).
@@ -225,8 +299,9 @@ impl PrefixCacheManager {
         self.flush_nvme();
     }
 
-    /// Flushes any pending async L2 NVMe writes to disk.
-    pub fn flush_nvme(&self) {
+    /// Awaits any in-flight BCS snapshot and flushes pending async L2 NVMe writes to disk.
+    pub fn flush_nvme(&mut self) {
+        let _ = self.await_pending_snapshot();
         self.nvme.flush();
     }
 
@@ -238,6 +313,9 @@ impl PrefixCacheManager {
             l1_rewinds: self.l1_rewinds,
             pinned_root_tokens: self.pinned_root_tokens(),
             l2_hits: self.l2_hits,
+            l2_async_snapshots: self.l2_async_snapshots,
+            last_snapshot_stall_ms: self.last_snapshot_stall_ms,
+            max_snapshot_stall_ms: self.max_snapshot_stall_ms,
             ..Default::default()
         };
         if let Some(n) = self.nvme.store() {
@@ -275,6 +353,7 @@ impl PrefixCacheManager {
             self.l1_prompt_len,
             self.l1_next_argmax,
         );
+        let _ = self.poll_pending_snapshot();
     }
 
     /// Records `(prompt_ids, spans)` in the recent-prompt window for LCP checkpoint prediction.
@@ -324,7 +403,7 @@ impl PrefixCacheManager {
         let exact_next_token = (cached_tokens == prompt_ids.len())
             .then_some(snap.next_token)
             .flatten();
-        restore_snapshot_slot(host, slot, &mut self.stage, snap)?;
+        self.bufs.restore_snapshot_slot(host, slot, snap)?;
         Ok(CacheLookupOutcome {
             cache_tier: 2,
             cached_tokens,
@@ -344,6 +423,9 @@ impl PrefixCacheManager {
         need_logits: bool,
         allow_l1: bool,
     ) -> Result<CacheLookupOutcome, EngineError> {
+        // Materialize any in-flight BCS snapshot before L2 lookup, L1 rewind, slot reset,
+        // or H2D restore reuses `stage_host` or mutates `slot`'s VRAM pages.
+        self.await_pending_snapshot()?;
         let plan = host.cache_meta().prefill_plan;
         let l1_decision = {
             let view = L1ResidentView {
@@ -418,42 +500,6 @@ impl PrefixCacheManager {
         Ok(CacheLookupOutcome::default())
     }
 
-    fn stage_checkpoint_slot(
-        &mut self,
-        mut host: impl PrefixCacheHost,
-        slot: usize,
-        tokens: &[i32],
-        spans: &[MultimodalSpanKey],
-        next_token: Option<i32>,
-        allow_nvme: bool,
-    ) -> Result<Option<StagedSnapshot>, EngineError> {
-        let Some(nvme) = self.nvme.store().filter(|_| allow_nvme) else {
-            return Ok(None);
-        };
-        if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > host.cache_meta().max_ctx {
-            return Ok(None);
-        }
-        let prefix_spans = spans_for_prefix(spans, tokens.len());
-        if nvme.has_exact(
-            self.nvme.fingerprint(),
-            tokens,
-            &prefix_spans,
-            next_token.is_some(),
-            false,
-        ) {
-            return Ok(None);
-        }
-        stage_snapshot_d2h_slot(
-            &mut host,
-            slot,
-            &mut self.stage,
-            tokens,
-            prefix_spans,
-            next_token,
-        )
-        .map(Some)
-    }
-
     /// Captures and stores a checkpoint of slot `0` at `(tokens, spans)` into L2 NVMe when permitted.
     pub(crate) fn save_checkpoint(
         &mut self,
@@ -466,33 +512,83 @@ impl PrefixCacheManager {
         self.save_checkpoint_slot(host, 0, tokens, spans, next_token, allow_nvme)
     }
 
-    /// Captures and stores a checkpoint of `slot` at `(tokens, spans)` into L2 NVMe when permitted.
+    /// Asynchronously captures a checkpoint of `slot` at `(tokens, spans)` into L2 NVMe using
+    /// CCS mutable-tail staging + hardware BCS D2H with zero host stall on Token-1 Decode.
     pub(crate) fn save_checkpoint_slot(
         &mut self,
-        host: impl PrefixCacheHost,
+        mut host: impl PrefixCacheHost,
         slot: usize,
         tokens: &[i32],
         spans: &[MultimodalSpanKey],
         next_token: Option<i32>,
         allow_nvme: bool,
     ) -> Result<(), EngineError> {
-        if let Some(staged) =
-            self.stage_checkpoint_slot(host, slot, tokens, spans, next_token, allow_nvme)?
-        {
-            self.finalize_staged_checkpoint(staged);
+        let _ = self.poll_pending_snapshot()?;
+        if !allow_nvme || self.nvme.store().is_none() {
+            return Ok(());
+        }
+        if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > host.cache_meta().max_ctx {
+            return Ok(());
+        }
+        let prefix_spans = spans_for_prefix(spans, tokens.len());
+        if self.pending_bcs.as_ref().is_some_and(|p| {
+            p.staged.tokens == tokens
+                && p.staged.multimodal_spans == prefix_spans
+                && (next_token.is_none() || p.staged.next_token.is_some())
+        }) {
+            return Ok(());
+        }
+        if self.nvme.store().is_some_and(|nvme| {
+            nvme.has_exact(
+                self.nvme.fingerprint(),
+                tokens,
+                &prefix_spans,
+                next_token.is_some(),
+                false,
+            )
+        }) {
+            return Ok(());
+        }
+        // Await any prior in-flight BCS snapshot strictly before reusing `stage_host`/`stage_gpu`.
+        self.await_pending_snapshot()?;
+        match self.bufs.stage_snapshot_async_slot(
+            &mut host,
+            slot,
+            tokens,
+            prefix_spans,
+            next_token,
+        )? {
+            CaptureOutcome::Ready {
+                staged,
+                host_stall_ms,
+            } => {
+                self.record_snapshot_stall(host_stall_ms, false);
+                finalize_staged_checkpoint(
+                    staged,
+                    self.bufs.host_stage_bytes(),
+                    self.nvme.store(),
+                    self.nvme.fingerprint(),
+                );
+            }
+            CaptureOutcome::InFlight {
+                pending,
+                host_stall_ms,
+            } => {
+                self.record_snapshot_stall(host_stall_ms, true);
+                self.pending_bcs = Some(pending);
+            }
         }
         Ok(())
     }
 
-    pub(crate) fn stage_prompt_checkpoint(
-        &mut self,
-        host: impl PrefixCacheHost,
-        tokens: &[i32],
-        spans: &[MultimodalSpanKey],
-        next_token: Option<i32>,
-        allow_nvme: bool,
-    ) -> Result<Option<StagedSnapshot>, EngineError> {
-        self.stage_checkpoint_slot(host, 0, tokens, spans, next_token, allow_nvme)
+    fn record_snapshot_stall(&mut self, stall_ms: f64, is_async: bool) {
+        if is_async {
+            self.l2_async_snapshots += 1;
+        }
+        self.last_snapshot_stall_ms = stall_ms;
+        if stall_ms > self.max_snapshot_stall_ms {
+            self.max_snapshot_stall_ms = stall_ms;
+        }
     }
 
     /// Taking slot zero for a request consumes the previous mapping before any
@@ -545,7 +641,8 @@ mod tests {
         PrefixCacheManager {
             nvme,
             probe,
-            stage: None,
+            bufs: AsyncSnapshotBuffers::default(),
+            pending_bcs: None,
             l1_resident_tokens: Vec::new(),
             l1_resident_spans: Vec::new(),
             l1_prompt_len: 0,
@@ -556,6 +653,9 @@ mod tests {
             l1_hits: 0,
             l1_rewinds: 0,
             l2_hits: 0,
+            l2_async_snapshots: 0,
+            last_snapshot_stall_ms: 0.0,
+            max_snapshot_stall_ms: 0.0,
         }
     }
 
@@ -738,7 +838,8 @@ mod tests {
         let mut mgr = PrefixCacheManager {
             nvme: nvme.clone_handle(),
             probe,
-            stage: None,
+            bufs: AsyncSnapshotBuffers::default(),
+            pending_bcs: None,
             l1_resident_tokens: Vec::new(),
             l1_resident_spans: Vec::new(),
             l1_prompt_len: 0,
@@ -749,6 +850,9 @@ mod tests {
             l1_hits: 0,
             l1_rewinds: 0,
             l2_hits: 0,
+            l2_async_snapshots: 0,
+            last_snapshot_stall_ms: 0.0,
+            max_snapshot_stall_ms: 0.0,
         };
 
         let root: Vec<i32> = (100..132).collect();
@@ -1173,7 +1277,8 @@ mod tests {
         let mut mgr = PrefixCacheManager {
             nvme: nvme.clone_handle(),
             probe,
-            stage: None,
+            bufs: AsyncSnapshotBuffers::default(),
+            pending_bcs: None,
             l1_resident_tokens: Vec::new(),
             l1_resident_spans: Vec::new(),
             l1_prompt_len: 0,
@@ -1184,6 +1289,9 @@ mod tests {
             l1_hits: 0,
             l1_rewinds: 0,
             l2_hits: 0,
+            l2_async_snapshots: 0,
+            last_snapshot_stall_ms: 0.0,
+            max_snapshot_stall_ms: 0.0,
         };
         let tokens: Vec<i32> = (1..=1024).collect(); // 16 pages: 1 sink + 13 cold + 2 tail
         let mut src_host = ColdSessionMockHost::new(16);
@@ -1226,5 +1334,557 @@ mod tests {
 
         (&mut dst_host).reset_for_miss(0, true).unwrap();
         assert!(!store.is_checkpoint_mounted(hash));
+    }
+
+    #[derive(Clone, Copy)]
+    enum OfflineBcsSrc {
+        LiveKvK { slot: usize, page: usize },
+        LiveKvV { slot: usize, page: usize },
+        LiveKvKs { slot: usize, page: usize },
+        LiveKvVs { slot: usize, page: usize },
+        GpuStage { gpu_off: usize, len: usize },
+    }
+
+    struct OfflineBcsJob {
+        src: OfflineBcsSrc,
+        host_off: usize,
+    }
+
+    struct OfflineBcsSimState {
+        page_k_b: usize,
+        page_s_b: usize,
+        rec_bytes: usize,
+        recurrent: Vec<Vec<u8>>,
+        kv_k: Vec<Vec<Vec<u8>>>,
+        kv_v: Vec<Vec<Vec<u8>>>,
+        kv_ks: Vec<Vec<Vec<u8>>>,
+        kv_vs: Vec<Vec<Vec<u8>>>,
+        stage_gpu: Vec<u8>,
+        stage_host: Vec<u8>,
+        ccs_d2d_ops: usize,
+        ccs_signals: u64,
+        ccs_syncs: usize,
+        bcs_waits: usize,
+        bcs_completions: usize,
+    }
+
+    impl OfflineBcsSimState {
+        fn new(slots: usize, pages_per_slot: usize) -> Self {
+            let (page_k_b, page_s_b, rec_bytes) = (256, 64, 512);
+            let mk_pages = |base: u8| -> Vec<Vec<Vec<u8>>> {
+                (0..slots)
+                    .map(|s| {
+                        (0..pages_per_slot)
+                            .map(|p| vec![base.wrapping_add((s * 16 + p) as u8); page_k_b])
+                            .collect()
+                    })
+                    .collect()
+            };
+            let mk_scales = |base: u8| -> Vec<Vec<Vec<u8>>> {
+                (0..slots)
+                    .map(|s| {
+                        (0..pages_per_slot)
+                            .map(|p| vec![base.wrapping_add((s * 16 + p) as u8); page_s_b])
+                            .collect()
+                    })
+                    .collect()
+            };
+            let recurrent = (0..slots)
+                .map(|s| vec![0x90u8.wrapping_add(s as u8); rec_bytes])
+                .collect();
+            Self {
+                page_k_b,
+                page_s_b,
+                rec_bytes,
+                recurrent,
+                kv_k: mk_pages(0x10),
+                kv_v: mk_pages(0x30),
+                kv_ks: mk_scales(0x50),
+                kv_vs: mk_scales(0x70),
+                stage_gpu: Vec::new(),
+                stage_host: Vec::new(),
+                ccs_d2d_ops: 0,
+                ccs_signals: 0,
+                ccs_syncs: 0,
+                bcs_waits: 0,
+                bcs_completions: 0,
+            }
+        }
+
+        fn mutate_token1_decode(&mut self, slot: usize, tail_page: usize, tag: u8) {
+            self.recurrent[slot].fill(tag);
+            self.kv_k[slot][tail_page].fill(tag);
+            self.kv_v[slot][tail_page].fill(tag);
+            self.kv_ks[slot][tail_page].fill(tag);
+            self.kv_vs[slot][tail_page].fill(tag);
+        }
+
+        fn wipe_slot(&mut self, slot: usize) {
+            self.recurrent[slot].fill(0);
+            for p in 0..self.kv_k[slot].len() {
+                self.kv_k[slot][p].fill(0);
+                self.kv_v[slot][p].fill(0);
+                self.kv_ks[slot][p].fill(0);
+                self.kv_vs[slot][p].fill(0);
+            }
+        }
+    }
+
+    struct DeferredOfflineFence {
+        sim: Arc<std::sync::Mutex<OfflineBcsSimState>>,
+        wait_seq: u64,
+        jobs: Vec<OfflineBcsJob>,
+        done: bool,
+    }
+
+    impl store::OfflineBcsFence for DeferredOfflineFence {
+        fn is_complete(&self) -> bool {
+            self.done
+        }
+
+        fn wait_and_read_stage(&mut self) -> Result<Vec<u8>, EngineError> {
+            let mut s = self.sim.lock().unwrap();
+            assert!(
+                s.ccs_signals >= self.wait_seq,
+                "BCS waited on unsignaled CCS VRAM semaphore"
+            );
+            s.bcs_waits += 1;
+            if !self.done {
+                for job in &self.jobs {
+                    let bytes: Vec<u8> = match job.src {
+                        OfflineBcsSrc::LiveKvK { slot, page } => s.kv_k[slot][page].clone(),
+                        OfflineBcsSrc::LiveKvV { slot, page } => s.kv_v[slot][page].clone(),
+                        OfflineBcsSrc::LiveKvKs { slot, page } => s.kv_ks[slot][page].clone(),
+                        OfflineBcsSrc::LiveKvVs { slot, page } => s.kv_vs[slot][page].clone(),
+                        OfflineBcsSrc::GpuStage { gpu_off, len } => {
+                            s.stage_gpu[gpu_off..gpu_off + len].to_vec()
+                        }
+                    };
+                    let end = job.host_off + bytes.len();
+                    s.stage_host[job.host_off..end].copy_from_slice(&bytes);
+                }
+                s.bcs_completions += 1;
+                self.done = true;
+            }
+            Ok(s.stage_host.clone())
+        }
+    }
+
+    struct OfflineAsyncBcsHost {
+        sim: Arc<std::sync::Mutex<OfflineBcsSimState>>,
+        page_k_b: usize,
+        page_s_b: usize,
+        rec_bytes: usize,
+    }
+
+    impl OfflineAsyncBcsHost {
+        fn new(slots: usize, pages_per_slot: usize) -> Self {
+            let sim = OfflineBcsSimState::new(slots, pages_per_slot);
+            Self {
+                page_k_b: sim.page_k_b,
+                page_s_b: sim.page_s_b,
+                rec_bytes: sim.rec_bytes,
+                sim: Arc::new(std::sync::Mutex::new(sim)),
+            }
+        }
+
+        fn counters(&self) -> (usize, u64, usize, usize, usize) {
+            let s = self.sim.lock().unwrap();
+            (
+                s.ccs_d2d_ops,
+                s.ccs_signals,
+                s.ccs_syncs,
+                s.bcs_waits,
+                s.bcs_completions,
+            )
+        }
+
+        fn slot_snapshot(&self, slot: usize) -> (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let s = self.sim.lock().unwrap();
+            (
+                s.recurrent[slot].clone(),
+                s.kv_k[slot].clone(),
+                s.kv_ks[slot].clone(),
+            )
+        }
+    }
+
+    impl PrefixCacheHost for &mut OfflineAsyncBcsHost {
+        fn cache_meta(&self) -> store::HostCacheMeta {
+            store::HostCacheMeta {
+                max_ctx: 4096,
+                vram_kv_cap_tokens: 4096,
+                prefill_plan: PrefillPlan::Chunked(512),
+                can_rewind_default: false,
+                external_kv: store::ExternalKvKind::Tiered {
+                    num_layers: 1,
+                    page_k_bytes: self.page_k_b,
+                    page_s_bytes: self.page_s_b,
+                },
+            }
+        }
+        fn slot_meta(&self, _: usize) -> store::SlotTransferMeta<'_> {
+            store::SlotTransferMeta {
+                tok_hist: [11, 22],
+                has_host_sparse_kv: false,
+                migrated: false,
+                use_paged_vram: false,
+                page_table: &[],
+            }
+        }
+        fn arena_snapshot_segments(
+            &self,
+            _: usize,
+            n_tok: usize,
+        ) -> Vec<crate::state::SnapshotSegment> {
+            let kind = crate::state::StateKind::RecurrentFixed {
+                byte_len: self.rec_bytes,
+                ring: None,
+                rollback: crate::state::RollbackKind::SnapshotReplay,
+            };
+            vec![crate::state::SnapshotSegment {
+                descriptor_idx: 0,
+                slice: crate::causal_target::DevSlice::null(),
+                byte_len: if n_tok == 0 { 0 } else { self.rec_bytes },
+                kind,
+            }]
+        }
+        fn state_transfer_mut(
+            &mut self,
+        ) -> (
+            &mut xedeek_gpu::L0Runtime,
+            Option<&mut crate::state::StateArena>,
+            store::ExternalKvTransfer<'_>,
+        ) {
+            unreachable!("offline async BCS mock runs via try_offline_async_capture")
+        }
+        fn on_l1_hit(&mut self, _: usize) {}
+        fn reset_for_miss(&mut self, slot: usize, _: bool) -> Result<(), EngineError> {
+            self.sim.lock().unwrap().wipe_slot(slot);
+            Ok(())
+        }
+        fn sync_gdn_rec_to_primary(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn read_host_kv_overflow(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: (usize, usize),
+            _: (usize, usize),
+            _: (usize, usize, usize, usize),
+            _: impl FnOnce(&[u8], &[u8], &[u8], &[u8]),
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn extract_hot_sketch(&self, _: usize) -> Vec<u16> {
+            Vec::new()
+        }
+        fn prepare_restore_kv_backing(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: bool,
+        ) -> Result<(bool, Vec<i32>), EngineError> {
+            Ok((false, Vec::new()))
+        }
+        fn write_host_kv_overflow(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: (usize, usize),
+            _: (usize, usize),
+            _: [&[u8]; 4],
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn finish_restore_metadata(
+            &mut self,
+            _: usize,
+            _: [i32; 2],
+            _: (usize, usize),
+            _: &[u16],
+            _: bool,
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn try_offline_async_capture(
+            &mut self,
+            slot: usize,
+            tokens: &[i32],
+            multimodal_spans: &[MultimodalSpanKey],
+            next_token: Option<i32>,
+            tok_hist: [i32; 2],
+            layout: &store::StateLayout,
+            offs: &store::StateOffsets,
+            mut_plan: &store::MutableTailPlan,
+        ) -> Option<Result<CaptureOutcome, EngineError>> {
+            let mut s = self.sim.lock().unwrap();
+            s.stage_gpu.resize(mut_plan.mutable_gpu_bytes.max(64), 0);
+            s.stage_host.resize(mut_plan.host_stage_bytes.max(64), 0);
+
+            // CCS Phase 1: immediately copy mutable tail (recurrent + partial KV page) into stage_gpu.
+            for a in &mut_plan.arena {
+                if a.mut_len > 0 {
+                    let src = s.recurrent[slot][a.imm_len..a.imm_len + a.mut_len].to_vec();
+                    s.stage_gpu[a.gpu_off..a.gpu_off + a.mut_len].copy_from_slice(&src);
+                    s.ccs_d2d_ops += 1;
+                }
+            }
+            if let Some(tt) = &mut_plan.tiered_tail {
+                let p = tt.tail_phys_page;
+                let g = tt.layer_gpu_offs[0];
+                let k = s.kv_k[slot][p].clone();
+                let v = s.kv_v[slot][p].clone();
+                let ks = s.kv_ks[slot][p].clone();
+                let vs = s.kv_vs[slot][p].clone();
+                s.stage_gpu[g[0]..g[0] + tt.page_k_b].copy_from_slice(&k);
+                s.stage_gpu[g[1]..g[1] + tt.page_k_b].copy_from_slice(&v);
+                s.stage_gpu[g[2]..g[2] + tt.page_s_b].copy_from_slice(&ks);
+                s.stage_gpu[g[3]..g[3] + tt.page_s_b].copy_from_slice(&vs);
+                s.ccs_d2d_ops += 4;
+            }
+            // CCS Phase 2: signal VRAM semaphore with ZERO host CCS sync!
+            s.ccs_signals += 1;
+            let wait_seq = s.ccs_signals;
+
+            // BCS Phase 3: enqueue deferred hardware D2H jobs (immutable full pages + staged tail).
+            let mut host_off = 0usize;
+            let mut regions = Vec::new();
+            let mut jobs = Vec::new();
+            let lo = offs.layers[0];
+            for p in 0..mut_plan.immutable_vram_pages {
+                for (src, buf_off, len) in [
+                    (
+                        OfflineBcsSrc::LiveKvK { slot, page: p },
+                        lo.k + p * self.page_k_b,
+                        self.page_k_b,
+                    ),
+                    (
+                        OfflineBcsSrc::LiveKvV { slot, page: p },
+                        lo.v + p * self.page_k_b,
+                        self.page_k_b,
+                    ),
+                    (
+                        OfflineBcsSrc::LiveKvKs { slot, page: p },
+                        lo.k_scales + p * self.page_s_b,
+                        self.page_s_b,
+                    ),
+                    (
+                        OfflineBcsSrc::LiveKvVs { slot, page: p },
+                        lo.v_scales + p * self.page_s_b,
+                        self.page_s_b,
+                    ),
+                ] {
+                    jobs.push(OfflineBcsJob { src, host_off });
+                    regions.push((buf_off, host_off, len));
+                    host_off = crate::causal_target::align64(host_off + len);
+                }
+            }
+            if mut_plan.mutable_gpu_bytes > 0 {
+                jobs.push(OfflineBcsJob {
+                    src: OfflineBcsSrc::GpuStage {
+                        gpu_off: 0,
+                        len: mut_plan.mutable_gpu_bytes,
+                    },
+                    host_off,
+                });
+                transfer::register_mutable_stage_regions(host_off, mut_plan, offs, &mut regions);
+            }
+            drop(s);
+
+            let staged = store::StagedSnapshot {
+                tokens: tokens.to_vec(),
+                multimodal_spans: multimodal_spans.to_vec(),
+                next_token,
+                tok_hist,
+                layout: layout.clone(),
+                payload: store::StagedPayload::Staged {
+                    regions,
+                    paged_runs: Vec::new(),
+                    host_copies: Vec::new(),
+                },
+                hot_expert_sketch: Vec::new(),
+                cold_extents: None,
+            };
+            let fence = DeferredOfflineFence {
+                sim: Arc::clone(&self.sim),
+                wait_seq,
+                jobs,
+                done: false,
+            };
+            Some(Ok(CaptureOutcome::InFlight {
+                pending: PendingBcsSnapshot {
+                    slot,
+                    staged,
+                    fence: PendingFence::OfflineTest(Box::new(fence)),
+                },
+                host_stall_ms: 0.05,
+            }))
+        }
+
+        fn try_offline_restore(
+            &mut self,
+            slot: usize,
+            snap: &PrefixSnapshot,
+        ) -> Option<Result<(), EngineError>> {
+            let mut s = self.sim.lock().unwrap();
+            let offs = snap.layout.offsets();
+            let buf = snap.state_bytes.as_slice();
+            let (rec_off, rec_len) = offs.arena[0];
+            s.recurrent[slot].copy_from_slice(&buf[rec_off..rec_off + rec_len]);
+            let lo = offs.layers[0];
+            for p in 0..snap.layout.kv_num_pages {
+                let (ko, so) = (p * self.page_k_b, p * self.page_s_b);
+                s.kv_k[slot][p].copy_from_slice(&buf[lo.k + ko..lo.k + ko + self.page_k_b]);
+                s.kv_v[slot][p].copy_from_slice(&buf[lo.v + ko..lo.v + ko + self.page_k_b]);
+                s.kv_ks[slot][p]
+                    .copy_from_slice(&buf[lo.k_scales + so..lo.k_scales + so + self.page_s_b]);
+                s.kv_vs[slot][p]
+                    .copy_from_slice(&buf[lo.v_scales + so..lo.v_scales + so + self.page_s_b]);
+            }
+            Some(Ok(()))
+        }
+    }
+
+    fn nvme_manager_in(dir: &Path, fp: &str) -> (PrefixCacheManager, NvmeStateCache) {
+        let nvme = NvmeStateCache::open(Some(dir), 1.0, 24.0, fp.into()).unwrap();
+        let probe = Arc::new(PrefixCacheProbe::new(
+            nvme.clone_handle(),
+            PrefillPlan::Chunked(512),
+            4096,
+            false,
+        ));
+        let mgr = PrefixCacheManager {
+            nvme: nvme.clone_handle(),
+            probe,
+            bufs: AsyncSnapshotBuffers::default(),
+            pending_bcs: None,
+            l1_resident_tokens: Vec::new(),
+            l1_resident_spans: Vec::new(),
+            l1_prompt_len: 0,
+            l1_next_argmax: None,
+            recent_prompts: VecDeque::new(),
+            pinned_root: None,
+            rewind_cfg: RewindKeepConfig::default(),
+            l1_hits: 0,
+            l1_rewinds: 0,
+            l2_hits: 0,
+            l2_async_snapshots: 0,
+            last_snapshot_stall_ms: 0.0,
+            max_snapshot_stall_ms: 0.0,
+        };
+        (mgr, nvme)
+    }
+
+    #[test]
+    fn async_bcs_snapshot_handoff_isolates_token1_mutation_and_roundtrips_bit_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _nvme) = nvme_manager_in(dir.path(), "bcs-async-roundtrip");
+        let mut host = OfflineAsyncBcsHost::new(2, 4);
+        let (orig_rec, orig_k, orig_ks) = host.slot_snapshot(0);
+        let tokens: Vec<i32> = (1..=130).collect(); // 2 full pages [0..2) + 1 partial tail page [2]
+
+        mgr.save_checkpoint_slot(&mut host, 0, &tokens, &[], Some(777), true)
+            .unwrap();
+
+        // CCS staged recurrent + partial tail page and emitted VRAM signal with ZERO host sync or BCS wait.
+        assert_eq!(host.counters(), (5, 1, 0, 0, 0));
+        assert!(mgr.has_pending_bcs_snapshot());
+        assert_eq!(mgr.stats().l2_async_snapshots, 1);
+
+        // Immediately overwrite live VRAM recurrent state & partial tail page (Token-1 Decode on CCS)
+        // WHILE hardware BCS D2H is still in flight!
+        host.sim.lock().unwrap().mutate_token1_decode(0, 2, 0xEE);
+
+        // Restoring into clean slot 1 awaits the in-flight BCS fence, commits to L2 NVMe, and restores.
+        host.sim.lock().unwrap().wipe_slot(1);
+        mgr.flush_nvme();
+        assert_eq!(host.counters(), (5, 1, 0, 1, 1));
+        assert!(!mgr.has_pending_bcs_snapshot());
+
+        let out = mgr
+            .lookup_and_restore_slot(&mut host, 1, &tokens, &[], false, false)
+            .unwrap();
+        assert_eq!(
+            (out.cache_tier, out.cached_tokens, out.exact_next_token),
+            (2, 130, Some(777))
+        );
+        let (restored_rec, restored_k, restored_ks) = host.slot_snapshot(1);
+        assert_eq!(restored_rec, orig_rec);
+        assert_eq!(&restored_k[..3], &orig_k[..3]);
+        assert_eq!(&restored_ks[..3], &orig_ks[..3]);
+    }
+
+    #[test]
+    fn async_bcs_staging_buffer_reuse_awaits_prior_fence_before_launching_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, nvme) = nvme_manager_in(dir.path(), "bcs-async-reuse");
+        let mut host = OfflineAsyncBcsHost::new(2, 4);
+        let tok1: Vec<i32> = (10..140).collect();
+        let tok2: Vec<i32> = (200..335).collect();
+
+        mgr.save_checkpoint_slot(&mut host, 0, &tok1, &[], Some(11), true)
+            .unwrap();
+        assert_eq!(host.counters(), (5, 1, 0, 0, 0));
+        assert!(mgr.has_pending_bcs_snapshot());
+
+        // Starting snapshot #2 must await snapshot #1's BCS fence before reusing staging buffers.
+        mgr.save_checkpoint_slot(&mut host, 1, &tok2, &[], Some(22), true)
+            .unwrap();
+        assert_eq!(host.counters(), (10, 2, 0, 1, 1));
+        assert!(mgr.has_pending_bcs_snapshot());
+        assert_eq!(mgr.stats().l2_async_snapshots, 2);
+
+        mgr.flush_nvme();
+        assert_eq!(host.counters(), (10, 2, 0, 2, 2));
+        assert!(nvme.has_exact(&tok1, &[], true));
+        assert!(nvme.has_exact(&tok2, &[], true));
+    }
+
+    #[test]
+    fn async_bcs_slot_eviction_and_drop_await_in_flight_snapshot_before_freeing_vram() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, nvme) = nvme_manager_in(dir.path(), "bcs-async-evict-drop");
+        let mut host = OfflineAsyncBcsHost::new(2, 4);
+        let (orig_rec0, orig_k0, _) = host.slot_snapshot(0);
+        let tok0: Vec<i32> = (1..=130).collect();
+        let tok1: Vec<i32> = (500..635).collect();
+
+        mgr.save_checkpoint_slot(&mut host, 0, &tok0, &[], Some(5), true)
+            .unwrap();
+        assert_eq!(host.counters(), (5, 1, 0, 0, 0));
+
+        // Evicting an unrelated slot (slot 1) must NOT stall on slot 0's in-flight BCS snapshot.
+        mgr.await_pending_snapshot_for_slot(1).unwrap();
+        assert_eq!(host.counters(), (5, 1, 0, 0, 0));
+        assert!(mgr.has_pending_bcs_snapshot());
+
+        // Evicting slot 0 awaits BCS fence BEFORE wiping slot 0's immutable VRAM full pages.
+        mgr.await_pending_snapshot_for_slot(0).unwrap();
+        host.sim.lock().unwrap().wipe_slot(0);
+        assert_eq!(host.counters(), (5, 1, 0, 1, 1));
+        assert!(!mgr.has_pending_bcs_snapshot());
+
+        // Launch snapshot on slot 1 and immediately drop `mgr` (graceful shutdown): Drop awaits BCS!
+        mgr.save_checkpoint_slot(&mut host, 1, &tok1, &[], Some(9), true)
+            .unwrap();
+        assert_eq!(host.counters(), (10, 2, 0, 1, 1));
+        drop(mgr);
+
+        assert_eq!(host.counters(), (10, 2, 0, 2, 2));
+        nvme.flush();
+        assert!(nvme.has_exact(&tok0, &[], true));
+        assert!(nvme.has_exact(&tok1, &[], true));
+
+        // Verify slot 0's persisted L2 snapshot retained pre-wipe full pages + recurrent state.
+        let (mut mgr2, _) = nvme_manager_in(dir.path(), "bcs-async-evict-drop");
+        let out = mgr2
+            .lookup_and_restore_slot(&mut host, 0, &tok0, &[], false, false)
+            .unwrap();
+        assert_eq!((out.cache_tier, out.cached_tokens), (2, 130));
+        let (restored_rec0, restored_k0, _) = host.slot_snapshot(0);
+        assert_eq!(restored_rec0, orig_rec0);
+        assert_eq!(&restored_k0[..3], &orig_k0[..3]);
     }
 }

@@ -99,7 +99,7 @@ macro_rules! for_each_waterfall_stage {
             (draft_us_total, draft_ms, "draft_seconds", "Cumulative speculative draft seconds."),
             (lm_head_us_total, lm_head_ms, "lm_head_seconds", "Cumulative LM head & sampling seconds."),
             (commit_us_total, commit_ms, "commit_seconds", "Cumulative commit & snapshot seconds."),
-            (submit_gap_us_total, submit_gap_ms, "submit_gap_seconds", "Cumulative residual decode submit-gap seconds."),
+            (submit_gap_us_total, submit_gap_ms, "submit_gap_seconds", "Cumulative residual decode bucket seconds (decode_ms - accounted_buckets; not pure CPU submit overhead)."),
         }
     };
 }

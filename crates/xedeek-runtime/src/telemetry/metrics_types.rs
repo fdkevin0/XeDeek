@@ -236,7 +236,9 @@ pub struct CompletedRequestRecord {
     pub lm_head_ms: f64,
     /// Token commit & snapshot latency in milliseconds.
     pub commit_ms: f64,
-    /// Residual submit-gap latency in milliseconds (auto-computed if `<= 0` when `decode_ms > 0`).
+    /// Residual decode telemetry bucket (`decode_ms - accounted_buckets`) in milliseconds
+    /// (auto-computed if `<= 0` when `decode_ms > 0`); absorbs uninstrumented GPU/host time
+    /// rather than measuring pure CPU submission overhead.
     pub submit_gap_ms: f64,
     /// Live Adaptive-K online RLS slope `beta1` in ms/token.
     pub adaptive_k_rls_slope_ms: f64,
@@ -307,7 +309,9 @@ pub(crate) fn clamp_pos_finite(v: f64) -> f64 {
     }
 }
 
-/// Computes residual decode submit gap (`decode_ms - accounted`) clamped at `0.0`.
+/// Computes the residual decode telemetry bucket (`decode_ms - accounted_buckets`) clamped at
+/// `0.0`. Despite the legacy `submit_gap_ms` JSON field name, this bucket represents all
+/// uninstrumented GPU/host decode time rather than pure CPU submission overhead.
 #[must_use]
 pub fn compute_submit_gap_ms(
     decode_ms: f64,

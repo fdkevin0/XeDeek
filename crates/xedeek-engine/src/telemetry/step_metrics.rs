@@ -558,6 +558,8 @@ impl EngineStepTracker {
         } else {
             0.0
         };
+        // Residual telemetry bucket (`decode_ms - accounted_buckets`): absorbs any uninstrumented
+        // GPU/host time rather than measuring pure CPU submission overhead.
         m.submit_gap_ms =
             compute_submit_gap_ms(m.decode_ms, route_ms, cold_ms, m.draft_ms, lm_ms, commit_ms);
         let dec_toks = m.generated.len().saturating_sub(1);
