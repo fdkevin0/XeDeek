@@ -1299,15 +1299,33 @@ pub trait CausalTarget: Send + 'static {
     ) -> Option<Vec<usize>> {
         None
     }
+    /// Returns `true` when `slot` can fit `prompt_ids` (including shared Radix pages).
+    fn can_fit_request_slot(&self, s: usize, ids: &[i32], _: &[MultimodalSpanKey]) -> bool {
+        self.can_fit_slot(s, ids.len())
+    }
+    /// Aligns a candidate Radix shared-prefix checkpoint to this target's prefill plan.
+    fn align_radix_checkpoint(&self, cp: usize, _: usize) -> usize {
+        cp
+    }
+    /// Deferred zero-copy Radix prefix share for a waiting `cursor == 0` slot before prefill.
+    fn try_share_radix_prefix_slot(
+        &mut self,
+        _: usize,
+        _: &[i32],
+        _: &[MultimodalSpanKey],
+        _: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        Ok(PrefixRestore::default())
+    }
     /// Restores prefix cache into `slot` with multimodal span keys.
     fn try_restore_prefix_slot_with_spans(
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
-        _multimodal_spans: &[MultimodalSpanKey],
+        _: &[MultimodalSpanKey],
         max_restore_tokens: usize,
         need_logits: bool,
-        _allow_l1: bool,
+        _: bool,
     ) -> Result<PrefixRestore, EngineError> {
         self.try_restore_prefix_slot(slot, prompt_ids, max_restore_tokens, need_logits)
     }
@@ -1316,28 +1334,23 @@ pub trait CausalTarget: Send + 'static {
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
-        _multimodal_spans: &[MultimodalSpanKey],
-        _next_tok: Option<i32>,
-        _cache_plan: &PromptCachePlan,
+        _: &[MultimodalSpanKey],
+        _: Option<i32>,
+        _: &PromptCachePlan,
     ) -> Result<(), EngineError> {
         self.save_prefix_checkpoint_slot(slot, prompt_ids)
     }
     /// Records L1-resident prompt + generated tokens after Slot `0` finishes.
     fn record_l1_resident(
         &mut self,
-        _prompt_ids: &[i32],
-        _multimodal_spans: &[MultimodalSpanKey],
-        _generated: &[i32],
-        _next_argmax: Option<i32>,
+        _: &[i32],
+        _: &[MultimodalSpanKey],
+        _: &[i32],
+        _: Option<i32>,
     ) {
     }
     /// Records a completed prompt into recent-prompt LCP history.
-    fn record_recent_prompt(
-        &mut self,
-        _prompt_ids: &[i32],
-        _multimodal_spans: &[MultimodalSpanKey],
-    ) {
-    }
+    fn record_recent_prompt(&mut self, _: &[i32], _: &[MultimodalSpanKey]) {}
     /// Invalidates L1 prefix residency tracking.
     fn invalidate_l1(&mut self) {}
     /// Optional single-slot greedy decode fast path.
@@ -1843,22 +1856,18 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
 pub(crate) fn split_expert_bank(
     bank: xedeek_model_io::PackedExpertBank,
 ) -> (Vec<u32>, Vec<u16>, Vec<u8>, Vec<f32>) {
+    use xedeek_model_io::PackedExpertBank as B;
     match bank {
-        xedeek_model_io::PackedExpertBank::W4a16 { qw, sc, .. }
-        | xedeek_model_io::PackedExpertBank::W4a16G32Asym { qw, sc, .. }
-        | xedeek_model_io::PackedExpertBank::W3a16 { qw, sc, .. } => {
+        B::W4a16 { qw, sc, .. } | B::W4a16G32Asym { qw, sc, .. } | B::W3a16 { qw, sc, .. } => {
             (qw, sc, Vec::new(), Vec::new())
         }
-        xedeek_model_io::PackedExpertBank::Nvfp4 {
+        B::Nvfp4 {
             qw,
             sc,
             global_scales,
             ..
         } => (qw, Vec::new(), sc, global_scales),
-        xedeek_model_io::PackedExpertBank::Mxfp8 { qw, sc, .. }
-        | xedeek_model_io::PackedExpertBank::LowBit { qw, sc, .. } => {
-            (qw, Vec::new(), sc, Vec::new())
-        }
+        B::Mxfp8 { qw, sc, .. } | B::LowBit { qw, sc, .. } => (qw, Vec::new(), sc, Vec::new()),
     }
 }
 
@@ -1877,21 +1886,14 @@ impl DenseNvfp4SeqBuf {
         list: &mut ImmediateList,
         max_m: usize,
     ) -> Result<Self, EngineError> {
-        let len = max_m.max(1) + 1;
-        let mut bytes = Vec::with_capacity(len * 4);
-        for i in 0..len {
-            bytes.extend_from_slice(&(i as i32).to_le_bytes());
-        }
-        let mut buf = DeviceBuffer::alloc_aligned(ctx, bytes.len())?;
-        let mut stage = PinnedHostBuffer::alloc_aligned(ctx, bytes.len())?;
-        stage.write_bytes(&bytes)?;
-        list.copy_h2d(&mut buf, &stage, bytes.len(), None, &[])?;
-        list.synchronize()?;
+        let m = max_m.max(1);
+        let bytes: Vec<u8> = (0..=m as i32).flat_map(i32::to_le_bytes).collect();
+        let buf = upload_buf(ctx, list, &bytes)?;
         let base_addr = buf.device_addr();
         Ok(Self {
             buf: Some(buf),
             base_addr,
-            max_m: max_m.max(1),
+            max_m: m,
         })
     }
 
@@ -1912,19 +1914,18 @@ impl DenseNvfp4SeqBuf {
     pub(crate) const fn seq_addr(&self) -> u64 {
         self.base_addr
     }
-
     /// Device address of scalar `m as i32` (`m <= max_m`).
     #[inline]
     pub(crate) fn count_addr(&self, m: usize) -> L0Result<u64> {
-        if m > self.max_m {
-            return Err(L0Error::InvalidArgument(format!(
-                "DenseNvfp4SeqBuf m={m} exceeds max_m={}",
-                self.max_m
-            )));
-        }
-        Ok(self.base_addr + (m as u64) * 4)
+        (m <= self.max_m)
+            .then_some(self.base_addr + (m as u64) * 4)
+            .ok_or_else(|| {
+                L0Error::InvalidArgument(format!(
+                    "DenseNvfp4SeqBuf m={m} exceeds max_m={}",
+                    self.max_m
+                ))
+            })
     }
-
     /// Device VRAM bytes consumed.
     #[inline]
     #[must_use]
@@ -1963,20 +1964,17 @@ pub(crate) fn run_greedy_decode_steps(
     gen_steps: usize,
     mut decode_step: impl FnMut(i32, usize) -> Result<i32, EngineError>,
 ) -> Result<(Vec<i32>, f64), EngineError> {
-    let mut generated_ids = Vec::with_capacity(gen_steps);
-    let t_dec = std::time::Instant::now();
+    let (mut ids, t_dec) = (Vec::with_capacity(gen_steps), std::time::Instant::now());
     if gen_steps > 0 {
-        let mut cur_tok = first_tok;
-        generated_ids.push(cur_tok);
-        let mut pos = prompt_len;
-        while generated_ids.len() < gen_steps {
-            let next_tok = decode_step(cur_tok, pos)?;
-            generated_ids.push(next_tok);
-            cur_tok = next_tok;
+        let (mut cur, mut pos) = (first_tok, prompt_len);
+        ids.push(cur);
+        while ids.len() < gen_steps {
+            cur = decode_step(cur, pos)?;
+            ids.push(cur);
             pos += 1;
         }
     }
-    Ok((generated_ids, t_dec.elapsed().as_secs_f64() * 1000.0))
+    Ok((ids, t_dec.elapsed().as_secs_f64() * 1000.0))
 }
 
 /// Allocates a device buffer and synchronously uploads `bytes` via a pinned staging buffer.
@@ -1985,8 +1983,10 @@ pub(crate) fn upload_buf(
     list: &mut ImmediateList,
     bytes: &[u8],
 ) -> Result<DeviceBuffer, EngineError> {
-    let mut dev = DeviceBuffer::alloc_aligned(ctx, bytes.len())?;
-    let mut stage = PinnedHostBuffer::alloc_aligned(ctx, bytes.len())?;
+    let (mut dev, mut stage) = (
+        DeviceBuffer::alloc_aligned(ctx, bytes.len())?,
+        PinnedHostBuffer::alloc_aligned(ctx, bytes.len())?,
+    );
     stage.write_bytes(bytes)?;
     list.copy_h2d(&mut dev, &stage, bytes.len(), None, &[])?;
     list.synchronize()?;

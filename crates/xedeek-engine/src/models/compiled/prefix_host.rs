@@ -9,7 +9,8 @@ use xedeek_runtime::telemetry::{global_host_prober, RequestResourceSnapshot};
 
 use crate::kv::dc_box::{DEFAULT_L4_LOCAL_WINDOW_TOKENS, DEFAULT_L4_SINK_TOKENS};
 use crate::kv::nvme::{ColdBoxDirectory, MountedCheckpointGuard};
-use crate::kv::KV_PAGE_TOKENS;
+use crate::kv::{KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
+use crate::prefix_cache::radix::{RadixInsertOpts, RadixQuery, RecurrentCheckpoint};
 use crate::prefix_cache::store::{
     ColdExtentCapture, ExternalKvTransfer, HostCacheMeta, PrefixCacheHost, SlotTransferMeta,
     SKETCH_TOP_K,
@@ -21,7 +22,7 @@ use crate::telemetry::step_metrics::{
     SLOT_PROC_CACHE_TTL,
 };
 use crate::EngineError;
-use xedeek_runtime::api::PromptCachePlan;
+use xedeek_runtime::api::{MultimodalSpanKey, PromptCachePlan};
 
 use super::{CompiledEngine, CompiledKvStore};
 
@@ -195,6 +196,13 @@ impl PrefixCacheHost for &mut CompiledEngine {
         if slot == 0 {
             self.gdn_rec_swapped = false;
         }
+        let vram_need = snap_tokens.min(self.kv_store.vram_cap_tokens(self.max_ctx));
+        if !restore_to_host && vram_need > 0 {
+            if let Some(pool) = self.kv_store.page_pool_mut() {
+                let need_pages = vram_need.div_ceil(KV_PAGE_TOKENS);
+                self.cache.radix_prefix.evict_lru_unpinned(pool, need_pages);
+            }
+        }
         let CompiledKvStore::Tiered(tkv) = &mut self.kv_store else {
             return Ok((false, Vec::new()));
         };
@@ -325,6 +333,273 @@ impl PrefixCacheHost for &mut CompiledEngine {
 impl CompiledEngine {
     fn slot0_is_multimodal(&self) -> bool {
         self.slot_multimodal.first().is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn can_fit_radix_slot(&self, slot: usize, total_tokens: usize) -> bool {
+        if slot >= self.max_slots || total_tokens > self.max_ctx {
+            return false;
+        }
+        let Some(pool) = self.kv_store.page_pool() else {
+            return match &self.kv_store {
+                CompiledKvStore::Arena { .. } => true,
+                CompiledKvStore::Paged(kv) => kv.can_fit_tokens_slot(slot, total_tokens),
+                CompiledKvStore::Tiered(tkv) => tkv.can_fit_slot(slot, total_tokens),
+            };
+        };
+        let vram_need = total_tokens.min(self.kv_store.vram_cap_tokens(self.max_ctx));
+        let reclaimable = self.cache.radix_prefix.reclaimable_pages(pool);
+        pool.can_fit_write(slot, pool.allocated_tokens(slot), vram_need, reclaimable)
+    }
+
+    pub(crate) fn can_fit_radix_request_slot(
+        &self,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+    ) -> bool {
+        if slot >= self.max_slots || prompt_ids.len() > self.max_ctx {
+            return false;
+        }
+        let Some(pool) = self.kv_store.page_pool() else {
+            return self.can_fit_radix_slot(slot, prompt_ids.len());
+        };
+        let vram_cap = self.kv_store.vram_cap_tokens(self.max_ctx);
+        let vram_need = prompt_ids.len().min(vram_cap);
+        let reclaimable = self.cache.radix_prefix.reclaimable_pages(pool);
+        if pool.allocated_tokens(slot) > 0 {
+            return pool.can_fit_write(slot, pool.allocated_tokens(slot), vram_need, reclaimable);
+        }
+        let total_pages = vram_need.div_ceil(KV_PAGE_TOKENS);
+        if total_pages > pool.per_slot_max_pages() {
+            return false;
+        }
+        let shared_full = self
+            .peek_radix_match_len(prompt_ids, multimodal_spans, true)
+            .min(vram_need)
+            / KV_PAGE_TOKENS;
+        let fresh_needed = total_pages.saturating_sub(shared_full);
+        fresh_needed <= pool.free_pages().saturating_add(reclaimable)
+    }
+
+    pub(crate) fn peek_radix_match_len(
+        &self,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> usize {
+        if self.kv_store.page_pool().is_none() || self.cache.radix_prefix.cached_pages() == 0 {
+            return 0;
+        }
+        let max_restore = prompt_ids
+            .len()
+            .min(self.kv_store.vram_cap_tokens(self.max_ctx));
+        self.cache
+            .radix_prefix
+            .peek_match(RadixQuery {
+                prompt_ids,
+                spans: multimodal_spans,
+                max_restore_tokens: max_restore,
+                need_logits,
+                allow_partial_tail: self.radix_allows_partial_tail(),
+                require_recurrent: self.radix_requires_recurrent(),
+                min_match_tokens: MIN_EXACT_PREFIX_LEN,
+            })
+            .map_or(0, |m| m.matched_tokens)
+    }
+
+    fn capture_slot_radix_recurrent(
+        &mut self,
+        slot: usize,
+        n_tok: usize,
+    ) -> Result<Option<RecurrentCheckpoint>, EngineError> {
+        if !self.radix_requires_recurrent() {
+            return Ok(None);
+        }
+        if slot == 0 && self.gdn_rec_swapped {
+            self.sync_gdn_rec_to_primary()?;
+        }
+        let segs = self
+            .state_arena
+            .snapshot_segments(slot, n_tok, SnapshotMask::Full);
+        let max_seg = segs.iter().map(|s| s.byte_len).max().unwrap_or(0);
+        if max_seg == 0 {
+            return Ok(None);
+        }
+        self.runtime.compute()?.synchronize()?;
+        let stage_cap = max_seg.clamp(4096, 16 * 1024 * 1024);
+        if self
+            .cache
+            .h_nvme_stage
+            .as_ref()
+            .is_none_or(|b| b.len() < stage_cap)
+        {
+            self.cache.h_nvme_stage = Some(self.runtime.alloc_pinned_aligned(stage_cap)?);
+        }
+        let stage = self.cache.h_nvme_stage.as_mut().expect("radix stage");
+        let list = self.runtime.compute()?;
+        let state_bytes = self.state_arena.transfer_snapshot_segments(
+            list,
+            stage,
+            (slot, n_tok, SnapshotMask::Full),
+            None,
+        )?;
+        let tok_hist = self.slot_tok_hist.get(slot).copied().unwrap_or([0, 0]);
+        Ok(Some(RecurrentCheckpoint {
+            state_bytes,
+            tok_hist,
+        }))
+    }
+
+    /// Registers a prompt/checkpoint prefix of `slot` into the zero-copy Radix index (including
+    /// exact recurrent state bytes for hybrid GDN/Mamba-2/QSA models).
+    pub(crate) fn save_slot_radix_checkpoint(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        spans: &[MultimodalSpanKey],
+        next_tok: Option<i32>,
+    ) -> Result<(), EngineError> {
+        let vram_cap = self.kv_store.vram_cap_tokens(self.max_ctx);
+        if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > vram_cap {
+            return Ok(());
+        }
+        if let CompiledKvStore::Tiered(tkv) = &self.kv_store {
+            if tkv.kv_pool.is_none() || tkv.is_host_migrated(slot) {
+                return Ok(());
+            }
+        }
+        if self.kv_store.page_pool().is_none() {
+            return Ok(());
+        }
+        let recurrent = self.capture_slot_radix_recurrent(slot, tokens.len())?;
+        let allow_tail =
+            self.radix_allows_partial_tail() && !tokens.len().is_multiple_of(KV_PAGE_TOKENS);
+        let Some(pool) = self.kv_store.page_pool_mut() else {
+            return Ok(());
+        };
+        let pt = pool.page_table(slot).to_vec();
+        // Only pin a partial tail checkpoint when at least 1 free page exists for the next COW.
+        let include_partial_tail = allow_tail && pool.free_pages() >= 1;
+        let _ = self.cache.radix_prefix.insert_prefix(
+            pool,
+            tokens,
+            spans,
+            &pt,
+            RadixInsertOpts {
+                include_partial_tail,
+                next_argmax: next_tok,
+                recurrent,
+            },
+        );
+        Ok(())
+    }
+
+    /// Maps matched immutable physical KV pages zero-copy from the Radix index into `slot`
+    /// (plus restores exact recurrent state for hybrid models).
+    pub(crate) fn try_restore_radix_slot(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        spans: &[MultimodalSpanKey],
+        max_restore_tokens: usize,
+        need_logits: bool,
+    ) -> Result<crate::causal_target::PrefixRestore, EngineError> {
+        if self.kv_store.page_pool().is_none() || self.cache.radix_prefix.cached_pages() == 0 {
+            return Ok(crate::causal_target::PrefixRestore::default());
+        }
+        let max_restore = max_restore_tokens
+            .min(prompt_ids.len())
+            .min(self.kv_store.vram_cap_tokens(self.max_ctx));
+        let Some(matched) = self.cache.radix_prefix.lookup_and_touch(RadixQuery {
+            prompt_ids,
+            spans,
+            max_restore_tokens: max_restore,
+            need_logits,
+            allow_partial_tail: self.radix_allows_partial_tail(),
+            require_recurrent: self.radix_requires_recurrent(),
+            min_match_tokens: MIN_EXACT_PREFIX_LEN,
+        }) else {
+            return Ok(crate::causal_target::PrefixRestore::default());
+        };
+        if let Some(pc) = self.prefix_cache.as_mut() {
+            pc.await_pending_snapshot_for_slot(slot)?;
+        }
+        let t0 = Instant::now();
+        let list = self.runtime.compute()?;
+        match &mut self.kv_store {
+            CompiledKvStore::Paged(kv) => {
+                kv.attach_shared_prefix_slot(
+                    slot,
+                    list,
+                    &matched.phys_pages,
+                    matched.matched_tokens,
+                )?;
+            }
+            CompiledKvStore::Tiered(tkv) => {
+                if let Some(hsk) = tkv.host_sparse_kv[slot].as_mut() {
+                    hsk.reset(self.max_ctx, false);
+                }
+                if let Some(pool) = tkv.kv_pool.as_mut() {
+                    pool.pool.attach_shared_prefix(
+                        slot,
+                        &matched.phys_pages,
+                        matched.matched_tokens,
+                    )?;
+                    if slot == 0 {
+                        tkv.kv_alloc.reset();
+                        let _ = tkv.kv_alloc.ensure_tokens(matched.matched_tokens);
+                    }
+                    tkv.sync_page_table_slot(slot, list)?;
+                }
+            }
+            CompiledKvStore::Arena { .. } => {
+                return Ok(crate::causal_target::PrefixRestore::default());
+            }
+        }
+        if let Some(rec) = matched.recurrent {
+            if slot == 0 {
+                self.gdn_rec_swapped = false;
+            }
+            let stage_cap = rec.state_bytes.len().clamp(4096, 16 * 1024 * 1024);
+            if self
+                .cache
+                .h_nvme_stage
+                .as_ref()
+                .is_none_or(|b| b.len() < stage_cap)
+            {
+                self.cache.h_nvme_stage = Some(self.runtime.alloc_pinned_aligned(stage_cap)?);
+            }
+            let stage = self.cache.h_nvme_stage.as_mut().expect("radix stage");
+            let list = self.runtime.compute()?;
+            let _ = self.state_arena.transfer_snapshot_segments(
+                list,
+                stage,
+                (slot, matched.matched_tokens, SnapshotMask::Full),
+                Some(&rec.state_bytes),
+            )?;
+            if let Some(dst) = self.slot_tok_hist.get_mut(slot) {
+                *dst = rec.tok_hist;
+            }
+        }
+        self.cache.slots[slot].cached_tokens = prompt_ids[..matched.matched_tokens].to_vec();
+        self.cache.slots[slot].kv_high_water = matched.matched_tokens;
+        self.cache.slots[slot].multimodal_spans = spans.to_vec();
+        if let Some(moe) = self.moe.exec.as_mut() {
+            moe.reset_prefill_window(matched.matched_tokens as u32);
+        }
+        if self
+            .graph_replay
+            .recorded_key()
+            .is_some_and(|(s, _)| s == slot)
+        {
+            self.graph_replay.invalidate();
+        }
+        Ok(crate::causal_target::PrefixRestore {
+            cache_tier: 1,
+            cached_tokens: matched.matched_tokens,
+            restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            exact_next_token: matched.exact_next_token,
+        })
     }
 
     pub(crate) fn prefix_begin_spec_slot0(

@@ -219,7 +219,8 @@ pub(crate) fn alloc_dsa_tiered_kv_device(
         host_sparse_kv: host_sparse_kv,
         mflashkv_overlay: None,
         ev_qsa_sync: EventPool::new(ctx, 1)?.create_event()?,
-        h_dsa_stage: None))
+        h_dsa_stage: None,
+        cow_scratch: None))
 }
 
 /// Uploads `O(1)` static DSA constants (`d_rope_cos = 1.0f`, `d_rope_sin = 0.0f`, and

@@ -2,6 +2,7 @@
 //! (`PrefixCacheManager`), backed by [`crate::kv::NvmePrefixStore`] and [`store::PrefixCacheHost`].
 
 pub(crate) mod probe;
+pub mod radix;
 pub(crate) mod rewind;
 pub(crate) mod state_l1;
 pub(crate) mod store;
@@ -62,6 +63,16 @@ pub struct PrefixCacheStats {
     pub last_snapshot_stall_ms: f64,
     /// Peak host-side handoff stall duration in ms across L2 snapshots.
     pub max_snapshot_stall_ms: f64,
+    /// Cumulative zero-copy Radix KV prefix restore hits (`0 ms`, zero KV copy).
+    pub radix_zero_copy_hits: u64,
+    /// Cumulative physical KV pages mapped zero-copy via the Radix prefix index.
+    pub radix_zero_copy_pages: u64,
+    /// Live physical KV pages currently shared across 2+ holders (`refcount > 1`).
+    pub radix_shared_pages: usize,
+    /// Cumulative single-page COW forks triggered before mutating a shared KV page.
+    pub radix_cow_forks: u64,
+    /// Current physical KV pages pinned inside the L1 Radix prefix index.
+    pub radix_cached_pages: usize,
 }
 
 /// Manages 2-tier L1 VRAM in-place sequence reuse and L2 NVMe `DirectBlockIo` persistence.
@@ -410,6 +421,49 @@ impl PrefixCacheManager {
             restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
             exact_next_token,
         })
+    }
+
+    /// Returns `true` when L2 NVMe holds a valid checkpoint strictly longer than `min_len`.
+    #[must_use]
+    pub(crate) fn has_longer_nvme(
+        &self,
+        plan: crate::kv::PrefillPlan,
+        prompt_ids: &[i32],
+        spans: &[MultimodalSpanKey],
+        need_logits: bool,
+        min_len: usize,
+    ) -> bool {
+        prompt_ids.len() > min_len
+            && prompt_ids.len() >= MIN_EXACT_PREFIX_LEN
+            && match_nvme_meta(&self.nvme, plan, prompt_ids, spans, need_logits, min_len).is_some()
+    }
+
+    /// Returns `true` when slot-0 live L1 residency matches strictly longer than `min_len`.
+    #[must_use]
+    pub(crate) fn l1_match_len(
+        &self,
+        plan: crate::kv::PrefillPlan,
+        prompt_ids: &[i32],
+        spans: &[MultimodalSpanKey],
+        need_logits: bool,
+        can_rewind: impl FnOnce(usize, usize) -> bool,
+    ) -> usize {
+        let view = L1ResidentView {
+            tokens: &self.l1_resident_tokens,
+            spans: &self.l1_resident_spans,
+            prompt_len: self.l1_prompt_len,
+            next_argmax: self.l1_next_argmax,
+        };
+        eval_l1_rewind_decision(
+            &view,
+            (prompt_ids, spans),
+            plan,
+            self.rewind_cfg,
+            need_logits,
+            true,
+            can_rewind,
+        )
+        .cached_tokens()
     }
 
     /// Finds the longest L1 VRAM (exact/append or in-place `rewind_keep`) or L2 NVMe prefix

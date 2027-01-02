@@ -245,6 +245,75 @@ impl PagedKvConfig {
     }
 }
 
+/// Single-page copy-on-write directive produced by [`MultiSlotPagePool::prepare_write_tokens`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CowPageCopy {
+    /// Logical page index inside the slot's page table.
+    pub logical_page: usize,
+    /// Source shared physical page ID (still live with `refcount >= 1` for D2D copy).
+    pub src_phys: i32,
+    /// Newly allocated exclusive physical page ID (`refcount == 1`).
+    pub dst_phys: i32,
+}
+
+/// Physical KV page reference-counting and COW sharing statistics for [`MultiSlotPagePool`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PagePoolStats {
+    /// Total physical KV pages managed by the pool.
+    pub total_pages: usize,
+    /// Currently unallocated (`refcount == 0`) physical pages.
+    pub free_pages: usize,
+    /// Currently live unique physical pages (`refcount >= 1`).
+    pub live_unique_pages: usize,
+    /// Live physical pages currently shared by 2+ holders (`refcount > 1`).
+    pub shared_pages: usize,
+    /// Cumulative page mappings attached via zero-copy prefix sharing.
+    pub zero_copy_pages_attached: u64,
+    /// Cumulative single-page COW forks performed before mutating a shared page.
+    pub cow_forks: u64,
+}
+
+/// Physical KV page reference-counting pool seam shared by [`MultiSlotPagePool`] and
+/// `PagedKvDevice` without exposing internal allocator fields.
+pub trait KvPagePool {
+    /// Total physical KV pages managed by this pool.
+    fn total_pages(&self) -> usize;
+    /// Maximum concurrent slots managed by this pool.
+    fn max_slots(&self) -> usize;
+    /// Maximum logical pages permitted per slot.
+    fn per_slot_max_pages(&self) -> usize;
+    /// Number of currently unallocated (`refcount == 0`) physical pages.
+    fn free_pages(&self) -> usize;
+    /// Current reference count of physical page `phys` (`0` if free or out of bounds).
+    fn page_refcount(&self, phys: i32) -> u32;
+    /// Active logical-to-physical page mapping slice for `slot`.
+    fn page_table(&self, slot: usize) -> &[i32];
+    /// Logical token count currently allocated on `slot`.
+    fn allocated_tokens(&self, slot: usize) -> usize;
+    /// Increments the reference count of an already-live physical page `phys`.
+    fn retain_page(&mut self, phys: i32) -> Result<u32, KvError>;
+    /// Decrements the reference count of `phys`, returning `true` if freed back to pool.
+    fn release_page(&mut self, phys: i32) -> bool;
+    /// Aggregate reference-counting and COW telemetry snapshot.
+    fn stats(&self) -> PagePoolStats;
+    /// Returns `true` when `slot` can fit writing `[write_start..new_total_tokens)` given
+    /// `reclaimable_free` additional evictable unpinned pages.
+    fn can_fit_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+        reclaimable_free: usize,
+    ) -> bool;
+    /// Returns physical pages required to write `[write_start..new_total_tokens)` on `slot`.
+    fn required_pages_for_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) -> Result<usize, KvError>;
+}
+
 #[derive(Debug, Clone, Default)]
 struct SlotKvMeta {
     page_table: Vec<i32>,
@@ -252,12 +321,16 @@ struct SlotKvMeta {
     synced_pages: usize,
 }
 
-/// Shared multi-slot physical KV page allocator (`0..max_slots`) backing paged L1 KV caches.
+/// Shared multi-slot physical KV page allocator (`0..max_slots`) with per-page reference counting
+/// and Copy-on-Write (COW) isolation backing paged L1 KV caches.
 #[derive(Debug, Clone)]
 pub struct MultiSlotPagePool {
     per_slot_max_pages: usize,
     free_pages: Vec<i32>,
+    refcounts: Vec<u32>,
     slots: Vec<SlotKvMeta>,
+    zero_copy_pages_attached: u64,
+    cow_forks: u64,
 }
 
 impl MultiSlotPagePool {
@@ -277,7 +350,10 @@ impl MultiSlotPagePool {
         Ok(Self {
             per_slot_max_pages,
             free_pages: (0..max_i32).rev().collect(),
+            refcounts: vec![0u32; max_pages],
             slots: vec![SlotKvMeta::default(); max_slots],
+            zero_copy_pages_attached: 0,
+            cow_forks: 0,
         })
     }
 
@@ -286,10 +362,56 @@ impl MultiSlotPagePool {
     pub fn max_slots(&self) -> usize {
         self.slots.len()
     }
-    /// Number of currently unallocated physical pages.
+    /// Total physical page capacity managed by this pool.
+    #[must_use]
+    pub fn total_pages(&self) -> usize {
+        self.refcounts.len()
+    }
+    /// Maximum logical pages permitted on a single slot.
+    #[must_use]
+    pub const fn per_slot_max_pages(&self) -> usize {
+        self.per_slot_max_pages
+    }
+    /// Number of currently unallocated (`refcount == 0`) physical pages.
     #[must_use]
     pub fn free_pages(&self) -> usize {
         self.free_pages.len()
+    }
+    /// Number of currently live unique (`refcount >= 1`) physical pages.
+    #[must_use]
+    pub fn live_unique_pages(&self) -> usize {
+        self.refcounts.len().saturating_sub(self.free_pages.len())
+    }
+    /// Number of live physical pages currently shared by 2+ holders (`refcount > 1`).
+    #[must_use]
+    pub fn shared_pages(&self) -> usize {
+        self.refcounts.iter().filter(|&&r| r > 1).count()
+    }
+    /// Current reference count of physical page `phys` (`0` if free or out of bounds).
+    #[must_use]
+    pub fn page_refcount(&self, phys: i32) -> u32 {
+        usize::try_from(phys)
+            .ok()
+            .and_then(|i| self.refcounts.get(i))
+            .copied()
+            .unwrap_or(0)
+    }
+    /// Returns `true` when physical page `phys` is shared (`refcount > 1`) and thus read-only.
+    #[must_use]
+    pub fn is_page_shared(&self, phys: i32) -> bool {
+        self.page_refcount(phys) > 1
+    }
+    /// Aggregate reference-counting and COW telemetry snapshot.
+    #[must_use]
+    pub fn stats(&self) -> PagePoolStats {
+        PagePoolStats {
+            total_pages: self.total_pages(),
+            free_pages: self.free_pages(),
+            live_unique_pages: self.live_unique_pages(),
+            shared_pages: self.shared_pages(),
+            zero_copy_pages_attached: self.zero_copy_pages_attached,
+            cow_forks: self.cow_forks,
+        }
     }
     /// Logical token count currently allocated on `slot`.
     #[must_use]
@@ -302,64 +424,311 @@ impl MultiSlotPagePool {
         self.slots.get(slot).map_or(&[], |m| &m.page_table)
     }
 
-    /// Returns `true` when `slot` can fit `n` total logical tokens within remaining free pages.
-    #[must_use]
-    pub fn can_fit_tokens(&self, slot: usize, n: usize) -> bool {
-        self.slots.get(slot).is_some_and(|m| {
-            let need = n.div_ceil(KV_PAGE_TOKENS);
-            need <= self.per_slot_max_pages
-                && need.saturating_sub(m.page_table.len()) <= self.free_pages.len()
-        })
+    fn alloc_page_unchecked(&mut self) -> i32 {
+        let phys = self.free_pages.pop().expect("checked free_pages capacity");
+        let idx = phys as usize;
+        debug_assert_eq!(self.refcounts[idx], 0);
+        self.refcounts[idx] = 1;
+        phys
     }
 
-    /// Ensures physical pages exist on `slot` for at least `n` logical tokens.
-    pub fn ensure_tokens(&mut self, slot: usize, n: usize) -> Result<usize, KvError> {
+    fn validate_live_page(&self, phys: i32) -> Result<usize, KvError> {
+        let idx = usize::try_from(phys)
+            .ok()
+            .filter(|&i| i < self.refcounts.len())
+            .ok_or(KvError::InvalidPlan("KV physical page ID out of bounds"))?;
+        ensure_plan!(
+            self.refcounts[idx] > 0,
+            "cannot retain unallocated KV physical page"
+        );
+        ensure_plan!(
+            self.refcounts[idx] < u32::MAX,
+            "KV physical page refcount overflow"
+        );
+        Ok(idx)
+    }
+
+    /// Increments the reference count of an already-live physical page `phys`.
+    pub fn retain_page(&mut self, phys: i32) -> Result<u32, KvError> {
+        let idx = self.validate_live_page(phys)?;
+        self.refcounts[idx] += 1;
+        Ok(self.refcounts[idx])
+    }
+
+    /// Atomically validates and increments reference counts for all live `pages`.
+    pub fn retain_pages(&mut self, pages: &[i32]) -> Result<(), KvError> {
+        for &p in pages {
+            let _ = self.validate_live_page(p)?;
+        }
+        for &p in pages {
+            self.refcounts[p as usize] += 1;
+        }
+        Ok(())
+    }
+
+    /// Decrements the reference count of `phys`, returning it to the free pool strictly when `0`.
+    pub fn release_page(&mut self, phys: i32) -> bool {
+        let Ok(idx) = usize::try_from(phys) else {
+            return false;
+        };
+        let Some(rc) = self.refcounts.get_mut(idx) else {
+            return false;
+        };
+        debug_assert!(*rc > 0, "double-free of KV physical page {phys}");
+        if *rc == 0 {
+            return false;
+        }
+        *rc -= 1;
+        if *rc == 0 {
+            self.free_pages.push(phys);
+            return true;
+        }
+        false
+    }
+
+    /// Releases every page in `pages` (in reverse order), returning the count reclaimed to free.
+    pub fn release_pages(&mut self, pages: &[i32]) -> usize {
+        let mut freed = 0;
+        for &p in pages.iter().rev() {
+            freed += usize::from(self.release_page(p));
+        }
+        freed
+    }
+
+    /// Maps an immutable slice of already-live physical `phys_pages` directly onto `slot` with
+    /// zero KV data copy, incrementing refcounts and releasing any previous pages held by `slot`.
+    pub fn attach_shared_prefix(
+        &mut self,
+        slot: usize,
+        phys_pages: &[i32],
+        valid_tokens: usize,
+    ) -> Result<usize, KvError> {
+        ensure_plan!(slot < self.slots.len(), "KV slot index out of bounds");
+        let expected_pages = valid_tokens.div_ceil(KV_PAGE_TOKENS);
+        ensure_plan!(
+            phys_pages.len() == expected_pages && phys_pages.len() <= self.per_slot_max_pages,
+            "shared prefix page count mismatches valid_tokens or exceeds per-slot cap"
+        );
+        // Retain before releasing old pages so overlapping self-reattach never drops refcount to 0.
+        self.retain_pages(phys_pages)?;
+        let old = std::mem::replace(&mut self.slots[slot].page_table, phys_pages.to_vec());
+        self.release_pages(&old);
+        self.slots[slot].allocated_tokens = valid_tokens;
+        self.slots[slot].synced_pages = 0;
+        self.zero_copy_pages_attached += phys_pages.len() as u64;
+        Ok(phys_pages.len())
+    }
+
+    fn plan_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) -> Result<(usize, Vec<usize>), KvError> {
         let meta = self
             .slots
-            .get_mut(slot)
+            .get(slot)
             .ok_or(KvError::InvalidPlan("KV slot index out of bounds"))?;
-        let need = n.div_ceil(KV_PAGE_TOKENS);
+        let need = new_total_tokens.div_ceil(KV_PAGE_TOKENS);
         ensure_plan!(
             need <= self.per_slot_max_pages,
             "KV token count exceeds per-slot max_ctx"
         );
-        let delta = need.saturating_sub(meta.page_table.len());
-        if delta > 0 {
-            let cut = self
-                .free_pages
-                .len()
-                .checked_sub(delta)
-                .ok_or(KvError::InvalidPlan(
-                    "shared KV physical page pool exhausted",
-                ))?;
-            meta.page_table.extend(self.free_pages.drain(cut..).rev());
+        let grow = need.saturating_sub(meta.page_table.len());
+        let mut cow_lps = Vec::new();
+        if new_total_tokens > write_start {
+            let first_lp = write_start / KV_PAGE_TOKENS;
+            let cow_end = need.min(meta.page_table.len());
+            for (lp, &phys) in meta
+                .page_table
+                .iter()
+                .enumerate()
+                .take(cow_end)
+                .skip(first_lp)
+            {
+                if self.is_page_shared(phys) {
+                    cow_lps.push(lp);
+                }
+            }
         }
+        Ok((grow, cow_lps))
+    }
+
+    /// Returns `true` when `slot` can fit writing `[write_start..new_total_tokens)` given
+    /// `reclaimable_free` additional evictable unpinned pages.
+    #[must_use]
+    pub fn can_fit_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+        reclaimable_free: usize,
+    ) -> bool {
+        self.plan_write(slot, write_start, new_total_tokens)
+            .is_ok_and(|(grow, cow)| {
+                grow + cow.len() <= self.free_pages.len().saturating_add(reclaimable_free)
+            })
+    }
+
+    /// Returns the number of physical pages required to write `[write_start..new_total_tokens)` on `slot`.
+    pub fn required_pages_for_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) -> Result<usize, KvError> {
+        let (grow, cow) = self.plan_write(slot, write_start, new_total_tokens)?;
+        Ok(grow + cow.len())
+    }
+
+    /// Returns `true` when `slot` can fit `n` total logical tokens within remaining free pages
+    /// (accounting for any single-page COW required on a shared partial tail page).
+    #[must_use]
+    pub fn can_fit_tokens(&self, slot: usize, n: usize) -> bool {
+        self.can_fit_write(slot, self.allocated_tokens(slot), n, 0)
+    }
+
+    /// Prepares `slot` to write `[write_start..new_total_tokens)`:
+    /// - Any existing logical page in `[write_start..new_total_tokens)` with `refcount > 1` is
+    ///   COW-forked to a newly allocated exclusive page (`refcount == 1`), returning its
+    ///   [`CowPageCopy`] so the caller D2D-copies only that page before writing.
+    /// - Any newly needed logical pages beyond `page_table.len()` are allocated exclusively.
+    pub fn prepare_write_tokens(
+        &mut self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) -> Result<Vec<CowPageCopy>, KvError> {
+        let (grow, cow_lps) = self.plan_write(slot, write_start, new_total_tokens)?;
+        ensure_plan!(
+            grow + cow_lps.len() <= self.free_pages.len(),
+            "shared KV physical page pool exhausted"
+        );
+        let mut copies = Vec::with_capacity(cow_lps.len());
+        for lp in cow_lps {
+            let dst_phys = self.alloc_page_unchecked();
+            let src_phys = self.slots[slot].page_table[lp];
+            debug_assert!(self.refcounts[src_phys as usize] > 1);
+            self.refcounts[src_phys as usize] -= 1;
+            self.slots[slot].page_table[lp] = dst_phys;
+            self.slots[slot].synced_pages = self.slots[slot].synced_pages.min(lp);
+            self.cow_forks += 1;
+            copies.push(CowPageCopy {
+                logical_page: lp,
+                src_phys,
+                dst_phys,
+            });
+        }
+        for _ in 0..grow {
+            let p = self.alloc_page_unchecked();
+            self.slots[slot].page_table.push(p);
+        }
+        let m = &mut self.slots[slot];
+        m.allocated_tokens = m.allocated_tokens.max(new_total_tokens);
+        Ok(copies)
+    }
+
+    /// Ensures physical pages exist on `slot` for at least `n` logical tokens.
+    /// Rejects mutating into an existing shared (`refcount > 1`) tail page without COW.
+    pub fn ensure_tokens(&mut self, slot: usize, n: usize) -> Result<usize, KvError> {
+        let (grow, cow_lps) = self.plan_write(slot, self.allocated_tokens(slot), n)?;
+        ensure_plan!(
+            cow_lps.is_empty(),
+            "cannot append into shared KV page without COW"
+        );
+        ensure_plan!(
+            grow <= self.free_pages.len(),
+            "shared KV physical page pool exhausted"
+        );
+        for _ in 0..grow {
+            let p = self.alloc_page_unchecked();
+            self.slots[slot].page_table.push(p);
+        }
+        let meta = &mut self.slots[slot];
         meta.allocated_tokens = meta.allocated_tokens.max(n);
         Ok(meta.page_table.len())
     }
 
-    /// Truncates `slot` to `valid_tokens`, returning freed tail pages to the shared free list.
+    /// Truncates `slot` to `valid_tokens`, decrementing refcounts of tail pages and returning
+    /// pages to the shared free list strictly when `refcount == 0`.
     pub fn truncate_to_tokens(&mut self, slot: usize, valid_tokens: usize) {
-        if let Some(m) = self.slots.get_mut(slot) {
-            let keep = valid_tokens.div_ceil(KV_PAGE_TOKENS);
-            if m.page_table.len() > keep {
-                self.free_pages.extend(m.page_table.drain(keep..).rev());
+        let keep = valid_tokens.div_ceil(KV_PAGE_TOKENS);
+        let dropped = match self.slots.get_mut(slot) {
+            Some(m) => {
+                let tail: Vec<i32> = if m.page_table.len() > keep {
+                    m.page_table.drain(keep..).collect()
+                } else {
+                    Vec::new()
+                };
+                m.allocated_tokens = m.allocated_tokens.min(valid_tokens);
+                m.synced_pages = m.synced_pages.min(m.page_table.len());
+                tail
             }
-            m.allocated_tokens = m.allocated_tokens.min(valid_tokens);
-            m.synced_pages = m.synced_pages.min(m.page_table.len());
+            None => return,
+        };
+        self.release_pages(&dropped);
+    }
+
+    /// Reclaims `slot`'s references to its physical pages (freeing those whose refcount hits `0`)
+    /// and resets its logical length to `0`.
+    pub fn reset_slot(&mut self, slot: usize) {
+        let dropped = match self.slots.get_mut(slot) {
+            Some(m) => {
+                (m.allocated_tokens, m.synced_pages) = (0, 0);
+                std::mem::take(&mut m.page_table)
+            }
+            None => return,
+        };
+        for p in dropped {
+            self.release_page(p);
         }
     }
 
-    /// Reclaims all physical pages held by `slot` and resets its logical length to `0`.
-    pub fn reset_slot(&mut self, slot: usize) {
-        if let Some(m) = self.slots.get_mut(slot) {
-            self.free_pages.append(&mut m.page_table);
-            (m.allocated_tokens, m.synced_pages) = (0, 0);
+    /// Verifies pool conservation, non-aliased free list, and per-slot refcount invariants.
+    pub fn check_invariants(&self) -> Result<(), &'static str> {
+        let n = self.refcounts.len();
+        let mut in_free = vec![false; n];
+        for &p in &self.free_pages {
+            let Ok(idx) = usize::try_from(p) else {
+                return Err("negative page ID in free_pages");
+            };
+            if idx >= n || in_free[idx] || self.refcounts[idx] != 0 {
+                return Err("corrupted free_pages entry or nonzero refcount on free page");
+            }
+            in_free[idx] = true;
         }
+        let live_rc = self.refcounts.iter().filter(|&&r| r > 0).count();
+        if live_rc + self.free_pages.len() != n {
+            return Err("KV page pool conservation violated (leak or double-free)");
+        }
+        let mut slot_refs = vec![0u32; n];
+        for m in &self.slots {
+            if m.page_table.len() != m.allocated_tokens.div_ceil(KV_PAGE_TOKENS) {
+                return Err("slot page_table length mismatches allocated_tokens");
+            }
+            for &p in &m.page_table {
+                let Ok(idx) = usize::try_from(p) else {
+                    return Err("negative page ID in slot page_table");
+                };
+                if idx >= n || self.refcounts[idx] == 0 {
+                    return Err("dangling physical KV page reference in slot page_table");
+                }
+                slot_refs[idx] += 1;
+            }
+        }
+        if slot_refs
+            .iter()
+            .zip(&self.refcounts)
+            .any(|(&sr, &rc)| sr > rc)
+        {
+            return Err("slot reference count exceeds physical page refcount");
+        }
+        Ok(())
     }
 
     fn reset_canonical_slot0(&mut self) {
         self.reset_slot(0);
+        debug_assert!(self.refcounts.iter().all(|&r| r == 0));
         self.free_pages.clear();
         self.free_pages
             .extend((0..self.per_slot_max_pages as i32).rev());
@@ -379,6 +748,56 @@ impl MultiSlotPagePool {
             m.synced_pages = m.page_table.len();
         }
         Ok(())
+    }
+}
+
+impl KvPagePool for MultiSlotPagePool {
+    fn total_pages(&self) -> usize {
+        Self::total_pages(self)
+    }
+    fn max_slots(&self) -> usize {
+        Self::max_slots(self)
+    }
+    fn per_slot_max_pages(&self) -> usize {
+        Self::per_slot_max_pages(self)
+    }
+    fn free_pages(&self) -> usize {
+        Self::free_pages(self)
+    }
+    fn page_refcount(&self, phys: i32) -> u32 {
+        Self::page_refcount(self, phys)
+    }
+    fn page_table(&self, slot: usize) -> &[i32] {
+        Self::page_table(self, slot)
+    }
+    fn allocated_tokens(&self, slot: usize) -> usize {
+        Self::allocated_tokens(self, slot)
+    }
+    fn retain_page(&mut self, phys: i32) -> Result<u32, KvError> {
+        Self::retain_page(self, phys)
+    }
+    fn release_page(&mut self, phys: i32) -> bool {
+        Self::release_page(self, phys)
+    }
+    fn stats(&self) -> PagePoolStats {
+        Self::stats(self)
+    }
+    fn can_fit_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+        reclaimable_free: usize,
+    ) -> bool {
+        Self::can_fit_write(self, slot, write_start, new_total_tokens, reclaimable_free)
+    }
+    fn required_pages_for_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) -> Result<usize, KvError> {
+        Self::required_pages_for_write(self, slot, write_start, new_total_tokens)
     }
 }
 
@@ -727,9 +1146,6 @@ impl PagedKvDevice {
     pub const fn kv_quant(&self) -> KvQuantMode {
         self.cfg.kv_quant
     }
-    pub fn max_slots(&self) -> usize {
-        self.pool.max_slots()
-    }
     pub fn can_fit_tokens_slot(&self, slot: usize, n: usize) -> bool {
         self.pool.can_fit_tokens(slot, n)
     }
@@ -764,6 +1180,75 @@ impl PagedKvDevice {
         self.pool.reset_slot(slot);
     }
 
+    pub fn sync_page_table_slot(
+        &mut self,
+        slot: usize,
+        list: &mut ImmediateList,
+    ) -> Result<(), KvError> {
+        let (d_pt, h_pt) = &mut self.page_tables[slot];
+        self.pool.sync_unsynced(slot, |start, entries| {
+            let (off, len) = (start * 4, entries.len() * 4);
+            h_pt.as_bytes_mut()[off..off + len].copy_from_slice(bytemuck::cast_slice(entries));
+            list.copy_h2d_at(d_pt, off, h_pt, off, len, None, &[])?;
+            Ok::<(), KvError>(())
+        })
+    }
+
+    /// Enqueues a single physical page D2D copy (`src_phys -> dst_phys`) across all layers and planes.
+    pub fn copy_physical_page_d2d(
+        &mut self,
+        list: &mut ImmediateList,
+        src_phys: i32,
+        dst_phys: i32,
+    ) -> Result<(), KvError> {
+        let (sp, dp) = (
+            usize::try_from(src_phys).map_err(|_| KvError::InvalidPlan("negative src_phys"))?,
+            usize::try_from(dst_phys).map_err(|_| KvError::InvalidPlan("negative dst_phys"))?,
+        );
+        for layer in &self.layers {
+            for (slice, n) in layer.0.into_iter().zip(self.plane_bytes) {
+                let src = slice.offset_bytes(sp * n);
+                let dst = slice.offset_bytes(dp * n);
+                src.copy_d2d_same_arena(&mut self.kv_arena, dst, list, n, None, &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps immutable shared `phys_pages` directly into `slot`'s page table with zero KV data copy.
+    pub fn attach_shared_prefix_slot(
+        &mut self,
+        slot: usize,
+        list: &mut ImmediateList,
+        phys_pages: &[i32],
+        valid_tokens: usize,
+    ) -> Result<usize, KvError> {
+        let pages = self
+            .pool
+            .attach_shared_prefix(slot, phys_pages, valid_tokens)?;
+        self.sync_page_table_slot(slot, list)?;
+        Ok(pages)
+    }
+
+    /// Ensures `slot` can safely write `[write_start..new_total_tokens)`, performing single-page
+    /// D2D COW on any shared (`refcount > 1`) page touched by the write range and syncing page tables.
+    pub fn prepare_write_slot(
+        &mut self,
+        slot: usize,
+        list: &mut ImmediateList,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) -> Result<usize, KvError> {
+        let copies = self
+            .pool
+            .prepare_write_tokens(slot, write_start, new_total_tokens)?;
+        for copy in copies {
+            self.copy_physical_page_d2d(list, copy.src_phys, copy.dst_phys)?;
+        }
+        self.sync_page_table_slot(slot, list)?;
+        Ok(self.pool.page_table(slot).len())
+    }
+
     pub fn ensure_tokens(&mut self, list: &mut ImmediateList, n: usize) -> Result<usize, KvError> {
         self.ensure_tokens_slot(0, list, n)
     }
@@ -774,15 +1259,8 @@ impl PagedKvDevice {
         list: &mut ImmediateList,
         n: usize,
     ) -> Result<usize, KvError> {
-        let pages = self.pool.ensure_tokens(slot, n)?;
-        let (d_pt, h_pt) = &mut self.page_tables[slot];
-        self.pool.sync_unsynced(slot, |start, entries| {
-            let (off, len) = (start * 4, entries.len() * 4);
-            h_pt.as_bytes_mut()[off..off + len].copy_from_slice(bytemuck::cast_slice(entries));
-            list.copy_h2d_at(d_pt, off, h_pt, off, len, None, &[])?;
-            Ok::<(), KvError>(())
-        })?;
-        Ok(pages)
+        let write_start = self.pool.allocated_tokens(slot);
+        self.prepare_write_slot(slot, list, write_start, n)
     }
 
     pub(crate) fn deinterleave_spec(
@@ -964,6 +1442,58 @@ impl PagedKvDevice {
             list.synchronize()?;
         }
         Ok(())
+    }
+}
+
+impl KvPagePool for PagedKvDevice {
+    fn total_pages(&self) -> usize {
+        self.pool.total_pages()
+    }
+    fn max_slots(&self) -> usize {
+        self.pool.max_slots()
+    }
+    fn per_slot_max_pages(&self) -> usize {
+        self.pool.per_slot_max_pages()
+    }
+    fn free_pages(&self) -> usize {
+        self.pool.free_pages()
+    }
+    fn page_refcount(&self, phys: i32) -> u32 {
+        self.pool.page_refcount(phys)
+    }
+    fn page_table(&self, slot: usize) -> &[i32] {
+        self.pool.page_table(slot)
+    }
+    fn allocated_tokens(&self, slot: usize) -> usize {
+        self.pool.allocated_tokens(slot)
+    }
+    fn retain_page(&mut self, phys: i32) -> Result<u32, KvError> {
+        self.pool.retain_page(phys)
+    }
+    fn release_page(&mut self, phys: i32) -> bool {
+        self.pool.release_page(phys)
+    }
+    fn stats(&self) -> PagePoolStats {
+        self.pool.stats()
+    }
+    fn can_fit_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+        reclaimable_free: usize,
+    ) -> bool {
+        self.pool
+            .can_fit_write(slot, write_start, new_total_tokens, reclaimable_free)
+    }
+    fn required_pages_for_write(
+        &self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) -> Result<usize, KvError> {
+        self.pool
+            .required_pages_for_write(slot, write_start, new_total_tokens)
     }
 }
 
@@ -1248,5 +1778,77 @@ mod tests {
         );
         deinterleave_page_runs(&pages, num_layers, plane_bytes, &staged, &mut restored);
         assert_eq!(restored, canonical);
+    }
+
+    #[test]
+    fn multi_slot_page_pool_refcount_zero_copy_share_and_single_tail_cow() {
+        let mut p = MultiSlotPagePool::new(6, 4, 3).unwrap();
+        assert_eq!(p.ensure_tokens(0, 150).unwrap(), 3);
+        let s0_pages = p.page_table(0).to_vec();
+        assert_eq!(
+            (p.free_pages(), p.live_unique_pages(), p.shared_pages()),
+            (3, 3, 0)
+        );
+
+        // Zero-copy attach all 3 pages (2 full + 1 partial tail) to slot 1.
+        assert_eq!(p.attach_shared_prefix(1, &s0_pages, 150).unwrap(), 3);
+        assert_eq!(p.page_table(1), s0_pages.as_slice());
+        assert_eq!(
+            (p.free_pages(), p.live_unique_pages(), p.shared_pages()),
+            (3, 3, 3)
+        );
+        assert_eq!(p.stats().zero_copy_pages_attached, 3);
+        assert!(p.check_invariants().is_ok());
+
+        // Appending into shared tail page without COW MUST fail.
+        assert!(p.ensure_tokens(1, 160).is_err());
+
+        // COW-preparing write [150..160) forks ONLY logical page 2 while pages 0..1 stay shared.
+        let copies = p.prepare_write_tokens(1, 150, 160).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(
+            (copies[0].logical_page, copies[0].src_phys),
+            (2, s0_pages[2])
+        );
+        let cow_dst = copies[0].dst_phys;
+        assert_ne!(cow_dst, s0_pages[2]);
+        assert_eq!(p.page_table(0), s0_pages.as_slice());
+        assert_eq!(p.page_table(1), &[s0_pages[0], s0_pages[1], cow_dst]);
+        assert_eq!(
+            (
+                p.page_refcount(s0_pages[0]),
+                p.page_refcount(s0_pages[1]),
+                p.page_refcount(s0_pages[2]),
+                p.page_refcount(cow_dst),
+            ),
+            (2, 2, 1, 1)
+        );
+        assert_eq!(
+            (p.free_pages(), p.shared_pages(), p.stats().cow_forks),
+            (2, 2, 1)
+        );
+        assert!(p.check_invariants().is_ok());
+
+        // Early reset of slot 1 frees ONLY its exclusive COW page and decrements shared refs.
+        p.reset_slot(1);
+        assert_eq!(p.page_refcount(cow_dst), 0);
+        assert_eq!(
+            (
+                p.page_refcount(s0_pages[0]),
+                p.page_refcount(s0_pages[1]),
+                p.page_refcount(s0_pages[2]),
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!((p.free_pages(), p.shared_pages()), (3, 0));
+        assert!(p.check_invariants().is_ok());
+
+        // Resetting slot 0 drops final refs and restores full pool capacity.
+        p.reset_slot(0);
+        assert_eq!(
+            (p.free_pages(), p.live_unique_pages(), p.shared_pages()),
+            (6, 0, 0)
+        );
+        assert!(p.check_invariants().is_ok());
     }
 }

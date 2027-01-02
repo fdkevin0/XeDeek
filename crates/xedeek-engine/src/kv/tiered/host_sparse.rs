@@ -914,17 +914,70 @@ fn migrate_vram_kv_to_host(
     Ok(())
 }
 
-/// Ensures VRAM KV pages cover `end_pos` for `slot`, syncing multi-slot page tables when pooled.
+fn copy_qsa_page_cow(
+    list: &mut ImmediateList,
+    kv_layers: &mut [QsaLayerKvBuffers],
+    scratch: &mut DeviceBuffer,
+    (pk, ps): (usize, usize),
+    src_phys: i32,
+    dst_phys: i32,
+) -> Result<(), EngineError> {
+    let (sp, dp) = (
+        usize::try_from(src_phys).map_err(|_| EngineError::InvalidKvPlan("negative src_phys"))?,
+        usize::try_from(dst_phys).map_err(|_| EngineError::InvalidKvPlan("negative dst_phys"))?,
+    );
+    for layer in kv_layers {
+        for (buf, n) in [
+            (&mut layer.k_pages, pk),
+            (&mut layer.v_pages, pk),
+            (&mut layer.k_scales, ps),
+            (&mut layer.v_scales, ps),
+        ] {
+            list.copy_d2d_at(scratch, 0, buf, sp * n, n, None, &[])?;
+            list.copy_d2d_at(buf, dp * n, scratch, 0, n, None, &[])?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensures VRAM KV pages cover `[write_start..end_pos)` for `slot`, performing single-page D2D COW
+/// when mutating a shared tail page and syncing multi-slot page tables when pooled.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates pooled COW page copy and page-table sync for TieredKvDevice"
+)]
 fn ensure_vram_kv_tokens_slot(
+    kv_layers: &mut [QsaLayerKvBuffers],
+    cow_scratch: &mut Option<DeviceBuffer>,
+    strides: (usize, usize),
     kv_pool: Option<&mut FlashNextKvPool>,
     kv_alloc: &mut KvSlotAllocator,
     d_pt: &mut DeviceBuffer,
     runtime: &mut L0Runtime,
     slot: usize,
-    end_pos: usize,
+    (write_start, end_pos): (usize, usize),
 ) -> Result<(), EngineError> {
     if let Some(pool) = kv_pool {
-        pool.pool.ensure_tokens(slot, end_pos)?;
+        let copies = pool.pool.prepare_write_tokens(slot, write_start, end_pos)?;
+        if !copies.is_empty() {
+            let need = strides.0.max(strides.1).max(64);
+            if cow_scratch.as_ref().is_none_or(|b| b.len() < need) {
+                let ctx = runtime.context().clone();
+                *cow_scratch = Some(DeviceBuffer::alloc_aligned(&ctx, need)?);
+            }
+            let scratch = cow_scratch.as_mut().expect("cow_scratch initialized");
+            let list = runtime.compute()?;
+            for copy in copies {
+                copy_qsa_page_cow(
+                    list,
+                    kv_layers,
+                    scratch,
+                    strides,
+                    copy.src_phys,
+                    copy.dst_phys,
+                )?;
+            }
+        }
         if slot == 0 {
             let _ = kv_alloc.ensure_tokens(end_pos);
         }
@@ -944,7 +997,8 @@ pub(crate) fn ensure_slot_kv_backing(
     cfg: &ModelConfig,
     kv_quant: KvQuantMode,
     (max_ctx, vram_cap_tokens): (usize, usize),
-    kv_layers: &[QsaLayerKvBuffers],
+    kv_layers: &mut [QsaLayerKvBuffers],
+    cow_scratch: &mut Option<DeviceBuffer>,
     mut kv_pool: Option<&mut FlashNextKvPool>,
     kv_alloc: &mut KvSlotAllocator,
     d_pt: &mut DeviceBuffer,
@@ -966,11 +1020,24 @@ pub(crate) fn ensure_slot_kv_backing(
         pos_start,
         m,
     )?;
+    let strides = kv_page_byte_strides(
+        kv_quant,
+        cfg.num_key_value_heads as usize,
+        cfg.head_dim as usize,
+    );
     let needed = pos_start + m;
     match act {
-        KvBackingAction::EnsureVram { end_pos } => {
-            ensure_vram_kv_tokens_slot(kv_pool, kv_alloc, d_pt, runtime, slot, end_pos)
-        }
+        KvBackingAction::EnsureVram { end_pos } => ensure_vram_kv_tokens_slot(
+            kv_layers,
+            cow_scratch,
+            strides,
+            kv_pool,
+            kv_alloc,
+            d_pt,
+            runtime,
+            slot,
+            (pos_start.min(end_pos), end_pos),
+        ),
         KvBackingAction::MigrateVramToHost { copy_tokens } => {
             let n_tok = copy_tokens.min(vram_cap_tokens);
             runtime.synchronize_active()?;
@@ -981,19 +1048,17 @@ pub(crate) fn ensure_slot_kv_backing(
             hsk.ensure_host_backing_capacity(&ctx, needed.max(n_tok))?;
             if n_tok > 0 {
                 ensure_vram_kv_tokens_slot(
+                    kv_layers,
+                    cow_scratch,
+                    strides,
                     kv_pool.as_deref_mut(),
                     kv_alloc,
                     d_pt,
                     runtime,
                     slot,
-                    n_tok,
+                    (pos_start.min(n_tok), n_tok),
                 )?;
             }
-            let strides = kv_page_byte_strides(
-                kv_quant,
-                cfg.num_key_value_heads as usize,
-                cfg.head_dim as usize,
-            );
             let pt = kv_pool
                 .as_deref()
                 .map_or_else(|| kv_alloc.page_table(), |p| p.pool.page_table(slot));

@@ -29,7 +29,7 @@ use xedeek_gpu::{
     INKLING_SCONV_RING_SLOTS,
 };
 use xedeek_model_io::PleRamQuant;
-use xedeek_runtime::api::MultimodalEmbedding;
+use xedeek_runtime::api::{MultimodalEmbedding, MultimodalSpanKey};
 use xedeek_runtime::telemetry::RequestResourceSnapshot;
 
 use crate::causal_target::{
@@ -40,8 +40,8 @@ use crate::kv::dc_box::{DcBoxConfig, L4WorkingSetConfig};
 use crate::kv::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
-use crate::kv::paged::{PagedKvDevice, PagedKvView};
-use crate::kv::PrefillPlan;
+use crate::kv::paged::{KvPagePool, PagedKvDevice, PagedKvView};
+use crate::kv::{PrefillPlan, KV_PAGE_TOKENS};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::{GpuBitmaskStaging, LmHeadDevice};
 use crate::model_loader::{DenseMlpWeights as FusedDenseMlpWeights, QkvWeight};
@@ -52,12 +52,13 @@ use crate::multimodal::{ActiveMultimodalState, MropeShape, MultimodalGeometry};
 use crate::ple::table::PleTableState;
 use crate::policy::host_memory::ColdExpertBackingOverride;
 use crate::policy::DEFAULT_VRAM_HEADROOM_BYTES;
+use crate::prefix_cache::radix::{RadixInsertOpts, RadixPrefixTree};
 use crate::prefix_cache::state_l1::{StateArenaFingerprint, StateArenaL1Cache};
 use crate::prefix_cache::{
     PrefixCacheManager, PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig,
 };
 use crate::spec_driver::MtpAdaptiveKController;
-use crate::state::StateArena;
+use crate::state::{SnapshotMask, StateArena};
 use crate::telemetry::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::EngineError;
 
@@ -414,6 +415,32 @@ impl CompiledKvStore {
             } => full_page_table_host,
             Self::Paged(kv) => kv.page_table_slot(slot),
             Self::Tiered(tkv) => tkv.page_table_slot(slot),
+        }
+    }
+
+    pub(crate) fn page_pool(&self) -> Option<&dyn KvPagePool> {
+        match self {
+            Self::Arena { .. } => None,
+            Self::Paged(kv) => Some(kv.as_ref()),
+            Self::Tiered(tkv) => tkv.kv_pool.as_ref().map(|p| &p.pool as &dyn KvPagePool),
+        }
+    }
+
+    pub(crate) fn page_pool_mut(&mut self) -> Option<&mut dyn KvPagePool> {
+        match self {
+            Self::Arena { .. } => None,
+            Self::Paged(kv) => Some(kv.as_mut()),
+            Self::Tiered(tkv) => tkv
+                .kv_pool
+                .as_mut()
+                .map(|p| &mut p.pool as &mut dyn KvPagePool),
+        }
+    }
+
+    pub(crate) fn vram_cap_tokens(&self, max_ctx: usize) -> usize {
+        match self {
+            Self::Tiered(tkv) => tkv.qsa_vram_cap_tokens,
+            Self::Arena { .. } | Self::Paged(_) => max_ctx,
         }
     }
 }
@@ -1021,6 +1048,7 @@ impl CompiledLayerWeights {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct CompiledSlotState {
     pub(crate) cached_tokens: Vec<i32>,
+    pub(crate) multimodal_spans: Vec<MultimodalSpanKey>,
     pub(crate) kv_high_water: usize,
 }
 
@@ -1050,6 +1078,7 @@ pub(crate) struct CompiledCacheState {
     pub(crate) h_nvme_stage: Option<PinnedHostBuffer>,
     pub(crate) h_gdp_ckpt_stage: Option<PinnedHostBuffer>,
     pub(crate) dc_box: Option<CompiledDcBoxState>,
+    pub(crate) radix_prefix: RadixPrefixTree,
     pub(crate) slots: Vec<CompiledSlotState>,
     pub(crate) last_slot_argmax: Vec<Option<(usize, i32)>>,
     pub(crate) gdp_ckpt_len: usize,
@@ -1180,12 +1209,23 @@ impl CompiledEngine {
     pub(crate) fn prefix_cache_probe(&self) -> Option<Arc<PrefixCacheProbe>> {
         self.prefix_cache.as_ref().map(PrefixCacheManager::probe)
     }
-    /// Returns aggregate L1/L2 prefix cache statistics.
+    /// Returns aggregate L1/L2 prefix cache and zero-copy COW Radix KV statistics.
     #[must_use]
     pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
-        self.prefix_cache
+        let mut s = self
+            .prefix_cache
             .as_ref()
-            .map_or_else(PrefixCacheStats::default, PrefixCacheManager::stats)
+            .map_or_else(PrefixCacheStats::default, PrefixCacheManager::stats);
+        let rs = self.cache.radix_prefix.stats();
+        s.radix_zero_copy_hits = rs.zero_copy_hits;
+        s.radix_zero_copy_pages = rs.zero_copy_pages_matched;
+        s.radix_cached_pages = rs.cached_pages;
+        if let Some(pool) = self.kv_store.page_pool() {
+            let ps = pool.stats();
+            s.radix_shared_pages = ps.shared_pages;
+            s.radix_cow_forks = ps.cow_forks;
+        }
+        s
     }
     /// Awaits any in-flight BCS snapshot and blocks until queued L2 NVMe writes hit disk.
     pub fn flush_nvme_cache(&mut self) {
@@ -1369,8 +1409,13 @@ impl CompiledEngine {
         }
         if inputs.is_empty() {
             self.slot_multimodal[slot] = None;
+            self.cache.slots[slot].multimodal_spans.clear();
             return Ok(());
         }
+        let mut spans: Vec<MultimodalSpanKey> =
+            inputs.iter().map(MultimodalEmbedding::span_key).collect();
+        spans.sort_by_key(|s| s.token_offset);
+        self.cache.slots[slot].multimodal_spans = spans;
         let hc_count = if self.program.is_dhc() {
             self.cfg.residual.hc_count.max(1) as usize
         } else {
@@ -1470,6 +1515,93 @@ impl CompiledEngine {
             ar.l1_slots[slot].1.clear();
         }
         Ok(())
+    }
+
+    pub(crate) fn radix_requires_recurrent(&self) -> bool {
+        !self
+            .state_arena
+            .snapshot_segments(0, 1, SnapshotMask::Full)
+            .is_empty()
+    }
+
+    pub(crate) fn radix_allows_partial_tail(&self) -> bool {
+        matches!(self.prefill_plan, PrefillPlan::Chunked(_))
+    }
+
+    pub(crate) fn radix_evict_for_write(
+        &mut self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) {
+        let need = {
+            let Some(pool) = self.kv_store.page_pool() else {
+                return;
+            };
+            match pool.required_pages_for_write(slot, write_start, new_total_tokens) {
+                Ok(n) if pool.free_pages() < n => n,
+                _ => return,
+            }
+        };
+        if let Some(pc) = self.prefix_cache.as_mut() {
+            let _ = pc.await_pending_snapshot();
+        }
+        if let Some(pool) = self.kv_store.page_pool_mut() {
+            self.cache.radix_prefix.evict_lru_unpinned(pool, need);
+        }
+    }
+
+    pub(crate) fn prepare_paged_write_slot(
+        &mut self,
+        slot: usize,
+        write_start: usize,
+        new_total_tokens: usize,
+    ) -> Result<(), EngineError> {
+        self.radix_evict_for_write(slot, write_start, new_total_tokens);
+        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
+            kv.prepare_write_slot(slot, self.runtime.compute()?, write_start, new_total_tokens)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_radix_prefix(&mut self) {
+        if let Some(pc) = self.prefix_cache.as_mut() {
+            let _ = pc.await_pending_snapshot();
+        }
+        if let Some(pool) = self.kv_store.page_pool_mut() {
+            let _ = self.cache.radix_prefix.clear(pool);
+        }
+    }
+
+    /// Publishes newly completed full 64-token KV pages of `slot` into the zero-copy Radix index.
+    pub(crate) fn publish_slot_radix_pages(&mut self, slot: usize) {
+        if self.radix_requires_recurrent() {
+            return;
+        }
+        let vram_cap = self.kv_store.vram_cap_tokens(self.max_ctx);
+        if let CompiledKvStore::Tiered(tkv) = &self.kv_store {
+            if tkv.is_host_migrated(slot) {
+                return;
+            }
+        }
+        let Some(st) = self.cache.slots.get(slot) else {
+            return;
+        };
+        let n_tok = st.cached_tokens.len().min(vram_cap);
+        if n_tok < KV_PAGE_TOKENS {
+            return;
+        }
+        let Some(pool) = self.kv_store.page_pool_mut() else {
+            return;
+        };
+        let pt = pool.page_table(slot).to_vec();
+        let _ = self.cache.radix_prefix.insert_prefix(
+            pool,
+            &st.cached_tokens[..n_tok],
+            &st.multimodal_spans,
+            &pt,
+            RadixInsertOpts::default(),
+        );
     }
 }
 

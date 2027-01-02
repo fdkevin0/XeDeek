@@ -48,7 +48,7 @@ pub use nvme::{
     ColdBoxDirectory, ColdExtentPayload, DiskCheckpointMeta, MountedCheckpointGuard,
     NvmePrefixStore, NvmePrefixStoreConfig, PoolBlockKind, PrefixHash, DIRECT_IO_ALIGN,
 };
-pub use paged::MultiSlotPagePool;
+pub use paged::{CowPageCopy, KvPagePool, MultiSlotPagePool, PagePoolStats};
 pub use working_set::{
     expand_and_coalesce_spans, gather_host_kv_tokens, BankId, CoalescedPageRun, CoalescedSpanPlan,
     HostSparseKvSlotCache, L4WorkingSetConfig, SparseSlotCacheStats, SparseWorkingSet,

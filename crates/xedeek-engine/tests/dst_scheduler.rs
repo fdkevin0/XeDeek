@@ -13,13 +13,15 @@ use xedeek_core::fnv1a_64;
 use xedeek_engine::kv::cold_store::{
     ColdBlockKey, ColdBlockStore, ColdPageGeometry, PreIoReadPlan,
 };
-use xedeek_engine::kv::{MultiSlotPagePool, KV_PAGE_TOKENS};
+use xedeek_engine::kv::{MultiSlotPagePool, KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
 use xedeek_engine::scheduler::{
     finish_pending, BatchSlotBackend, DecodeBatchItem, DraftPolicy, DraftProposal, PendingRequest,
     PromptLookupSlotDrafter, SlotDrafter, SlotPool,
 };
 use xedeek_engine::state::{RingGeom, RollbackKind, StateArena, StateKind, StateLayout};
-use xedeek_engine::{EngineError, PrefixRestore, RewindKeepConfig};
+use xedeek_engine::{
+    EngineError, PrefixRestore, RadixInsertOpts, RadixPrefixTree, RadixQuery, RewindKeepConfig,
+};
 use xedeek_runtime::api::{
     GenMetrics, GenerateRequest, InferenceError, MultimodalSpanKey, PromptCachePlan, TokenBatch,
 };
@@ -129,12 +131,17 @@ struct DstSummary {
     spec: [usize; 4],
     /// `[cold_w_ok, cold_w_err, cold_r_ok, cold_r_err]`
     cold: [usize; 4],
+    /// `[radix_hits, cow_forks, max_shared_pages, radix_evictions]`
+    radix: [usize; 4],
     digest: u64,
 }
 
 struct DstBackend {
     seed: u64,
     kv: MultiSlotPagePool,
+    enable_radix: bool,
+    radix: RadixPrefixTree,
+    page_store: Vec<[i32; KV_PAGE_TOKENS]>,
     arena: StateArena,
     layout: StateLayout,
     cold: ColdBlockStore,
@@ -150,7 +157,7 @@ struct DstBackend {
 }
 
 impl DstBackend {
-    fn new(seed: u64, reject_pct: u8) -> Self {
+    fn new(seed: u64, reject_pct: u8, enable_radix: bool) -> Self {
         let kv = MultiSlotPagePool::new(TOTAL_PAGES, PER_SLOT_PAGES, MAX_SLOTS).unwrap();
         let mut layout = StateLayout::new(PER_SLOT_PAGES * KV_PAGE_TOKENS, MAX_SLOTS).unwrap();
         let paged = StateKind::AppendOnlyPaged {
@@ -179,6 +186,9 @@ impl DstBackend {
         Self {
             seed,
             kv,
+            enable_radix,
+            radix: RadixPrefixTree::new(seed ^ 0xDAD1_0001),
+            page_store: vec![[-1; KV_PAGE_TOKENS]; TOTAL_PAGES],
             arena,
             layout,
             cold,
@@ -195,6 +205,93 @@ impl DstBackend {
                 ..Default::default()
             },
         }
+    }
+
+    fn write_kv_range(
+        &mut self,
+        slot: usize,
+        pos_start: usize,
+        toks: &[i32],
+    ) -> Result<(), EngineError> {
+        let end = pos_start + toks.len();
+        if !self.enable_radix {
+            self.kv.ensure_tokens(slot, end)?;
+            return Ok(());
+        }
+        let need = self.kv.required_pages_for_write(slot, pos_start, end)?;
+        if self.kv.free_pages() < need {
+            let freed = self.radix.evict_lru_unpinned(&mut self.kv, need);
+            self.st.radix[3] += freed;
+        }
+        let copies = self.kv.prepare_write_tokens(slot, pos_start, end)?;
+        for c in copies {
+            ok(
+                self.kv.page_refcount(c.src_phys) >= 1,
+                self.seed,
+                pos_start,
+                "COW src dangling",
+            );
+            ok(
+                self.kv.page_refcount(c.dst_phys) == 1,
+                self.seed,
+                pos_start,
+                "COW dst not exclusive",
+            );
+            self.page_store[c.dst_phys as usize] = self.page_store[c.src_phys as usize];
+            self.st.radix[1] += 1;
+        }
+        let pt = self.kv.page_table(slot);
+        for (i, &tok) in toks.iter().enumerate() {
+            let p = pos_start + i;
+            let phys = pt[p / KV_PAGE_TOKENS];
+            ok(
+                self.kv.page_refcount(phys) == 1,
+                self.seed,
+                p,
+                "attempted write to shared page (refcount > 1)",
+            );
+            self.page_store[phys as usize][p % KV_PAGE_TOKENS] = tok;
+        }
+        Ok(())
+    }
+
+    fn publish_full_radix(&mut self, slot: usize) {
+        if !self.enable_radix || self.slot_toks[slot].len() < KV_PAGE_TOKENS {
+            return;
+        }
+        let pt = self.kv.page_table(slot).to_vec();
+        let _ = self.radix.insert_prefix(
+            &mut self.kv,
+            &self.slot_toks[slot],
+            &[],
+            &pt,
+            RadixInsertOpts::default(),
+        );
+    }
+
+    fn try_radix_share(
+        &mut self,
+        slot: usize,
+        prompt: &[i32],
+    ) -> Result<PrefixRestore, EngineError> {
+        if !self.enable_radix || self.radix.cached_pages() == 0 {
+            return Ok(PrefixRestore::default());
+        }
+        let Some(m) = self
+            .radix
+            .lookup_and_touch(RadixQuery::pure_attention(prompt, &[], true))
+        else {
+            return Ok(PrefixRestore::default());
+        };
+        self.kv
+            .attach_shared_prefix(slot, &m.phys_pages, m.matched_tokens)?;
+        self.slot_toks[slot] = prompt[..m.matched_tokens].to_vec();
+        self.st.radix[0] += 1;
+        Ok(PrefixRestore {
+            cache_tier: 1,
+            cached_tokens: m.matched_tokens,
+            ..Default::default()
+        })
     }
 
     fn exercise_cold(&mut self, write: bool, fault_roll: u8, step: usize) {
@@ -247,7 +344,14 @@ impl DstBackend {
         self.cold.remove_block(key);
     }
 
-    fn check_invariants<G>(&self, pool: &SlotPool<G>, step: usize) {
+    fn check_invariants<G>(&mut self, pool: &SlotPool<G>, step: usize) {
+        ok(
+            self.radix.check_invariants(&self.kv).is_ok(),
+            self.seed,
+            step,
+            "Radix/Pool refcount or conservation invariant violated",
+        );
+        self.st.radix[2] = self.st.radix[2].max(self.kv.shared_pages());
         let (mut used, mut seen) = (0usize, HashSet::new());
         for s in 0..MAX_SLOTS {
             let (pt, toks) = (self.kv.page_table(s), self.kv.allocated_tokens(s));
@@ -261,14 +365,31 @@ impl DstBackend {
             let eq_p = pt.len() == toks.div_ceil(KV_PAGE_TOKENS);
             ok(eq_p, self.seed, step, "page count");
             for &p in pt {
-                let good = p >= 0 && (p as usize) < TOTAL_PAGES && seen.insert(p);
-                ok(good, self.seed, step, "invalid/aliased physical page");
+                let valid =
+                    p >= 0 && (p as usize) < TOTAL_PAGES && (self.enable_radix || seen.insert(p));
+                ok(valid, self.seed, step, "invalid/aliased physical page");
+            }
+            if self.enable_radix {
+                for (pos, &expected) in self.slot_toks[s].iter().enumerate() {
+                    let phys = pt[pos / KV_PAGE_TOKENS] as usize;
+                    let actual = self.page_store[phys][pos % KV_PAGE_TOKENS];
+                    ok(
+                        actual == expected,
+                        self.seed,
+                        step,
+                        "COW KV token corruption",
+                    );
+                }
             }
             let sl = self.arena.slice(0, s).is_some_and(|sl| !sl.is_null());
             ok(sl, self.seed, step, "null StateArena slice");
             used += pt.len();
         }
-        let conserved = self.kv.free_pages() + used == TOTAL_PAGES;
+        let conserved = if self.enable_radix {
+            self.kv.free_pages() + self.kv.live_unique_pages() == TOTAL_PAGES
+        } else {
+            self.kv.free_pages() + used == TOTAL_PAGES
+        };
         ok(conserved, self.seed, step, "KV page leak");
     }
 }
@@ -278,7 +399,42 @@ impl BatchSlotBackend for DstBackend {
         PER_SLOT_PAGES * KV_PAGE_TOKENS
     }
     fn can_fit_slot(&self, slot: usize, n: usize) -> bool {
-        self.kv.can_fit_tokens(slot, n)
+        let reclaimable = if self.enable_radix {
+            self.radix.reclaimable_pages(&self.kv)
+        } else {
+            0
+        };
+        self.kv
+            .can_fit_write(slot, self.kv.allocated_tokens(slot), n, reclaimable)
+    }
+    fn can_fit_request_slot(
+        &self,
+        slot: usize,
+        prompt_ids: &[i32],
+        _spans: &[MultimodalSpanKey],
+    ) -> bool {
+        if !self.enable_radix || self.kv.allocated_tokens(slot) > 0 {
+            return self.can_fit_slot(slot, prompt_ids.len());
+        }
+        let total_pages = prompt_ids.len().div_ceil(KV_PAGE_TOKENS);
+        if total_pages > self.kv.per_slot_max_pages() {
+            return false;
+        }
+        let shared_full = self
+            .radix
+            .peek_match(RadixQuery::pure_attention(prompt_ids, &[], true))
+            .map_or(0, |m| m.matched_tokens / KV_PAGE_TOKENS);
+        total_pages.saturating_sub(shared_full)
+            <= self.kv.free_pages() + self.radix.reclaimable_pages(&self.kv)
+    }
+    fn try_share_radix_prefix_slot(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        _spans: &[MultimodalSpanKey],
+        _need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        self.try_radix_share(slot, prompt_ids)
     }
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.kv.reset_slot(slot);
@@ -326,6 +482,12 @@ impl BatchSlotBackend for DstBackend {
     ) -> Result<PrefixRestore, EngineError> {
         self.kv.reset_slot(slot);
         self.slot_toks[slot].clear();
+        if self.enable_radix {
+            let r = self.try_radix_share(slot, prompt)?;
+            if r.cached_tokens > 0 {
+                return Ok(r);
+            }
+        }
         if !allow_l1 || slot != 0 || self.l1.0.len() < 16 {
             return Ok(PrefixRestore::default());
         }
@@ -343,10 +505,10 @@ impl BatchSlotBackend for DstBackend {
             min_keep_ratio: 0.50,
         };
         let restored = if lcp == hw && lcp < prompt.len() {
-            self.kv.ensure_tokens(slot, lcp)?;
+            self.write_kv_range(slot, 0, &prompt[..lcp])?;
             lcp
         } else if cfg.allows_state_rewind(&self.layout, hw, keep) {
-            self.kv.ensure_tokens(slot, hw)?;
+            self.write_kv_range(slot, 0, &self.l1.0.clone())?;
             self.kv.truncate_to_tokens(slot, keep);
             keep
         } else {
@@ -364,12 +526,29 @@ impl BatchSlotBackend for DstBackend {
     }
     fn save_prefix_checkpoint_slot(
         &mut self,
-        _: usize,
-        _: &[i32],
-        _: &[MultimodalSpanKey],
-        _: Option<i32>,
+        slot: usize,
+        prompt: &[i32],
+        _spans: &[MultimodalSpanKey],
+        next_tok: Option<i32>,
         _: &PromptCachePlan,
     ) -> Result<(), EngineError> {
+        if !self.enable_radix || prompt.len() < MIN_EXACT_PREFIX_LEN {
+            return Ok(());
+        }
+        let pt = self.kv.page_table(slot).to_vec();
+        let include_partial_tail =
+            !prompt.len().is_multiple_of(KV_PAGE_TOKENS) && self.kv.free_pages() >= 1;
+        let _ = self.radix.insert_prefix(
+            &mut self.kv,
+            prompt,
+            &[],
+            &pt,
+            RadixInsertOpts {
+                include_partial_tail,
+                next_argmax: next_tok,
+                recurrent: None,
+            },
+        )?;
         Ok(())
     }
     fn prefill_chunk_slot(
@@ -380,8 +559,10 @@ impl BatchSlotBackend for DstBackend {
         _: bool,
         _: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.kv.ensure_tokens(slot, pos + toks.len())?;
+        self.write_kv_range(slot, pos, toks)?;
+        self.slot_toks[slot].truncate(pos);
         self.slot_toks[slot].extend_from_slice(toks);
+        self.publish_full_radix(slot);
         let p = &self.slot_toks[slot];
         Ok((oracle_next(p[p.len() - 1], p.len() - 1), None))
     }
@@ -392,8 +573,10 @@ impl BatchSlotBackend for DstBackend {
         ids: &mut [i32],
     ) -> Result<(), EngineError> {
         for (bi, inp) in inputs.iter().enumerate() {
-            self.kv.ensure_tokens(inp.slot_id, inp.pos + 1)?;
+            self.write_kv_range(inp.slot_id, inp.pos, &[inp.tok_id])?;
+            self.slot_toks[inp.slot_id].truncate(inp.pos);
             self.slot_toks[inp.slot_id].push(inp.tok_id);
+            self.publish_full_radix(inp.slot_id);
             (vals[bi * TOPK], ids[bi * TOPK]) = (10.0, oracle_next(inp.tok_id, inp.pos));
         }
         Ok(())
@@ -407,7 +590,7 @@ impl BatchSlotBackend for DstBackend {
         vals: &mut [f32],
         ids: &mut [i32],
     ) -> Result<(), EngineError> {
-        self.kv.ensure_tokens(slot, pos + tokens.len())?;
+        self.write_kv_range(slot, pos, tokens)?;
         for (i, &tok) in tokens.iter().enumerate() {
             (vals[i * TOPK], ids[i * TOPK]) = (10.0, oracle_next(tok, pos + i));
         }
@@ -430,6 +613,10 @@ impl BatchSlotBackend for DstBackend {
         self.kv.truncate_to_tokens(slot, new_len);
         self.slot_toks[slot].truncate(pos_before);
         self.slot_toks[slot].extend_from_slice(emitted);
+        if self.enable_radix {
+            self.write_kv_range(slot, pos_before, emitted)?;
+            self.publish_full_radix(slot);
+        }
         Ok(())
     }
     fn invalidate_l1(&mut self) {
@@ -524,15 +711,22 @@ fn drain_replies(seed: u64, step: usize, tr: &mut Vec<Tracked>, st: &mut DstSumm
     }
 }
 
-fn run_dst_seed(seed: u64, steps: usize, budget: usize, reject_pct: u8) -> DstSummary {
+fn run_dst_seed_with_mode(
+    seed: u64,
+    steps: usize,
+    budget: usize,
+    reject_pct: u8,
+    enable_radix: bool,
+) -> DstSummary {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut b = DstBackend::new(seed, reject_pct);
+    let mut b = DstBackend::new(seed, reject_pct, enable_radix);
     let mut pool = SlotPool::new(MAX_SLOTS)
         .with_idle_prefill_chunk_m(128)
         .with_prefill_chunk_m(64)
         .with_token_budget(budget);
     let (mut pend, mut tr) = (VecDeque::new(), Vec::new());
-    let shared: Vec<i32> = (0..80).map(|_| rng.random_range(1..2048)).collect();
+    let shared_len = if enable_radix { 150 } else { 80 };
+    let shared: Vec<i32> = (0..shared_len).map(|_| rng.random_range(1..2048)).collect();
 
     for step in 0..steps {
         let quiet = step % 140 >= 100;
@@ -540,11 +734,16 @@ fn run_dst_seed(seed: u64, steps: usize, budget: usize, reject_pct: u8) -> DstSu
             enqueue_req(&mut rng, &shared, true, &mut b, &mut pend, &mut tr);
         } else if !quiet && rng.random_range(0..100) < 45 && pend.len() < 6 {
             for _ in 0..rng.random_range(1..=3) {
-                enqueue_req(&mut rng, &shared, false, &mut b, &mut pend, &mut tr);
+                let use_shared = enable_radix && rng.random_range(0..100) < 65;
+                enqueue_req(&mut rng, &shared, use_shared, &mut b, &mut pend, &mut tr);
             }
         }
         if !quiet && !tr.is_empty() && rng.random_range(0..100) < 6 {
             tr[rng.random_range(0..tr.len())].1.cancel();
+        }
+        if enable_radix && step % 37 == 0 && b.radix.cached_pages() > 0 {
+            let (ev, _) = b.radix.evict_lru_entries(&mut b.kv, 2);
+            b.st.radix[3] += ev;
         }
         pool.admit_from_pending(&mut b, &mut pend);
         b.st.sched[0] = b.st.sched[0].max(pool.active_count());
@@ -572,10 +771,32 @@ fn run_dst_seed(seed: u64, steps: usize, budget: usize, reject_pct: u8) -> DstSu
         finish_pending(item, Ok(cancelled));
     }
     drain_replies(seed, steps, &mut tr, &mut b.st);
-    let empty = pool.active_count() == 0 && tr.is_empty();
+    let _ = b.radix.clear(&mut b.kv);
+    let empty = pool.active_count() == 0 && tr.is_empty() && b.kv.free_pages() == TOTAL_PAGES;
     ok(empty, seed, steps, "drain leak");
     b.check_invariants(&pool, steps);
     b.st
+}
+
+fn run_dst_seed(seed: u64, steps: usize, budget: usize, reject_pct: u8) -> DstSummary {
+    run_dst_seed_with_mode(seed, steps, budget, reject_pct, false)
+}
+
+fn assert_cow_radix_seed_coverage(seed: u64, steps: usize) -> DstSummary {
+    let s = run_dst_seed_with_mode(seed, steps, 256, 45, true);
+    let cov = s.reqs[0] > 0
+        && s.reqs[1] > 0
+        && s.sched[0] >= 2
+        && s.spec[0] > 0
+        && s.radix[0] > 0
+        && s.radix[1] > 0
+        && s.radix[2] >= 2
+        && s.radix[3] > 0;
+    assert!(
+        cov,
+        "seed = 0x{seed:016x}: incomplete COW/Radix DST coverage: {s:?}"
+    );
+    s
 }
 
 fn assert_seed_coverage(seed: u64, steps: usize) -> DstSummary {
@@ -613,4 +834,21 @@ fn dst_scheduler_concurrent_b4_spec_coexistence() {
     let s = run_dst_seed(0xD570_0005_B4B4_0004, 1_200, 512, 60);
     assert_eq!(s.sched[0], MAX_SLOTS);
     assert!(s.sched[1] > 50 && s.spec[2] > 50 && s.spec[1] > 0 && s.spec[3] > 0);
+}
+
+#[test]
+fn dst_cow_radix_multi_seed_invariants() {
+    let s1 = assert_cow_radix_seed_coverage(0xC000_0001_0000_0001, 1_200);
+    let s2 = assert_cow_radix_seed_coverage(0xC000_0002_CAFE_BABE, 1_200);
+    let s3 = assert_cow_radix_seed_coverage(0xC000_0003_DEAD_BEEF, 1_200);
+    assert!(s1.radix[0] + s2.radix[0] + s3.radix[0] >= 15);
+    assert!(s1.radix[1] + s2.radix[1] + s3.radix[1] >= 10);
+}
+
+#[test]
+fn dst_cow_radix_seed_reproducibility() {
+    let a = run_dst_seed_with_mode(0xC000_0004_1234_5678, 800, 256, 50, true);
+    let b = run_dst_seed_with_mode(0xC000_0004_1234_5678, 800, 256, 50, true);
+    assert_eq!(a, b);
+    assert!(a.radix[0] > 0 && a.radix[1] > 0 && a.radix[2] >= 2);
 }

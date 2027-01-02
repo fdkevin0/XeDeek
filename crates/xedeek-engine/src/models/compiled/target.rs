@@ -771,17 +771,41 @@ impl CausalTarget for CompiledEngine {
     }
 
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
-        match &self.kv_store {
-            CompiledKvStore::Arena { .. } => slot < self.max_slots && total_tokens <= self.max_ctx,
-            CompiledKvStore::Paged(kv) => {
-                slot < kv.max_slots() && kv.can_fit_tokens_slot(slot, total_tokens)
+        self.can_fit_radix_slot(slot, total_tokens)
+    }
+
+    fn can_fit_request_slot(
+        &self,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+    ) -> bool {
+        self.can_fit_radix_request_slot(slot, prompt_ids, multimodal_spans)
+    }
+
+    fn align_radix_checkpoint(&self, cp: usize, prompt_len: usize) -> usize {
+        self.prefill_plan.checkpoint(cp, prompt_len)
+    }
+
+    fn try_share_radix_prefix_slot(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        self.run_with_step_delta(&[slot], true, 0, |e| {
+            if slot >= e.max_slots {
+                return Err(EngineError::Runtime(format!("slot {slot} out of bounds")));
             }
-            CompiledKvStore::Tiered(tkv) => {
-                slot < self.max_slots
-                    && total_tokens <= self.max_ctx
-                    && tkv.can_fit_slot(slot, total_tokens)
-            }
-        }
+            e.try_restore_radix_slot(
+                slot,
+                prompt_ids,
+                multimodal_spans,
+                prompt_ids.len(),
+                need_logits,
+            )
+        })
     }
 
     fn prefill_aux_topk64(
@@ -888,8 +912,10 @@ impl CausalTarget for CompiledEngine {
         if let Some(pc) = self.prefix_cache.as_mut() {
             pc.clear_cache_state();
         }
+        self.clear_radix_prefix();
         self.cache.slots.iter_mut().for_each(|s| {
             s.cached_tokens.clear();
+            s.multimodal_spans.clear();
             s.kv_high_water = 0;
         });
         (self.cache.gdp_ckpt_len, self.cache.mtp_ckpt_len) = (0, 0);
@@ -987,6 +1013,42 @@ impl CausalTarget for CompiledEngine {
             }
             let capped = &prompt_ids[..max_restore_tokens.min(prompt_ids.len())];
             let allow_l1_eff = allow_l1 && e.attn_res.is_none();
+            let radix_len = e.peek_radix_match_len(capped, multimodal_spans, need_logits);
+            let prefer_radix = radix_len > 0 && {
+                let longer_nvme = e.prefix_cache.as_ref().is_some_and(|pc| {
+                    pc.has_longer_nvme(
+                        e.prefill_plan,
+                        capped,
+                        multimodal_spans,
+                        need_logits,
+                        radix_len,
+                    )
+                });
+                let longer_slot0_l1 = allow_l1_eff
+                    && slot == 0
+                    && e.prefix_cache.as_ref().is_some_and(|pc| {
+                        pc.l1_match_len(
+                            e.prefill_plan,
+                            capped,
+                            multimodal_spans,
+                            need_logits,
+                            |res, keep| e.state_arena.can_rewind_in_place(keep, res),
+                        ) > radix_len
+                    });
+                !longer_nvme && !longer_slot0_l1
+            };
+            if prefer_radix {
+                if allow_l1_eff && slot == 0 {
+                    e.invalidate_l1();
+                }
+                return e.try_restore_radix_slot(
+                    slot,
+                    capped,
+                    multimodal_spans,
+                    capped.len(),
+                    need_logits,
+                );
+            }
             let restore = e
                 .with_prefix_cache(|e, pc| {
                     pc.lookup_and_restore_slot(
@@ -1009,8 +1071,10 @@ impl CausalTarget for CompiledEngine {
                 }
                 (
                     e.cache.slots[slot].cached_tokens,
+                    e.cache.slots[slot].multimodal_spans,
                     e.cache.slots[slot].kv_high_water,
-                ) = (restored, restore.cached_tokens);
+                ) = (restored, multimodal_spans.to_vec(), restore.cached_tokens);
+                e.publish_slot_radix_pages(slot);
             }
             Ok(restore)
         })
@@ -1048,6 +1112,7 @@ impl CausalTarget for CompiledEngine {
                 .filter(|&(len, _)| len == tokens.len())
                 .map(|(_, t)| t)
         });
+        let _ = self.save_slot_radix_checkpoint(slot, tokens, multimodal_spans, next_tok);
         let sys_len = cache_plan.sys_prefix_len;
         self.with_prefix_cache(|e, pc| {
             let allow_nvme = pc.effective_allow_nvme(cache_plan);

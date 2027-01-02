@@ -804,7 +804,7 @@ impl CompiledEngine {
             moe: args!(CompiledMoeState; exec: parts.moe_exec, layer_indices: moe_layer_indices, top_p: moe_top_p,
                 min_k: moe_min_k as i32, total_layer_tokens: 0, hot_order_path: parts.hot_order_path),
             cache: args!(CompiledCacheState; nvme_cache: nvme_cache, eagle3_nvme: None, h_nvme_stage: h_nvme_stage,
-                h_gdp_ckpt_stage: None, dc_box: dc_box,
+                h_gdp_ckpt_stage: None, dc_box: dc_box, radix_prefix: crate::prefix_cache::radix::RadixPrefixTree::default(),
                 slots: vec![CompiledSlotState::default(); max_slots], last_slot_argmax: vec![None; max_slots],
                 gdp_ckpt_len: 0, gdp_ckpt_bytes: Vec::new(), mtp_ckpt_len: 0, mtp_ckpt_h_last: Vec::new()),
             prefix_cache: None,
@@ -821,6 +821,9 @@ impl CompiledEngine {
                 .flatten();
             let meta = engine.prefix_cache_meta();
             let fp = engine.prefix_model_fingerprint(model_path);
+            engine.cache.radix_prefix = crate::prefix_cache::radix::RadixPrefixTree::new(
+                xedeek_core::fnv1a_64(fp.as_bytes()),
+            );
             let segs = engine
                 .state_arena
                 .snapshot_segments(0, meta.max_ctx, SnapshotMask::Full);

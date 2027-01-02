@@ -13,8 +13,12 @@ use xedeek_runtime::sampler::{
 };
 
 use crate::causal_target::{PrefixRestore, StructuredOutputCache};
-use crate::kv::paged::MultiSlotPagePool;
+use crate::kv::paged::{CowPageCopy, MultiSlotPagePool};
+use crate::kv::{KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::prefix_cache::radix::{
+    RadixInsertOpts, RadixPrefixTree, RadixQuery, RecurrentCheckpoint,
+};
 use crate::EngineError;
 
 use super::types::{
@@ -37,6 +41,15 @@ pub(crate) struct FakeBatchBackend {
     pub(crate) structured_cache: StructuredOutputCache,
     pub(crate) masked_batches: Vec<(usize, Vec<u32>)>,
     pub(crate) scripted_logits: Vec<f32>,
+    pub(crate) enable_radix: bool,
+    pub(crate) require_recurrent: bool,
+    pub(crate) radix: RadixPrefixTree,
+    pub(crate) page_store: Vec<[i32; KV_PAGE_TOKENS]>,
+    pub(crate) slot_tokens: Vec<Vec<i32>>,
+    pub(crate) slot_spans: Vec<Vec<MultimodalSpanKey>>,
+    pub(crate) slot_recurrent: Vec<Vec<u8>>,
+    pub(crate) cow_copies: Vec<(usize, CowPageCopy)>,
+    pub(crate) radix_hits: Vec<(usize, usize)>,
 }
 
 impl FakeBatchBackend {
@@ -56,7 +69,131 @@ impl FakeBatchBackend {
             structured_cache: StructuredOutputCache::new(),
             masked_batches: Vec::new(),
             scripted_logits: Vec::new(),
+            enable_radix: false,
+            require_recurrent: false,
+            radix: RadixPrefixTree::new(0xFA4E_CAFE),
+            page_store: vec![[-1; KV_PAGE_TOKENS]; max_pages],
+            slot_tokens: vec![Vec::new(); max_slots],
+            slot_spans: vec![Vec::new(); max_slots],
+            slot_recurrent: vec![Vec::new(); max_slots],
+            cow_copies: Vec::new(),
+            radix_hits: Vec::new(),
         }
+    }
+
+    pub(crate) fn enable_radix_sharing(&mut self, require_recurrent: bool) {
+        self.enable_radix = true;
+        self.require_recurrent = require_recurrent;
+    }
+
+    fn recurrent_digest(tokens: &[i32], spans: &[MultimodalSpanKey]) -> Vec<u8> {
+        let mut h = xedeek_core::fnv1a_64(&[0x52, 0x45, 0x43]);
+        for &t in tokens {
+            h = xedeek_core::fnv1a_64_update(h, &t.to_le_bytes());
+        }
+        for s in spans {
+            if s.token_offset < tokens.len() {
+                h = xedeek_core::fnv1a_64_update(h, &(s.token_offset as u64).to_le_bytes());
+                h = xedeek_core::fnv1a_64_update(h, &s.content_hash);
+            }
+        }
+        h.to_le_bytes().to_vec()
+    }
+
+    fn write_slot_kv_tokens(
+        &mut self,
+        slot: usize,
+        pos_start: usize,
+        toks: &[i32],
+    ) -> Result<(), EngineError> {
+        let end = pos_start + toks.len();
+        if self.enable_radix {
+            let need = self.kv.required_pages_for_write(slot, pos_start, end)?;
+            if self.kv.free_pages() < need {
+                self.radix.evict_lru_unpinned(&mut self.kv, need);
+            }
+            let copies = self.kv.prepare_write_tokens(slot, pos_start, end)?;
+            for c in copies {
+                assert!(self.kv.page_refcount(c.src_phys) >= 1);
+                assert_eq!(self.kv.page_refcount(c.dst_phys), 1);
+                self.page_store[c.dst_phys as usize] = self.page_store[c.src_phys as usize];
+                self.cow_copies.push((slot, c));
+            }
+            let pt = self.kv.page_table(slot);
+            for (i, &tok) in toks.iter().enumerate() {
+                let p = pos_start + i;
+                let phys = pt[p / KV_PAGE_TOKENS];
+                assert_eq!(
+                    self.kv.page_refcount(phys),
+                    1,
+                    "write to shared page refcount > 1"
+                );
+                self.page_store[phys as usize][p % KV_PAGE_TOKENS] = tok;
+            }
+            self.slot_tokens[slot].truncate(pos_start);
+            self.slot_tokens[slot].extend_from_slice(toks);
+            if self.require_recurrent {
+                self.slot_recurrent[slot] =
+                    Self::recurrent_digest(&self.slot_tokens[slot], &self.slot_spans[slot]);
+            } else if self.slot_tokens[slot].len() >= KV_PAGE_TOKENS {
+                let pt_owned = self.kv.page_table(slot).to_vec();
+                let _ = self.radix.insert_prefix(
+                    &mut self.kv,
+                    &self.slot_tokens[slot],
+                    &self.slot_spans[slot],
+                    &pt_owned,
+                    RadixInsertOpts::default(),
+                );
+            }
+        } else {
+            self.kv.ensure_tokens(slot, end)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn materialize_slot_kv_tokens(&self, slot: usize) -> Vec<i32> {
+        let n = self.kv.allocated_tokens(slot);
+        let pt = self.kv.page_table(slot);
+        (0..n)
+            .map(|p| self.page_store[pt[p / KV_PAGE_TOKENS] as usize][p % KV_PAGE_TOKENS])
+            .collect()
+    }
+
+    fn try_radix_attach(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        if !self.enable_radix || self.radix.cached_pages() == 0 {
+            return Ok(PrefixRestore::default());
+        }
+        let Some(matched) = self.radix.lookup_and_touch(RadixQuery {
+            prompt_ids,
+            spans: multimodal_spans,
+            max_restore_tokens: prompt_ids.len(),
+            need_logits,
+            allow_partial_tail: true,
+            require_recurrent: self.require_recurrent,
+            min_match_tokens: MIN_EXACT_PREFIX_LEN,
+        }) else {
+            return Ok(PrefixRestore::default());
+        };
+        self.kv
+            .attach_shared_prefix(slot, &matched.phys_pages, matched.matched_tokens)?;
+        self.slot_tokens[slot] = prompt_ids[..matched.matched_tokens].to_vec();
+        self.slot_spans[slot] = multimodal_spans.to_vec();
+        if let Some(rec) = matched.recurrent {
+            self.slot_recurrent[slot] = rec.state_bytes;
+        }
+        self.radix_hits.push((slot, matched.matched_tokens));
+        Ok(PrefixRestore {
+            cache_tier: 1,
+            cached_tokens: matched.matched_tokens,
+            restore_ms: 0.0,
+            exact_next_token: matched.exact_next_token,
+        })
     }
 
     pub(crate) fn set_vocab(&mut self, vocab: Vec<Vec<u8>>, logits: Vec<f32>) {
@@ -130,10 +267,60 @@ impl BatchSlotBackend for FakeBatchBackend {
         self.max_ctx
     }
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
-        self.kv.can_fit_tokens(slot, total_tokens)
+        let reclaimable = if self.enable_radix {
+            self.radix.reclaimable_pages(&self.kv)
+        } else {
+            0
+        };
+        self.kv.can_fit_write(
+            slot,
+            self.kv.allocated_tokens(slot),
+            total_tokens,
+            reclaimable,
+        )
+    }
+    fn can_fit_request_slot(
+        &self,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+    ) -> bool {
+        if !self.enable_radix || self.kv.allocated_tokens(slot) > 0 {
+            return self.can_fit_slot(slot, prompt_ids.len());
+        }
+        let total_pages = prompt_ids.len().div_ceil(KV_PAGE_TOKENS);
+        if total_pages > self.kv.per_slot_max_pages() {
+            return false;
+        }
+        let shared_full = self
+            .radix
+            .peek_match(RadixQuery {
+                prompt_ids,
+                spans: multimodal_spans,
+                max_restore_tokens: prompt_ids.len(),
+                need_logits: true,
+                allow_partial_tail: true,
+                require_recurrent: self.require_recurrent,
+                min_match_tokens: MIN_EXACT_PREFIX_LEN,
+            })
+            .map_or(0, |m| m.matched_tokens / KV_PAGE_TOKENS);
+        total_pages.saturating_sub(shared_full)
+            <= self.kv.free_pages() + self.radix.reclaimable_pages(&self.kv)
+    }
+    fn try_share_radix_prefix_slot(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        self.try_radix_attach(slot, prompt_ids, multimodal_spans, need_logits)
     }
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.kv.reset_slot(slot);
+        self.slot_tokens[slot].clear();
+        self.slot_spans[slot].clear();
+        self.slot_recurrent[slot].clear();
         if let Some(m) = self.active_multimodal.get_mut(slot) {
             *m = None;
         }
@@ -158,14 +345,17 @@ impl BatchSlotBackend for FakeBatchBackend {
     fn try_restore_prefix_slot(
         &mut self,
         slot: usize,
-        _prompt_ids: &[i32],
-        _multimodal_spans: &[MultimodalSpanKey],
-        _need_logits: bool,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
         allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError> {
         self.allow_l1_calls.push((slot, allow_l1));
         self.kv.reset_slot(slot);
-        Ok(PrefixRestore::default())
+        self.slot_tokens[slot].clear();
+        self.slot_spans[slot] = multimodal_spans.to_vec();
+        self.slot_recurrent[slot].clear();
+        self.try_radix_attach(slot, prompt_ids, multimodal_spans, need_logits)
     }
     fn set_multimodal_inputs_slot(
         &mut self,
@@ -179,12 +369,33 @@ impl BatchSlotBackend for FakeBatchBackend {
     }
     fn save_prefix_checkpoint_slot(
         &mut self,
-        _slot: usize,
-        _prompt_ids: &[i32],
-        _multimodal_spans: &[MultimodalSpanKey],
-        _next_tok: Option<i32>,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        next_tok: Option<i32>,
         _cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError> {
+        if !self.enable_radix || prompt_ids.len() < MIN_EXACT_PREFIX_LEN {
+            return Ok(());
+        }
+        let pt = self.kv.page_table(slot).to_vec();
+        let recurrent = self.require_recurrent.then(|| RecurrentCheckpoint {
+            state_bytes: self.slot_recurrent[slot].clone(),
+            tok_hist: [0, 0],
+        });
+        let include_partial_tail =
+            !prompt_ids.len().is_multiple_of(KV_PAGE_TOKENS) && self.kv.free_pages() >= 1;
+        let _ = self.radix.insert_prefix(
+            &mut self.kv,
+            prompt_ids,
+            multimodal_spans,
+            &pt,
+            RadixInsertOpts {
+                include_partial_tail,
+                next_argmax: next_tok,
+                recurrent,
+            },
+        )?;
         Ok(())
     }
     fn prefill_chunk_slot(
@@ -195,7 +406,7 @@ impl BatchSlotBackend for FakeBatchBackend {
         _compute_logits: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.kv.ensure_tokens(slot, pos_start + toks.len())?;
+        self.write_slot_kv_tokens(slot, pos_start, toks)?;
         self.prefill_chunks.push((slot, pos_start, toks.len()));
         let logits =
             (want_logits && !self.scripted_logits.is_empty()).then(|| self.scripted_logits.clone());
@@ -236,7 +447,7 @@ impl BatchSlotBackend for FakeBatchBackend {
     ) -> Result<(), EngineError> {
         let mut rec = Vec::with_capacity(inputs.len());
         for (bi, inp) in inputs.iter().enumerate() {
-            self.kv.ensure_tokens(inp.slot_id, inp.pos + 1)?;
+            self.write_slot_kv_tokens(inp.slot_id, inp.pos, &[inp.tok_id])?;
             rec.push((inp.slot_id, inp.tok_id, inp.pos));
             out_topk_vals[bi * LM_VERIFY_TOPK] = 10.0;
             out_topk_ids[bi * LM_VERIFY_TOPK] = inp.tok_id + 1;

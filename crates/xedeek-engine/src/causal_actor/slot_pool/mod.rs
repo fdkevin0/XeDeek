@@ -17,7 +17,7 @@ mod types;
 
 use std::collections::VecDeque;
 
-use xedeek_runtime::api::GenMetrics;
+use xedeek_runtime::api::{GenMetrics, MultimodalEmbedding, MultimodalSpanKey};
 
 use crate::causal_target::MAX_VERIFY_M;
 
@@ -171,10 +171,17 @@ impl<G> SlotPool<G> {
                 );
                 continue;
             }
+            let mut spans: Vec<MultimodalSpanKey> = front
+                .req
+                .multimodal_inputs
+                .iter()
+                .map(MultimodalEmbedding::span_key)
+                .collect();
+            spans.sort_by_key(|s| s.token_offset);
             if front.requires_exclusive_slot()
                 || (self.active_count() == 0
                     && backend.prefers_exclusive_single_request(&front.req, pending.len()))
-                || !backend.can_fit_slot(slot_id, prompt_len)
+                || !backend.can_fit_request_slot(slot_id, &front.req.prompt_ids, &spans)
             {
                 break;
             }

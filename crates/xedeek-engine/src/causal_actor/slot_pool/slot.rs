@@ -8,13 +8,16 @@ use crate::causal_target::{
     fill_custom_spec, sample_masked_topk_with_fallback, send_stream_event, CustomSpecOutput,
     PrefixRestore, SpeculativeStats,
 };
+use crate::kv::MIN_EXACT_PREFIX_LEN;
 use crate::multimodal::required_cached_prefix_len;
+use crate::prefix_cache::rewind::lcp_with_spans;
 use crate::spec_driver::harvest_forced_tokens;
 use crate::EngineError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::api::{
-    GenMetrics, GenerateRequest, InferenceError, MultimodalEmbedding, MultimodalSpanKey, TokenBatch,
+    GenMetrics, GenerateRequest, InferenceError, MultimodalEmbedding, MultimodalSpanKey,
+    PromptCachePlan, TokenBatch,
 };
 
 use super::types::{
@@ -366,6 +369,182 @@ pub(super) fn admit_one_slot<G>(
     });
 }
 
+fn find_peer_radix_checkpoint<G>(
+    slots: &[Option<ActiveSlot<G>>],
+    slot_id: usize,
+    cursor: usize,
+    backend: &impl BatchSlotBackend,
+) -> Option<usize> {
+    let active = slots[slot_id].as_ref()?;
+    let prompt_len = active.req.prompt_ids.len();
+    let mut best: Option<usize> = None;
+    let mut consider = |raw: usize| {
+        if raw > cursor && raw >= MIN_EXACT_PREFIX_LEN && raw < prompt_len {
+            let aligned = backend.align_radix_checkpoint(raw, prompt_len);
+            if aligned > cursor && aligned >= MIN_EXACT_PREFIX_LEN && aligned < prompt_len {
+                best = Some(best.map_or(aligned, |b| b.min(aligned)));
+            }
+        }
+    };
+    consider(active.req.cache_plan.sys_prefix_len);
+    for other in slots.iter().flatten() {
+        if other.slot_id == slot_id
+            || !matches!(other.phase, SlotPhase::Prefilling { cursor: 0, .. })
+        {
+            continue;
+        }
+        let raw = lcp_with_spans(
+            &active.req.prompt_ids,
+            &active.multimodal_spans,
+            &other.req.prompt_ids,
+            &other.multimodal_spans,
+        )
+        .min(prompt_len.saturating_sub(1));
+        consider(raw);
+    }
+    best
+}
+
+enum DeferredShare {
+    Continue(usize),
+    Finished,
+}
+
+fn try_deferred_radix_share<G>(
+    slots: &mut [Option<ActiveSlot<G>>],
+    backend: &mut impl BatchSlotBackend,
+    slot_id: usize,
+    cursor: usize,
+    t_pre: Instant,
+) -> DeferredShare {
+    let Some(slot) = slots[slot_id].as_mut() else {
+        return DeferredShare::Finished;
+    };
+    if cursor != 0 || slot.metrics.cached_tokens != 0 {
+        return DeferredShare::Continue(cursor);
+    }
+    let (prompt_len, greedy) = (slot.req.prompt_ids.len(), slot.sampler.is_none());
+    match backend.try_share_radix_prefix_slot(
+        slot_id,
+        &slot.req.prompt_ids,
+        &slot.multimodal_spans,
+        !greedy,
+    ) {
+        Ok(outcome) if outcome.cached_tokens > 0 => {
+            slot.metrics.cache_tier = outcome.cache_tier;
+            slot.metrics.cached_tokens = outcome.cached_tokens as i32;
+            slot.metrics.prefix_restore_ms += outcome.restore_ms;
+            let restored_end = outcome.cached_tokens.min(prompt_len);
+            let restored_toks = slot.req.prompt_ids[..restored_end].to_vec();
+            slot.observe_committed(&restored_toks);
+            if restored_end == prompt_len {
+                finish_prefill_first_token(
+                    slots,
+                    backend,
+                    slot_id,
+                    t_pre,
+                    outcome.exact_next_token.unwrap_or(0),
+                    None,
+                    false,
+                );
+                return DeferredShare::Finished;
+            }
+            slot.phase = SlotPhase::Prefilling {
+                cursor: restored_end,
+                t_pre,
+            };
+            DeferredShare::Continue(restored_end)
+        }
+        Ok(_) => DeferredShare::Continue(cursor),
+        Err(err) => {
+            if let Some(failed) = slots[slot_id].take() {
+                failed.fail(backend, err);
+            }
+            DeferredShare::Finished
+        }
+    }
+}
+
+fn plan_prefill_chunk_take(
+    prompt_len: usize,
+    cursor: usize,
+    chunk_limit: usize,
+    cache_plan: &PromptCachePlan,
+    save_mid_cp: bool,
+    peer_radix_cp: Option<usize>,
+) -> (usize, bool, bool) {
+    let mut take = (prompt_len - cursor).min(chunk_limit);
+    let mut hit_cp = if save_mid_cp {
+        let next_cp = crate::kv::build_checkpoints(prompt_len, cursor, 0, cache_plan)
+            .into_iter()
+            .next();
+        if let Some(cp) = next_cp.filter(|&cp| cp <= cursor + take) {
+            take = cp - cursor;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let hit_radix_cp = if let Some(cp) =
+        peer_radix_cp.filter(|&cp| cp > cursor && cp <= cursor + take && cp < prompt_len)
+    {
+        if cp < cursor + take {
+            hit_cp = false;
+        }
+        take = cp - cursor;
+        true
+    } else {
+        false
+    };
+    (take, hit_cp, hit_radix_cp)
+}
+
+fn commit_prefill_chunk_progress<G>(
+    slot: &mut ActiveSlot<G>,
+    backend: &mut impl BatchSlotBackend,
+    (slot_id, cursor, take): (usize, usize, usize),
+    (is_last, hit_cp, hit_radix_cp): (bool, bool, bool),
+    t_pre: Instant,
+) -> bool {
+    let chunk_end = cursor + take;
+    if let Some(d) = slot.drafter.as_deref_mut() {
+        d.observe_committed(&slot.req.prompt_ids[cursor..chunk_end]);
+    }
+    if hit_cp && !is_last {
+        let _ = backend.save_prefix_checkpoint_slot(
+            slot_id,
+            &slot.req.prompt_ids[..chunk_end],
+            &slot.multimodal_spans,
+            None,
+            &slot.req.cache_plan,
+        );
+    } else if hit_radix_cp && !is_last {
+        // `has_cache_key: true, allow_nvme_spill: false` pins L1 Radix only (zero L2 NVMe I/O).
+        let radix_only = PromptCachePlan {
+            has_cache_key: true,
+            allow_nvme_spill: false,
+            ..PromptCachePlan::default()
+        };
+        let _ = backend.save_prefix_checkpoint_slot(
+            slot_id,
+            &slot.req.prompt_ids[..chunk_end],
+            &slot.multimodal_spans,
+            None,
+            &radix_only,
+        );
+    }
+    if !is_last {
+        slot.phase = SlotPhase::Prefilling {
+            cursor: chunk_end,
+            t_pre,
+        };
+        return false;
+    }
+    true
+}
+
 pub(super) fn step_one_prefill_chunk<G>(
     slots: &mut [Option<ActiveSlot<G>>],
     budget: TokenBudget,
@@ -390,13 +569,23 @@ pub(super) fn step_one_prefill_chunk<G>(
     if prefill_budget == 0 {
         return;
     }
+    let Some(&SlotPhase::Prefilling {
+        cursor: init_cursor,
+        t_pre,
+    }) = slots[slot_id].as_ref().map(|s| &s.phase)
+    else {
+        return;
+    };
+    let DeferredShare::Continue(cursor) =
+        try_deferred_radix_share(slots, backend, slot_id, init_cursor, t_pre)
+    else {
+        return;
+    };
+    let peer_radix_cp = find_peer_radix_checkpoint(slots, slot_id, cursor, backend);
     let Some(slot) = slots[slot_id].as_mut() else {
         return;
     };
-    let SlotPhase::Prefilling { cursor, t_pre } = slot.phase else {
-        return;
-    };
-    let prompt_len = slot.req.prompt_ids.len();
+    let (prompt_len, greedy) = (slot.req.prompt_ids.len(), slot.sampler.is_none());
     let chunk_limit = if decoding_count > 0 {
         budget.mixed_prefill_chunk
     } else {
@@ -407,22 +596,15 @@ pub(super) fn step_one_prefill_chunk<G>(
     if chunk_limit == 0 {
         return;
     }
-    let mut take = (prompt_len - cursor).min(chunk_limit);
-    let hit_cp = if backend.save_mid_prefill_checkpoints() {
-        let next_cp = crate::kv::build_checkpoints(prompt_len, cursor, 0, &slot.req.cache_plan)
-            .into_iter()
-            .next();
-        if let Some(cp) = next_cp.filter(|&cp| cp <= cursor + take) {
-            take = cp - cursor;
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let (take, hit_cp, hit_radix_cp) = plan_prefill_chunk_take(
+        prompt_len,
+        cursor,
+        chunk_limit,
+        &slot.req.cache_plan,
+        backend.save_mid_prefill_checkpoints(),
+        peer_radix_cp,
+    );
     let is_last = cursor + take == prompt_len;
-    let greedy = slot.sampler.is_none();
     let (argmax_tok, logits_opt) = match backend.prefill_chunk_slot(
         slot_id,
         &slot.req.prompt_ids[cursor..cursor + take],
@@ -450,28 +632,17 @@ pub(super) fn step_one_prefill_chunk<G>(
     batch.total_tokens += take;
 
     if let Some(slot) = slots[slot_id].as_mut() {
-        let chunk_end = cursor + take;
-        if let Some(d) = slot.drafter.as_deref_mut() {
-            d.observe_committed(&slot.req.prompt_ids[cursor..chunk_end]);
-        }
-        if hit_cp && !is_last {
-            let _ = backend.save_prefix_checkpoint_slot(
-                slot_id,
-                &slot.req.prompt_ids[..chunk_end],
-                &slot.multimodal_spans,
-                None,
-                &slot.req.cache_plan,
-            );
-        }
-        if !is_last {
-            slot.phase = SlotPhase::Prefilling {
-                cursor: chunk_end,
-                t_pre,
-            };
+        if !commit_prefill_chunk_progress(
+            slot,
+            backend,
+            (slot_id, cursor, take),
+            (is_last, hit_cp, hit_radix_cp),
+            t_pre,
+        ) {
             return;
         }
     }
-    finish_prefill_first_token(slots, backend, slot_id, t_pre, argmax_tok, logits_opt);
+    finish_prefill_first_token(slots, backend, slot_id, t_pre, argmax_tok, logits_opt, true);
 }
 
 fn finish_prefill_first_token<G>(
@@ -481,12 +652,17 @@ fn finish_prefill_first_token<G>(
     t_pre: Instant,
     argmax_tok: i32,
     logits_opt: Option<Vec<f32>>,
+    save_checkpoint: bool,
 ) {
     let Some(slot) = slots[slot_id].as_mut() else {
         return;
     };
     let prompt_len = slot.req.prompt_ids.len();
-    slot.metrics.prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    slot.metrics.prefill_ms = if save_checkpoint {
+        t_pre.elapsed().as_secs_f64() * 1000.0
+    } else {
+        slot.metrics.prefix_restore_ms
+    };
     let first_tok = match (slot.sampler.as_mut(), logits_opt) {
         (Some(smp), Some(mut logits)) => {
             if let Some(ref mask) = slot.mask {
@@ -503,13 +679,15 @@ fn finish_prefill_first_token<G>(
         slot.recent.push(first_tok);
     }
     slot.observe_committed(&[first_tok]);
-    let _ = backend.save_prefix_checkpoint_slot(
-        slot_id,
-        &slot.req.prompt_ids,
-        &slot.multimodal_spans,
-        Some(argmax_tok),
-        &slot.req.cache_plan,
-    );
+    if save_checkpoint {
+        let _ = backend.save_prefix_checkpoint_slot(
+            slot_id,
+            &slot.req.prompt_ids,
+            &slot.multimodal_spans,
+            Some(argmax_tok),
+            &slot.req.cache_plan,
+        );
+    }
     let send_err = !send_stream_event(
         &slot.tx,
         TokenBatch::from_tokens(vec![first_tok]),

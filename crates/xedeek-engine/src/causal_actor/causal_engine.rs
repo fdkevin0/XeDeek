@@ -779,6 +779,28 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
         self.target.can_fit_slot(slot, total_tokens)
     }
+    fn can_fit_request_slot(
+        &self,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+    ) -> bool {
+        self.target
+            .can_fit_request_slot(slot, prompt_ids, multimodal_spans)
+    }
+    fn align_radix_checkpoint(&self, cp: usize, prompt_len: usize) -> usize {
+        self.target.align_radix_checkpoint(cp, prompt_len)
+    }
+    fn try_share_radix_prefix_slot(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        multimodal_spans: &[MultimodalSpanKey],
+        need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        self.target
+            .try_share_radix_prefix_slot(slot, prompt_ids, multimodal_spans, need_logits)
+    }
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.target.reset_slot(slot)
     }

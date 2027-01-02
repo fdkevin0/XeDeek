@@ -664,9 +664,7 @@ impl CompiledEngine {
             )));
         }
         self.ensure_mrope_pos_slot(slot, pos_start + m)?;
-        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
-            kv.ensure_tokens_slot(slot, self.runtime.compute()?, pos_start + m)?;
-        }
+        self.prepare_paged_write_slot(slot, pos_start, pos_start + m)?;
         if self.attn_res.is_some() && pos_start == 0 {
             self.reset_slot_sconv_rings(slot)?;
         }
@@ -698,6 +696,7 @@ impl CompiledEngine {
         } else {
             st.kv_high_water.max(pos_start + m)
         };
+        self.publish_slot_radix_pages(slot);
         self.bump_keff(m);
         if !compute_last {
             self.runtime.compute()?.synchronize()?;
@@ -778,9 +777,7 @@ impl CompiledEngine {
             );
         }
         self.ensure_mrope_pos_slot(slot, pos_start + m)?;
-        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
-            kv.ensure_tokens_slot(slot, self.runtime.compute()?, pos_start + m)?;
-        }
+        self.prepare_paged_write_slot(slot, pos_start, pos_start + m)?;
         if self.attn_res.is_some() && pos_start == 0 {
             self.reset_slot_sconv_rings(slot)?;
         }
@@ -811,6 +808,7 @@ impl CompiledEngine {
         }
         update_l1_cached_tokens(&mut st.cached_tokens, pos_start, tokens);
         st.kv_high_water = st.kv_high_water.max(pos_start + m);
+        self.publish_slot_radix_pages(slot);
         self.cache.last_slot_argmax[slot] = None;
         self.bump_keff(m);
         if self.attn_res.is_some() {
@@ -1282,9 +1280,7 @@ impl CompiledEngine {
         if pass == MoePass::Verify && self.planes.mamba2.is_some() {
             self.snapshot_mamba2_slot0(tokens)?;
         }
-        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
-            kv.ensure_tokens_slot(0, self.runtime.compute()?, pos_start + m)?;
-        }
+        self.prepare_paged_write_slot(0, pos_start, pos_start + m)?;
         self.stage_tokens_embed(0, pos_start, tokens)?;
         self.run_on_compute(
             ExecBatch::Single {
@@ -1562,12 +1558,7 @@ impl CompiledEngine {
         }
         for (&slot, &pos) in slots.iter().zip(positions) {
             self.ensure_mrope_pos_slot(slot, pos + 1)?;
-        }
-        if let CompiledKvStore::Paged(kv) = &mut self.kv_store {
-            let list = self.runtime.compute()?;
-            for i in 0..b {
-                kv.ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
-            }
+            self.prepare_paged_write_slot(slot, pos, pos + 1)?;
         }
         let batch = if b == 1 {
             self.stage_tokens_embed(slots[0], positions[0], tokens)?;
@@ -1593,6 +1584,7 @@ impl CompiledEngine {
             update_l1_cached_tokens(&mut st.cached_tokens, positions[i], &tokens[i..=i]);
             st.kv_high_water = st.kv_high_water.max(positions[i] + 1);
             self.cache.last_slot_argmax[slots[i]] = None;
+            self.publish_slot_radix_pages(slots[i]);
         }
         self.bump_keff(b);
         if self.attn_res.is_some() {
@@ -1722,6 +1714,7 @@ impl CompiledEngine {
         for slot in 0..self.max_slots {
             self.reset_slot_local(slot)?;
         }
+        self.clear_radix_prefix();
         self.gdn_rec_swapped = false;
         self.reset_moe_k_eff_stats()?;
         self.graph_replay.invalidate();

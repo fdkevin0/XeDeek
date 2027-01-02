@@ -74,6 +74,8 @@ pub(crate) struct TieredKvDevice {
     pub(crate) ev_qsa_sync: Event,
     /// Reusable pinned host staging buffer for tiled DSA score D2H / top-K H2D transfers.
     pub(crate) h_dsa_stage: Option<PinnedHostBuffer>,
+    /// Lazy 1-page device scratch buffer for same-buffer D2D COW tail copies (`max_batch_size > 1`).
+    pub(crate) cow_scratch: Option<DeviceBuffer>,
 }
 
 impl TieredKvDevice {
@@ -446,6 +448,11 @@ impl CompiledEngine {
         pos_start: usize,
         m: usize,
     ) -> Result<(), EngineError> {
+        if let CompiledKvStore::Tiered(tkv) = &self.kv_store {
+            let cap_end = (pos_start + m).min(tkv.qsa_vram_cap_tokens);
+            let cap_start = pos_start.min(cap_end);
+            self.radix_evict_for_write(slot, cap_start, cap_end);
+        }
         let CompiledKvStore::Tiered(tkv) = &mut self.kv_store else {
             return Ok(());
         };
@@ -465,7 +472,8 @@ impl CompiledEngine {
             &self.cfg,
             tkv.kv_quant,
             (self.max_ctx, tkv.qsa_vram_cap_tokens),
-            &tkv.kv_layers,
+            &mut tkv.kv_layers,
+            &mut tkv.cow_scratch,
             tkv.kv_pool.as_mut(),
             &mut tkv.kv_alloc,
             &mut tkv.d_kv_page_tables[slot],

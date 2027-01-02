@@ -325,6 +325,15 @@ pub trait BatchSlotBackend {
     }
     /// Returns `true` when `slot` can fit `total_tokens` in the shared KV page pool.
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool;
+    /// Returns `true` when `slot` can fit `prompt_ids` (accounting for shared Radix pages).
+    fn can_fit_request_slot(
+        &self,
+        slot: usize,
+        prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+    ) -> bool {
+        self.can_fit_slot(slot, prompt_ids.len())
+    }
     /// Resets per-slot KV, recurrent, multimodal, and drafter state and reclaims its pages.
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError>;
     /// Optionally attaches a per-slot speculative [`SlotDrafter`] handle upon admission.
@@ -369,6 +378,20 @@ pub trait BatchSlotBackend {
         next_tok: Option<i32>,
         cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError>;
+    /// Aligns a candidate Radix shared-prefix checkpoint offset to the backend's prefill plan.
+    fn align_radix_checkpoint(&self, cp: usize, _prompt_len: usize) -> usize {
+        cp
+    }
+    /// Deferred zero-copy Radix prefix share for a waiting `cursor == 0` slot before prefill.
+    fn try_share_radix_prefix_slot(
+        &mut self,
+        _slot: usize,
+        _prompt_ids: &[i32],
+        _multimodal_spans: &[MultimodalSpanKey],
+        _need_logits: bool,
+    ) -> Result<PrefixRestore, EngineError> {
+        Ok(PrefixRestore::default())
+    }
     /// Prefills `toks` into `slot` starting at `pos_start`.
     fn prefill_chunk_slot(
         &mut self,

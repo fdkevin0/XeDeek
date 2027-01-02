@@ -105,6 +105,10 @@ pub use policy::{
     compute_auto_vram_cap_bytes, plan_nonuniform_hot_caps, resolve_vram_bandwidth_gb_s,
     CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_VRAM_HEADROOM_BYTES, MIN_VRAM_DRIVER_RESERVE_BYTES,
 };
+pub use prefix_cache::radix::{
+    RadixBlockKey, RadixInsertOpts, RadixMatch, RadixPrefixStats, RadixPrefixTree, RadixQuery,
+    RecurrentCheckpoint,
+};
 pub use prefix_cache::{PrefixCacheProbe, PrefixCacheStats, RewindKeepConfig};
 pub use spec_driver::{
     CoupledSampler, CoupledSamplingMode, PenaltyHistoryRing, Philox4x32, SpecContinuation,
