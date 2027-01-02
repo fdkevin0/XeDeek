@@ -1,11 +1,11 @@
 # XeDeek
 
-XeDeek runs LLM inference on Intel GPUs using Rust and Level Zero ESIMD kernels without a SYCL runtime.
+XeDeek runs LLM inference on Intel GPUs using Rust and ESIMD kernels via Zero-UMD Direct-xe (with Level Zero fallback) without a SYCL runtime.
 
 ## Project boundaries
 
 - See [Architecture](docs/ARCHITECTURE.md) for crate ownership and kernel invariants. Keep `#![forbid(unsafe_code)]` in `xedeek-{core,runtime,model-io,frontend,engine,server,cli}`. Confine Rust `unsafe` to `xedeek-sys`, `xedeek-gpu`, and `xedeek-cpu` and explain each use with `// SAFETY:`.
-- Never add entries to `.deslop-allow` or commit secrets, `.env`, `xedeek.json`, `.zebin_pack`, personal paths or hostnames.
+- Never reintroduce `.deslop-allow` or commit secrets, `.env`, `xedeek.json`, `.zebin_pack`, personal paths or hostnames.
 - Ask before destructive Git operations, pushing or modifying `xedeek.service`.
 
 ## Verification
