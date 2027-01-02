@@ -1,26 +1,24 @@
 {
-  "git_sha": "b1ee55c",
+  "git_sha": "c213545",
   "hardware": {
     "backend_layer1_layer3": "direct-xe (0 UMD, Auto default)",
-    "daemon_load_s": 10.68,
     "family": "GptOssMoe",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
     "hot_cap": "32/32",
-    "release": "v0.20261230.8",
     "weight_precision": "native (MXFP4_G32+F16)"
   },
   "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
-      "tg128@d0": 80.35,
-      "tg128@d4096": 72.92
+      "tg128@d0": 86.19,
+      "tg128@d4096": 79.36
     },
-    "load_s": 13.48,
-    "peak_rss_gib": 1.97,
+    "load_s": 12.21,
+    "peak_rss_gib": 1.85,
     "peak_vram_gib": 11.99,
     "prefill_tok_s": {
-      "pp2048": 458.54,
-      "pp512": 458.55
+      "pp2048": 1102.35,
+      "pp512": 1117.07
     }
   },
   "layer3": {
@@ -34,11 +32,11 @@
       "tools": true
     },
     "ok": true,
-    "peak_rss_gib": 2.03,
+    "peak_rss_gib": 1.85,
     "peak_vram_gib": 11.99
   },
   "model": "gpt-oss-20b",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-30T14:46:55Z"
+  "timestamp_utc": "2027-01-02T12:59:20Z"
 }
